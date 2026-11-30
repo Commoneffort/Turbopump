@@ -271,22 +271,42 @@ function jackLatest(symbol: string) {
 /** `catchUpFirst`: for a price a trade is waiting on. The markets fell behind while it waited
  *  (routine cranking stops then), and every account has to be settled next: the catch-up rides in
  *  this transaction, ahead of the price, instead of taking a round of its own afterwards. */
-async function advanceReported(v: C.Vault, u: { price: bigint; publish: number; prev: number }, why: string, catchUpFirst = false, slotTime = false) {
+/** The catch-up cranks a price push needs in front of it (`C.pushCranks`), from the market as it
+ *  is now. A market too far behind for one transaction is caught up in transactions of its own
+ *  first. `null`: still too far behind, so the price must not be sent (Percolator refuses it).
+ *  `all`: cover every market being serviced (the accounts are settled next), otherwise only this
+ *  one, so the cranks of two markets' price transactions never take each other's work. */
+async function cranksForPush(v: C.Vault, all = false): Promise<{ cranks: TransactionInstruction[]; market: Uint8Array } | null> {
+  for (let round = 0; ; round++) {
+    const [m, clock] = await conn.getMultipleAccountsInfo([C.MARKET, SYSVAR_CLOCK_PUBKEY]);
+    if (!m || !clock) return null;
+    const market = new Uint8Array(m.data);
+    const slot = Number(new DataView(clock.data.buffer, clock.data.byteOffset).getBigUint64(0, true));
+    const own = C.decodeAsset(market, v.assetIndex);
+    const shared = all && servicedAssets.length > 0;
+    // (Without open positions the push is not refused; the shared catch-up still rides along.)
+    if (!shared && own.oiLong === 0n && own.oiShort === 0n) return { cranks: [], market };
+    const assets = shared ? [...servicedAssets.filter(a => a !== v.assetIndex), v.assetIndex] : [v.assetIndex];
+    const oldest = Math.min(...assets.map(a => Number(C.decodeAsset(market, a).slotLast)));
+    const crank = C.crank(payer.publicKey, v.lpPortfolio, assets);
+    const k = C.pushCranks(slot, oldest);
+    if (k !== null) return { cranks: Array(k).fill(crank), market };
+    if (round >= 3 || !(await catchUp(`catch up ${v.feed?.symbol} before its price`, crank, slot - oldest, true))) return null;
+  }
+}
+
+async function advanceReported(v: C.Vault, u: { price: bigint; publish: number; prev: number }, why: string, catchUpFirst = false, slotTime = false, tries = 3): Promise<boolean> {
   enter("advanceReported");
   if (!reporter) return false;
   // The previous timestamp must be before the new one, and the account only moves forward.
   const prev = Math.min(u.prev, u.publish - 1);
-  const [m, posted, clock] = await conn.getMultipleAccountsInfo([C.MARKET, C.reportAddress(v.feed!.id), SYSVAR_CLOCK_PUBKEY]);
-  const market = new Uint8Array(m!.data);
-  const lagCranks: TransactionInstruction[] = [];
-  if (catchUpFirst && clock && servicedAssets.length) {
-    const slot = new DataView(clock.data.buffer, clock.data.byteOffset).getBigUint64(0, true);
-    const oldest = servicedAssets.map(a => C.decodeAsset(market, a).slotLast).reduce((x, y) => (y < x ? y : x), slot);
-    // Every one of these has work whatever slot it lands in (the gap only grows): the k-th needs
-    // the oldest market more than 10 (k - 1) slots behind. At most 10 slots are left over.
-    const k = Math.min(4, Math.ceil((Number(slot - oldest) - 1) / 10));
-    for (let i = 0; i < k; i++) lagCranks.push(C.crank(payer.publicKey, v.lpPortfolio, [...servicedAssets.filter(a => a !== v.assetIndex), v.assetIndex]));
+  const ready = await cranksForPush(v, catchUpFirst);
+  if (!ready) {
+    log("fail", `mark ${v.feed!.symbol} -> reported ${u.publish} (${why})`, "the market is too far behind for a price: not sent");
+    return false;
   }
+  const { cranks: lagCranks, market } = ready;
+  const posted = await conn.getAccountInfo(C.reportAddress(v.feed!.id));
   // A price that is already posted (the service's timestamp has not moved since: a stock outside
   // its trading hours, say) is not posted again; the mark only moves to it.
   const have = posted ? C.decodeReport(new Uint8Array(posted.data)).publish : 0;
@@ -306,8 +326,10 @@ async function advanceReported(v: C.Vault, u: { price: bigint; publish: number; 
   } catch (e: any) {
     const logs: string[] = e?.logs ?? [];
     log("fail", `mark ${v.feed!.symbol} -> reported ${u.publish} (${why}${lagCranks.length ? `, with ${lagCranks.length} catch-up crank(s)` : ""})`, String(e?.message ?? e).split("\n")[0].slice(0, 100), logs.filter(l => /failed|error/.test(l)).slice(-1)[0] ?? "");
-    // The price must not wait on the catch-up (someone else's crank may have landed first).
-    return lagCranks.length ? advanceReported(v, u, why, false, slotTime) : false;
+    // Someone else's crank may have landed first (ours then had nothing to do), or the market fell
+    // further behind meanwhile: again, with the cranks it needs now. Never without them.
+    const behind = logs.some(l => l.endsWith("failed: custom program error: 0x13"));
+    return (lagCranks.length || behind) && tries > 1 ? advanceReported(v, u, why, false, slotTime, tries - 1) : false;
   }
 }
 
@@ -400,10 +422,13 @@ async function sendBuilt(txs: { tx: any; signers: any[] }[]) {
 /** Posts one verified update (ephemeral account) and moves the vault's mark to it. */
 async function advancePosted(v: C.Vault, u: Update) {
   enter("advancePosted");
-  const market = new Uint8Array((await conn.getAccountInfo(C.MARKET))!.data);
+  const ready = await cranksForPush(v);
+  if (!ready) return log("fail", `mark ${v.feed!.symbol}`, "the market is too far behind for a price: not sent");
+  const { cranks, market } = ready;
   const builder = receiver.newTransactionBuilder({ closeUpdateAccounts: true });
   await builder.addPostPriceUpdates([u.vaa]);
   await builder.addPriceConsumerInstructions(async (getAccount: (id: string) => any) => [
+    ...cranks.map(instruction => ({ instruction, signers: [], computeUnits: 300_000 })),
     { instruction: C.advanceMark(v, getAccount("0x" + v.feed!.id), market), signers: [] },
   ]);
   try {
@@ -1107,8 +1132,9 @@ async function priceAndFill(v: C.Vault, b: C.Book, j: { price: bigint; publish: 
   if (!reporter || oneTxTried.has(key)) return false;
   oneTxTried.add(key);
   const a = C.decodeAsset(market, v.assetIndex);
-  // (One crank accrues an asset by at most 10 slots: further behind goes the usual way.)
-  if (slot - Number(a.slotLast) > 8) return false;
+  // (No catch-up crank here. Percolator refuses a new price for an asset with positions more than
+  // 10 slots behind where it lands, so beyond 6 it goes the usual way, which catches up first.)
+  if (slot - Number(a.slotLast) > 6) return false;
   const [posted, pf, ta] = await conn.getMultipleAccountsInfo([C.reportAddress(v.feed!.id), C.routerPortfolio(r.wallet, r.sub), C.traderAddress(r.wallet, r.sub)]);
   // Without a fee ledger the router lets the account only reduce, and the fill would trade
   // nothing: such a request goes the usual way, which opens the ledger first.
@@ -1471,7 +1497,10 @@ async function serviceVault(v: C.Vault, now: number, snap: Snapshot, queued: boo
     const p = C.decodePyth(snap.feed);
     const a = C.decodeAsset(snap.market, v.assetIndex);
     const urgent = (a.oiLong !== 0n || a.oiShort !== 0n) && b.markPrice > 0n && Math.abs(Number(p.e6) / Number(b.markPrice) - 1) >= URGENT_MARK_MOVE;
-    if (p.publish > b.markPublish && (!queued || urgent)) await send(`mark ${v.feed!.symbol} -> sponsored ${p.publish}`, [C.advanceMark(v, C.feedAccount(v.feed!.id), snap.market)]);
+    if (p.publish > b.markPublish && (!queued || urgent)) {
+      const ready = await cranksForPush(v);
+      if (ready) await send(`mark ${v.feed!.symbol} -> sponsored ${p.publish}`, [...ready.cranks, C.advanceMark(v, C.feedAccount(v.feed!.id), ready.market)]);
+    }
   }
   return reqs.length > 0;
 }

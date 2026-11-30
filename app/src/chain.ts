@@ -802,6 +802,23 @@ export const crank = (payer: PublicKey, portfolio: PublicKey, assets: number[], 
   return new TransactionInstruction({ programId: PERCOLATOR, keys: [rw(payer, true), rw(market), rw(portfolio)], data: w.done() });
 };
 
+/** Slots one crank accrues an asset by, at most (the markets' `max_accrual_dt_slots`). */
+export const ACCRUAL_WINDOW = 10;
+/** Most catch-up cranks sent in front of a price in its own transaction. */
+export const MAX_PUSH_CRANKS = 4;
+/** How many catch-up cranks have to go in front of a price push, in the same transaction, for an
+ *  asset last accrued at `slotLast`. Percolator refuses a new price (EngineStale) for an asset with
+ *  open positions that is more than one window behind, so that a price never applies to the idle
+ *  slots before it. Each crank returned has work whatever slot the transaction lands in (the gap
+ *  only grows), and nearly a whole window is left for it to land. `null`: too far behind for one
+ *  transaction, catch up first. */
+export function pushCranks(slot: number, slotLast: number): number | null {
+  const lag = slot - slotLast;
+  if (lag <= 3) return 0;
+  const k = Math.ceil((lag - 1) / ACCRUAL_WINDOW);
+  return k > MAX_PUSH_CRANKS ? null : k;
+}
+
 /** The cranks Percolator needs before it accepts new risk on asset `focus`, as it works on chain:
  *   - an asset with positions must be accrued to the current slot, and one crank accrues every
  *     asset it names by at most 10 slots, so `ceil(lag / 10)` copies of `lagCrank` are needed,
