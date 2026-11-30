@@ -37,16 +37,26 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
     for (let off = 0; off < bin.length; off += CHUNK) if (!have.subarray(off, off + CHUNK).equals(bin.subarray(off, Math.min(off + CHUNK, bin.length)))) todo.push(off);
     console.log(`pass ${pass}: ${todo.length} of ${Math.ceil(bin.length / CHUNK)} chunks to write`);
     if (!todo.length) { console.log("buffer matches binary"); return; }
-    const { blockhash } = await conn.getLatestBlockhash().catch(() => ({ blockhash: "" }));
+    let { blockhash } = await conn.getLatestBlockhash().catch(() => ({ blockhash: "" }));
     if (!blockhash) { await sleep(3000); continue; }
+    // A blockhash is good for about a minute and a throttled pass takes many: with one per pass
+    // only the writes of its first ~35 s landed (devnet, 2026-11-30). So a new one every 20 s; if
+    // none can be had for 40 s, the pass starts over rather than send writes that cannot land.
+    let hashAt = Date.now(), refused = 0, sent = 0, shownAt = Date.now();
     for (const off of todo) {
+      if (Date.now() - hashAt > 20_000) {
+        const next = await conn.getLatestBlockhash().catch(() => null);
+        if (next) { blockhash = next.blockhash; hashAt = Date.now(); }
+        else if (Date.now() - hashAt > 40_000) { console.log("no new blockhash: starting the pass over"); break; }
+      }
+      if (Date.now() - shownAt > 30_000) { console.log(`  sent ${sent} of ${todo.length} this pass (${refused} refused by the RPC)`); shownAt = Date.now(); }
       const bytes = bin.subarray(off, Math.min(off + CHUNK, bin.length));
       const data = Buffer.alloc(4 + 4 + 8 + bytes.length);
       data.writeUInt32LE(1, 0); data.writeUInt32LE(off, 4); data.writeBigUInt64LE(BigInt(bytes.length), 8); bytes.copy(data, 16);
       const tx = new Transaction().add(new TransactionInstruction({ programId: LOADER, data, keys: [
         { pubkey: buffer, isSigner: false, isWritable: true }, { pubkey: authority.publicKey, isSigner: true, isWritable: false }] }));
       tx.feePayer = payer.publicKey; tx.recentBlockhash = blockhash; tx.sign(...(authority === payer ? [payer] : [payer, authority]));
-      await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true }).catch(() => "");
+      await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true }).then(() => { sent++; }, () => { refused++; });
     }
     await sleep(8000);
   }
