@@ -258,8 +258,36 @@ impl World {
     }
 
     pub fn advance_to(&mut self, pyth: Pubkey) -> Result<u64, String> {
+        self.catch_up_for_push();
+        self.advance_to_as_is(pyth)
+    }
+
+    /// `advance_to` without the catch-up cranks an executor sends in front of it.
+    pub fn advance_to_as_is(&mut self, pyth: Pubkey) -> Result<u64, String> {
         let ix = self.advance_ix(&pyth);
         self.send(vec![ix], &[])
+    }
+
+    /// Cranks the vault's asset to within one accrual window of now, as the executor does before
+    /// every price: Percolator refuses a changed price (EngineStale) for an asset with open
+    /// positions that is further behind.
+    pub fn catch_up_for_push(&mut self) {
+        let asset = self.asset();
+        for _ in 0..4_096 {
+            let g = self.env.primary_market_state().1;
+            let a = g.assets[asset as usize];
+            let slot = self.env.current_slot();
+            if (a.oi_eff_long_q == 0 && a.oi_eff_short_q == 0) || a.slot_last + g.config.max_accrual_dt_slots >= slot {
+                return;
+            }
+            let hint = percolator_prog::ix::CrankObservationHint { asset_index: asset, oracle_accounts: 0 };
+            let r = self.env.crank_with_oracles(0, slot, vec![hint], &[]);
+            if self.env.primary_market_state().1.assets[asset as usize].slot_last == a.slot_last {
+                r.expect("catch-up crank before a price");
+                panic!("the catch-up crank made no progress");
+            }
+        }
+        panic!("asset {asset} did not catch up");
     }
 
     /// Moves time forward, publishes a new Pyth price, moves the mark to it through the router and
