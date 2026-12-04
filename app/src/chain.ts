@@ -836,6 +836,18 @@ export function pushCranks(slot: number, slotLast: number): number | null {
  *  of them can be sent side by side. */
 export type CrankPlan = { lag: number; lagCrank: TransactionInstruction; settle: TransactionInstruction[]; settleAlone: TransactionInstruction[]; resets: TransactionInstruction[] };
 
+/** Offsets of a leg's B fields (PortfolioLegV16Account, packed): b_snap u128, b_epoch_snap u64,
+ *  b_stale u8. */
+const LEG_B = { b_snap: (L.leg as any).b_snap ?? 110, b_epoch_snap: (L.leg as any).b_epoch_snap ?? 142, b_stale: (L.leg as any).b_stale ?? 150 };
+/** Whether the leg at `leg` in portfolio `d` has a B loss to settle: flagged b-stale, or its side's
+ *  B index (same B epoch) is past the leg's snapshot. `e`: the asset's engine offset in `market`. */
+export function legBPending(market: Uint8Array, e: number, d: Uint8Array, leg: number, long: boolean): boolean {
+  if (d[leg + LEG_B.b_stale] === 1) return true;
+  const M = marketLayout(market);
+  if (u64(d, leg + LEG_B.b_epoch_snap) !== u64(market, e + (long ? M.epoch_long : M.epoch_short))) return false;
+  return u128(market, e + (long ? M.b_long : M.b_short)) > u128(d, leg + LEG_B.b_snap);
+}
+
 /** `trader`, `sub`: the account a fill is for (its wallet, and which of its accounts). */
 export function crankPlan(s: MarketSnapshot, payer: PublicKey, vehicle: PublicKey, focus: number | undefined, trader?: PublicKey, assets: number[] = [], sub = 0): CrankPlan {
   const at = (a: number) => marketLayout(s.market).slots + a * marketLayout(s.market).slot_len + marketLayout(s.market).engine;
@@ -852,7 +864,10 @@ export function crankPlan(s: MarketSnapshot, payer: PublicKey, vehicle: PublicKe
       // Whether settling this position books a loss: its side's price index is below the one
       // the position was last settled at.
       const losing = i128(s.market, at(asset) + (long ? marketLayout(s.market).k_long : marketLayout(s.market).k_short)) < i128(d, leg + L.leg.k_snap);
-      out.push({ asset, stale, losing });
+      // A social (B) loss booked on its side that this account has not settled yet. Percolator
+      // refuses every trade of such an account (EngineBStale, #277) until a crank books it.
+      const bPending = legBPending(s.market, at(asset), d, leg, long);
+      out.push({ asset, stale: stale || bPending, losing: losing || bPending });
     }
     return out;
   };
