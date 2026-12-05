@@ -47,7 +47,8 @@ async function send(label: string, ixs: TransactionInstruction[], cu = 400_000):
     tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
     tx.sign(payer);
     const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 2 });
-    await conn.confirmTransaction(sig, "confirmed");
+    const res = await conn.confirmTransaction(sig, "confirmed");
+    minSlot = Math.max(minSlot, res.context.slot);
     log(label, "ok", sig.slice(0, 12));
     return sig;
   } catch (e: any) {
@@ -55,6 +56,16 @@ async function send(label: string, ixs: TransactionInstruction[], cu = 400_000):
     const code = m.match(/custom program error: (0x[0-9a-f]+)/)?.[1] ?? m.slice(0, 120);
     log(label, "failed", code);
     return null;
+  }
+}
+
+/** The slot of the keeper's last confirmed transaction: reads see at least it, or the RPC (several
+ *  nodes) can show a request already filled as still queued, and the keeper repeats work. */
+let minSlot = 0;
+async function read(keys: PublicKey[]) {
+  for (let i = 0; ; i++) {
+    try { return await conn.getMultipleAccountsInfo(keys, { commitment: "confirmed", minContextSlot: minSlot }); }
+    catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 200)); }
   }
 }
 
@@ -69,7 +80,7 @@ async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMark
 }
 
 async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
-  const [va, ma, ba, la] = await conn.getMultipleAccountsInfo([k.vault, k.market, k.book, k.lp]);
+  const [va, ma, ba, la] = await read([k.vault, k.market, k.book, k.lp]);
   if (!va || !ma || !ba || !la) return;
   const v = C.decodeVault(k.vault, va.data);
   const m = L.decodeMarket(ma.data);
@@ -87,7 +98,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
     const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
     if (!L.markAtTarget(book, earliest) && BigInt(book.markPublish) < BigInt(earliest))
       await send(`advance ${k.feedHex.slice(0, 6)}`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.advance(k)]);
-    const reqs = await conn.getMultipleAccountsInfo(book.entries.map(e => e.request));
+    const reqs = await read(book.entries.map(e => e.request));
     for (let i = 0; i < book.entries.length; i++) {
       const e = book.entries[i], ra2 = reqs[i];
       if (!ra2) continue;
@@ -96,7 +107,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
         if (r.kind === 1) {
           await send(`settle ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.settle(payer.publicKey, r.wallet, k, mint, v.epoch)]);
         } else if (r.kind === 0) {
-          const pa = await conn.getAccountInfo(L.traderPortfolio(dex, r.wallet));
+          const [pa] = await read([L.traderPortfolio(dex, r.wallet)]);
           const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
           await send(`fill ${r.id} size ${r.size}`, [L.fill(payer.publicKey, k, r.wallet, others)]);
         }

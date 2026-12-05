@@ -39,11 +39,21 @@ async function send(label: string, ixs: TransactionInstruction[], signers: Keypa
   tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
   tx.sign(...signers);
   const sig = await conn.sendRawTransaction(tx.serialize());
-  await conn.confirmTransaction(sig, "confirmed");
+  const res = await conn.confirmTransaction(sig, "confirmed");
+  minSlot = Math.max(minSlot, res.context.slot); // later reads see at least this slot
   log(label, sig.slice(0, 16));
 }
+let minSlot = 0;
+/** Reads accounts as of at least the last confirmed transaction's slot (the public RPC is several
+ *  nodes: one can be behind; it is asked again). */
+async function read(keys: PublicKey[]) {
+  for (let i = 0; ; i++) {
+    try { return await conn.getMultipleAccountsInfo(keys, { commitment: "confirmed", minContextSlot: minSlot }); }
+    catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 250)); }
+  }
+}
 async function position() {
-  const [pa, ma] = await conn.getMultipleAccountsInfo([pfl, k.market]);
+  const [pa, ma] = await read([pfl, k.market]);
   if (!pa || !ma) return { size: 0n, capital: 0n, mark: 0n };
   const p = L.decodePortfolio(pa.data), m = L.decodeMarket(ma.data);
   const leg = p.legs.find(l => l.market.equals(k.market));
@@ -52,7 +62,7 @@ async function position() {
 async function waitGone(label: string, limitSecs = 120) {
   const req = L.requestAddress(k.vault, trader.publicKey, false);
   const start = Date.now();
-  while (await conn.getAccountInfo(req)) {
+  while ((await read([req]))[0]) {
     if (Date.now() - start > limitSecs * 1000) throw new Error(`${label}: not filled after ${limitSecs} s`);
     await new Promise(r => setTimeout(r, 400));
   }
@@ -70,13 +80,16 @@ async function main() {
     await new Promise(r => setTimeout(r, 15_000));
   }
   const tAta = getAssociatedTokenAddressSync(mint, trader.publicKey);
-  if ((await conn.getBalance(trader.publicKey)) < 200_000_000) {
-    await send("fund trader 0.3 coin + test USDC", [
-      SystemProgram.transfer({ fromPubkey: funder.publicKey, toPubkey: trader.publicKey, lamports: 300_000_000 }),
-      createAssociatedTokenAccountIdempotentInstruction(funder.publicKey, tAta, trader.publicKey, mint),
-      createTransferInstruction(getAssociatedTokenAddressSync(mint, funder.publicKey), tAta, funder.publicKey, USDC),
-    ], [funder]);
-  }
+  // A request carries a refundable deposit of 0.1% of its notional in the chain's coin (router
+  // EXPIRY_DEPOSIT_BPS; 0.002 BTC is about 0.44 XNT) plus its bond: the trader holds 2 coin (a 0.006 BTC close needs 1.3).
+  const coin = await conn.getBalance(trader.publicKey);
+  const held = (await position()).capital;
+  const fund = [
+    ...(coin < 2_000_000_000 ? [SystemProgram.transfer({ fromPubkey: funder.publicKey, toPubkey: trader.publicKey, lamports: 2_000_000_000 - coin })] : []),
+    createAssociatedTokenAccountIdempotentInstruction(funder.publicKey, tAta, trader.publicKey, mint),
+    ...(held < USDC ? [createTransferInstruction(getAssociatedTokenAddressSync(mint, funder.publicKey), tAta, funder.publicKey, USDC)] : []),
+  ];
+  if (fund.length > 1) await send("fund trader (coin to 2, test USDC if its account is short)", fund, [funder]);
   if (!(await conn.getAccountInfo(L.traderAddress(dex, trader.publicKey)))) await send("open trading account", [L.openAccount(trader.publicKey, dex)], [trader]);
   const bal = BigInt((await conn.getTokenAccountBalance(tAta)).value.amount);
   if (bal > 0n) await send(`deposit ${usd(bal)} USDC`, [L.engineDeposit(dex, mint, pfl, trader.publicKey, tAta, bal)], [trader]);
@@ -95,7 +108,9 @@ async function main() {
   log(`after close: position ${p.size}, collateral ${usd(p.capital)}`);
   if (p.size !== 0n) throw new Error("still holding a position after the reduce-only close");
 
-  await send(`withdraw ${usd(p.capital)} USDC`, [L.withdraw(trader.publicKey, dex, mint, tAta, p.capital, [])], [trader]);
+  // Every leg still on the account (a closed leg stays until cleared) is named, so it is settled first.
+  const legMarkets = L.decodePortfolio((await read([pfl]))[0]!.data).legs.map(l => l.market);
+  await send(`withdraw ${usd(p.capital)} USDC (legs: ${legMarkets.length})`, [L.withdraw(trader.publicKey, dex, mint, tAta, p.capital, legMarkets)], [trader]);
   const back = BigInt((await conn.getTokenAccountBalance(tAta)).value.amount);
   p = await position();
   log(`withdrawn: wallet holds ${usd(back)} USDC, account collateral ${usd(p.capital)}`);
