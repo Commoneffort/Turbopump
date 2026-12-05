@@ -307,6 +307,7 @@ async function advanceReported(v: C.Vault, u: { price: bigint; publish: number; 
   }
   const { cranks: lagCranks, market } = ready;
   // Our own submission (reporter slot of our key): its publish time only moves forward.
+  await C.loadReporterSet(conn);
   const posted = await conn.getAccountInfo(C.submissionAddress(v.feed!.id, C.reporterIndex(reporter.publicKey)));
   // A price that is already posted (the service's timestamp has not moved since: a stock outside
   // its trading hours, say) is not posted again; the mark only moves to it.
@@ -1137,6 +1138,7 @@ async function priceAndFill(v: C.Vault, b: C.Book, j: { price: bigint; publish: 
   // (No catch-up crank here. Percolator refuses a new price for an asset with positions more than
   // 10 slots behind where it lands, so beyond 6 it goes the usual way, which catches up first.)
   if (slot - Number(a.slotLast) > 6) return false;
+  await C.loadReporterSet(conn);
   const [posted, pf, ta] = await conn.getMultipleAccountsInfo([C.submissionAddress(v.feed!.id, C.reporterIndex(reporter.publicKey)), C.routerPortfolio(r.wallet, r.sub), C.traderAddress(r.wallet, r.sub)]);
   // Without a fee ledger the router lets the account only reduce, and the fill would trade
   // nothing: such a request goes the usual way, which opens the ledger first.
@@ -1787,6 +1789,7 @@ async function refreshUnlistedFeeds(listed: Set<string>) {
       if (!reporter || !j || wall - (posted.get(f.id) ?? 0) < 180) continue;
       posted.set(f.id, wall);
       // (Listing reads the median: the other reporters post every feed too.)
+      await C.loadReporterSet(conn);
       const post = C.reportedPrice(reporter.publicKey, payer.publicKey, f.id, j.price, j.publish, Math.min(j.prev, j.publish - 1));
       const tx = new Transaction().add(...(await budgetFor(post)), ...post);
       try {

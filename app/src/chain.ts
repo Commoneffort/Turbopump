@@ -1630,26 +1630,43 @@ export const requestTrade = (wallet: PublicKey, vault: PublicKey, size: bigint, 
  *  Pyth has not served for `REPORT_FALLBACK_SECS`; in an X1 build it is the source. */
 export const reportAddress = (feedHex: string) => rpda(Buffer.from("report"), Buffer.from(feedHex, "hex"));
 export const REPORT_FALLBACK_SECS = R.fallback_secs;
-/** The router's reporter slots (`percolator_vault::reporter::REPORTERS`, deployment build): 0 the
- *  team's reporter (the executor), 1 the team's second key (the old witness), 2 to 4 for outside
- *  operators (empty: the default key). Keep in step with the program. */
-export const REPORTERS = [
-  "9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk",
-  "DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ",
-  "11111111111111111111111111111111",
-  "11111111111111111111111111111111",
-  "11111111111111111111111111111111",
-].map(k => new PublicKey(k));
-/** How many reporters must agree (X1 deployment; 1 on Solana, where it is only a fallback). */
-export const REPORT_QUORUM = X1 ? 2 : 1;
+/** The reporter set (router `reporters`): who may post prices and how many must agree. The
+ *  reporters govern it themselves (proposals, votes, a 7-day timelock). Read from chain by
+ *  `loadReporterSet`; until then, the deployment build's starting list. */
+export const reporterSetAddress = () => rpda(Buffer.from("reporter_set"));
+export type ReporterSet = { keys: PublicKey[]; quorum: number; version: bigint; seated: bigint[]; onChain: boolean };
+const START_SET: ReporterSet = {
+  keys: ["9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk", "DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ"]
+    .map(k => new PublicKey(k)).concat(Array(6).fill(PublicKey.default)),
+  quorum: X1 ? 2 : 1, version: 0n, seated: Array(8).fill(0n), onChain: false,
+};
+let reporterSetNow: ReporterSet = START_SET;
+let reporterSetAt = 0;
+/** ReporterSet account: magic 8, keys 8x32, seated 8xu64, version u64, quorum u8, bump u8. */
+export function decodeReporterSet(d: Uint8Array): ReporterSet {
+  const keys = Array.from({ length: 8 }, (_, i) => new PublicKey(d.slice(8 + 32 * i, 40 + 32 * i)));
+  const seated = Array.from({ length: 8 }, (_, i) => u64(d, 264 + 8 * i));
+  return { keys, seated, version: u64(d, 328), quorum: d[336], onChain: true };
+}
+/** Refreshes the cached reporter set from chain (at most every `maxAgeMs`). */
+export async function loadReporterSet(conn: Connection, maxAgeMs = 60_000): Promise<ReporterSet> {
+  if (Date.now() - reporterSetAt < maxAgeMs) return reporterSetNow;
+  const a = await conn.getAccountInfo(reporterSetAddress());
+  if (a) reporterSetNow = decodeReporterSet(new Uint8Array(a.data));
+  reporterSetAt = Date.now();
+  return reporterSetNow;
+}
+export const reporterSet = () => reporterSetNow;
+/** How many reporters must agree now. */
+export const reportQuorum = () => reporterSetNow.quorum;
+/** `key`'s seat, or -1. */
+export const reporterIndex = (key: PublicKey) => (key.equals(PublicKey.default) ? -1 : reporterSetNow.keys.findIndex(k => k.equals(key)));
+/** The seated reporters' seats, in order. */
+export const reporterSlots = () => reporterSetNow.keys.flatMap((k, i) => (k.equals(PublicKey.default) ? [] : [i]));
 /** A reporter's price counts in the median only if posted in the last this many slots. */
 export const REPORT_FRESH_SLOTS = 2;
 /** Most a reporter's price may be from the median and still count, in bps. */
 export const REPORT_AGREE_BPS = 150;
-/** `key`'s reporter slot, or -1. */
-export const reporterIndex = (key: PublicKey) => (key.equals(PublicKey.default) ? -1 : REPORTERS.findIndex(k => k.equals(key)));
-/** The filled reporter slots. */
-export const reporterSlots = () => REPORTERS.flatMap((k, i) => (k.equals(PublicKey.default) ? [] : [i]));
 /** Reporter `index`'s own price account for a feed (same layout as the report account). */
 export const submissionAddress = (feedHex: string, index: number) => rpda(Buffer.from("submission"), Buffer.from(feedHex, "hex"), Buffer.from([index]));
 /** One reporter's price for a feed, into its own submission account (signed by that reporter). */
@@ -1658,16 +1675,48 @@ export const postPrice = (reporter: PublicKey, feedHex: string, priceE6: bigint,
   if (index < 0) throw new Error(`${reporter.toBase58()} holds no reporter slot`);
   return new TransactionInstruction({
     programId: ROUTER,
-    keys: [rw(reporter, true), rw(submissionAddress(feedHex, index)), ro(SystemProgram.programId)],
+    keys: [rw(reporter, true), rw(submissionAddress(feedHex, index)), ro(SystemProgram.programId), ro(reporterSetAddress())],
     data: Buffer.concat([new W().u8(11).done(), Buffer.from(feedHex, "hex"), new W().u64(priceE6).u64(BigInt(publish)).u64(BigInt(prev)).done()]),
   });
 };
 /** Sets a feed's report to the median of its reporters' fresh prices (router `AggregatePrice`). */
 export const aggregatePrice = (payer: PublicKey, feedHex: string) => new TransactionInstruction({
   programId: ROUTER,
-  keys: [rw(payer, true), rw(reportAddress(feedHex)), ro(SystemProgram.programId), ...reporterSlots().map(i => ro(submissionAddress(feedHex, i)))],
+  keys: [rw(payer, true), rw(reportAddress(feedHex)), ro(SystemProgram.programId), ro(reporterSetAddress()), ...reporterSlots().map(i => ro(submissionAddress(feedHex, i)))],
   data: Buffer.concat([new W().u8(45).done(), Buffer.from(feedHex, "hex")]),
 });
+/** Reporter-set governance (router tags 46-51). Kinds: 1 seat a key, 2 remove a seat, 3 set the quorum. */
+export const REPORTER_TIMELOCK_SECS = 7 * 86_400;
+export const reporterProposalAddress = (nonce: bigint) => rpda(Buffer.from("reporter_proposal"), new W().u64(nonce).done());
+export const initReporterSet = (payer: PublicKey) => new TransactionInstruction({
+  programId: ROUTER, keys: [rw(payer, true), rw(reporterSetAddress()), ro(SystemProgram.programId)], data: new W().u8(46).done(),
+});
+export const proposeReporterChange = (reporter: PublicKey, nonce: bigint, kind: 1 | 2 | 3, seat: number, quorum: number, key: PublicKey = PublicKey.default) => new TransactionInstruction({
+  programId: ROUTER,
+  keys: [rw(reporter, true), ro(reporterSetAddress()), rw(reporterProposalAddress(nonce)), ro(SystemProgram.programId)],
+  data: Buffer.concat([new W().u8(47).u64(nonce).u8(kind).u8(seat).u8(quorum).done(), key.toBuffer()]),
+});
+export const voteReporterChange = (reporter: PublicKey, nonce: bigint) => new TransactionInstruction({
+  programId: ROUTER, keys: [ro(reporter, true), ro(reporterSetAddress()), rw(reporterProposalAddress(nonce))], data: new W().u8(48).done(),
+});
+export const executeReporterChange = (caller: PublicKey, nonce: bigint, proposer: PublicKey) => new TransactionInstruction({
+  programId: ROUTER, keys: [ro(caller, true), rw(reporterSetAddress()), rw(reporterProposalAddress(nonce)), rw(proposer)], data: new W().u8(49).done(),
+});
+export const closeReporterProposal = (caller: PublicKey, nonce: bigint, proposer: PublicKey) => new TransactionInstruction({
+  programId: ROUTER, keys: [ro(caller, true), ro(reporterSetAddress()), rw(reporterProposalAddress(nonce)), rw(proposer)], data: new W().u8(50).done(),
+});
+export const removeSilentReporter = (caller: PublicKey, seat: number) => new TransactionInstruction({
+  programId: ROUTER,
+  keys: [ro(caller, true), rw(reporterSetAddress()), ro(submissionAddress(FEEDS.find(f => f.symbol === "BTC")!.id, seat))],
+  data: new W().u8(51).u8(seat).done(),
+});
+/** A reporter-set proposal: magic 8, key 32, proposer 32, version, nonce, created, approved (8 each), kind, seat, quorum, votes. */
+export function decodeReporterProposal(d: Uint8Array) {
+  return {
+    key: new PublicKey(d.slice(8, 40)), proposer: new PublicKey(d.slice(40, 72)), version: u64(d, 72), nonce: u64(d, 80),
+    created: Number(i64(d, 88)), approved: Number(i64(d, 96)), kind: d[104], seat: d[105], quorum: d[106], votes: d[107],
+  };
+}
 /** A reporter's price and the median right after it, in one go (what the executor sends). */
 export const reportedPrice = (reporter: PublicKey, payer: PublicKey, feedHex: string, priceE6: bigint, publish: number, prev: number) =>
   [postPrice(reporter, feedHex, priceE6, publish, prev), aggregatePrice(payer, feedHex)];

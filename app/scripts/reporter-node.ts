@@ -1,9 +1,10 @@
-// A price reporter for the router's on-chain median (any of the router's reporter slots: the
-// team's second key keys/witness-keypair.json today, outside operators' keys later).
+// A price reporter for the router's on-chain median: any key seated in the router's reporter set
+// (the team's second key keys/witness-keypair.json today; outside operators once the reporters
+// vote them in: scripts/reporters.ts).
 //
 // Every REPORTER_EVERY_MS it posts its own price for each feed into its own submission account
 // (one transaction for all feeds). The router's `AggregatePrice` takes the median of the prices
-// posted in the last REPORT_FRESH_SLOTS (2) slots and keeps it only if REPORT_QUORUM reporters
+// posted in the last REPORT_FRESH_SLOTS (2) slots and keeps it only if the set's quorum of reporters
 // agree within REPORT_AGREE_BPS. A price older than that does not count, so a reporter posts about
 // every slot: then every price in the median a request fills at was posted after the request.
 // One reporter, or one price source, alone cannot move a market.
@@ -24,8 +25,9 @@ import * as C from "../src/chain";
 const env = (k: string) => process.env[`REPORTER_${k}`] ?? process.env[`WITNESS_${k}`];
 const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed" });
 const key = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(env("KEY") ?? "../keys/witness-keypair.json", "utf8"))));
-const index = C.reporterIndex(key.publicKey);
-if (index < 0) throw new Error(`${key.publicKey.toBase58()} holds no reporter slot in this router build`);
+await C.loadReporterSet(conn, 0);
+let index = C.reporterIndex(key.publicKey);
+if (index < 0) throw new Error(`${key.publicKey.toBase58()} holds no seat in the reporter set`);
 const SOURCE = env("PRICES") ?? "http://127.0.0.1:8092";
 const SYMBOLS = (env("SYMBOLS") ?? C.FEEDS.map(f => f.symbol).join(",")).split(",").map(s => s.trim()).filter(Boolean);
 const EVERY = Number(process.env.REPORTER_EVERY_MS ?? 400);
@@ -40,6 +42,11 @@ let quotes = new Map<string, { price: number; t: number }>();
 let quotesAt = 0;
 
 async function pass() {
+  // Our seat can change only by a vote (or removal for silence): re-read the set every minute.
+  await C.loadReporterSet(conn);
+  const seat = C.reporterIndex(key.publicKey);
+  if (seat < 0) throw new Error("no longer seated in the reporter set");
+  if (seat !== index) { index = seat; last.clear(); }
   // Quotes at most once a second (the price service's own pace).
   if (Date.now() - quotesAt > 1000) {
     const r = await fetch(`${SOURCE}/v1/prices?symbols=${feeds.map(f => f.symbol.toLowerCase()).join(",")}`, { signal: AbortSignal.timeout(5_000) });

@@ -349,6 +349,14 @@ pub const TAG_REMOVE_SHIELD: u8 = 43;
 pub const TAG_OPEN_LIQ_TAPE: u8 = 44;
 /// Anyone: the median of the reporters' fresh prices for a feed into its report account.
 pub const TAG_AGGREGATE_PRICE: u8 = 45;
+/// The reporter set (`reporters`): anyone creates it once from the build's starting list; reporters
+/// propose and vote on changes, which anyone applies after the timelock; anyone removes a silent one.
+pub const TAG_INIT_REPORTER_SET: u8 = 46;
+pub const TAG_PROPOSE_REPORTER_CHANGE: u8 = 47;
+pub const TAG_VOTE_REPORTER_CHANGE: u8 = 48;
+pub const TAG_EXECUTE_REPORTER_CHANGE: u8 = 49;
+pub const TAG_CLOSE_REPORTER_PROPOSAL: u8 = 50;
+pub const TAG_REMOVE_SILENT_REPORTER: u8 = 51;
 /// Widest trail, in basis points.
 pub const MAX_TRAIL_BPS: u64 = 5_000;
 /// Shortest time between two slices of a TWAP order, and the most slices one can have.
@@ -505,6 +513,13 @@ pub enum RouterError {
     ShieldNotNeeded,
     /// The shield's total, the token approval or the wallet's balance is used up.
     ShieldSpent,
+    /// A reporter-set proposal made for an earlier version of the set, or not approved in time.
+    ProposalStale,
+    /// A reporter-set change applied before its approval plus `reporters::TIMELOCK_SECS`, or
+    /// one not approved yet.
+    Timelocked,
+    /// `RemoveSilentReporter` on a reporter that posted a BTC price within `reporters::SILENT_SLOTS`.
+    NotSilent,
 }
 
 impl From<RouterError> for ProgramError {
@@ -540,6 +555,12 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
         TAG_SETTLE => settle(program_id, accounts, u64_at(0)?),
         TAG_POST_PRICE => post_price(program_id, accounts, rest),
         TAG_AGGREGATE_PRICE => aggregate_price(program_id, accounts, rest),
+        TAG_INIT_REPORTER_SET => reporters::init_set(program_id, accounts),
+        TAG_PROPOSE_REPORTER_CHANGE => reporters::propose(program_id, accounts, rest),
+        TAG_VOTE_REPORTER_CHANGE => reporters::vote(program_id, accounts),
+        TAG_EXECUTE_REPORTER_CHANGE => reporters::execute(program_id, accounts),
+        TAG_CLOSE_REPORTER_PROPOSAL => reporters::close_proposal(program_id, accounts),
+        TAG_REMOVE_SILENT_REPORTER => reporters::remove_silent(program_id, accounts, rest),
         TAG_PLACE_ORDER => place_order(program_id, accounts, rest),
         TAG_CANCEL_ORDER => cancel_order(program_id, accounts),
         TAG_TRIGGER_ORDER => trigger_order(program_id, accounts),
@@ -686,6 +707,7 @@ pub mod quote;
 pub mod session;
 pub mod shield;
 pub mod liqtape;
+pub mod reporters;
 
 // ---- accounts ----
 
@@ -1821,10 +1843,11 @@ fn settle_order(order_ai: &AccountInfo, mut o: Order, traded: i128, wallet: &Acc
 }
 
 /// Posts one reporter's price for a feed into that reporter's own submission account. Only a key
-/// in `reporter::REPORTERS` can, and only into its own slot's account. The price moves nothing by
-/// itself: `AggregatePrice` takes the median of the reporters' fresh submissions.
+/// seated in the reporter set (`reporters`) can, and only into its own seat's account. The price
+/// moves nothing by itself: `AggregatePrice` takes the median of the reporters' fresh submissions.
 ///
-/// Accounts: 0 reporter [s, w], 1 its submission account for the feed [w], 2 system program.
+/// Accounts: 0 reporter [s, w], 1 its submission account for the feed [w], 2 system program,
+/// 3 the reporter set.
 /// Data: feed id [32], price (e6, u64), publish time (i64), previous publish time (i64).
 #[inline(never)]
 fn post_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
@@ -1834,7 +1857,8 @@ fn post_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
     signer(reporter_ai)?;
     writable(sub_ai)?;
     key_is(system, &system_program::ID)?;
-    let index = reporter::reporter_index(reporter_ai.key).ok_or(RouterError::NotReporter)?;
+    let set = reporters::load_set(acc(accounts, 3)?, program_id)?;
+    let index = set.seat_of(reporter_ai.key).ok_or(RouterError::NotReporter)?;
     if data.len() != 56 {
         return Err(RouterError::InvalidInstruction.into());
     }
@@ -1917,8 +1941,8 @@ fn write_price<'a>(
 /// nothing but the moment, and only a fresh median counts.
 ///
 /// Accounts: 0 payer [s, w] (pays the report account's rent the first time), 1 the feed's report
-/// account [w], 2 system program, then the submission account for the feed of every filled slot of
-/// `reporter::REPORTERS`, in slot order. Data: feed id [32].
+/// account [w], 2 system program, 3 the reporter set, then the submission account for the feed of
+/// every seated reporter, in seat order. Data: feed id [32].
 #[inline(never)]
 fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let payer = acc(accounts, 0)?;
@@ -1931,17 +1955,13 @@ fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -
     let (key, bump) = reporter::report_address(&feed);
     key_is(report_ai, &key)?;
     let clock = Clock::get()?;
-    // Every filled reporter slot's submission account, in slot order: the caller cannot leave a
+    // Every seated reporter's submission account, in seat order: the caller cannot leave a
     // reporter out to pick which prices make the median.
-    let mut subs = Vec::with_capacity(reporter::REPORTERS.len());
-    let mut next = 3;
-    for (index, k) in reporter::REPORTERS.iter().enumerate() {
-        if *k == Pubkey::default() {
-            continue;
-        }
-        let ai = acc(accounts, next)?;
-        next += 1;
-        key_is(ai, &reporter::submission_address(&feed, index as u8).0)?;
+    let set = reporters::load_set(acc(accounts, 3)?, program_id)?;
+    let mut subs = Vec::with_capacity(reporters::MAX_SEATS);
+    for (n, index) in set.seats().into_iter().enumerate() {
+        let ai = acc(accounts, 4 + n)?;
+        key_is(ai, &reporter::submission_address(&feed, index).0)?;
         if ai.owner != program_id {
             continue; // that reporter has never posted for this feed
         }
@@ -1950,7 +1970,7 @@ fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -
         let (slot, _) = reporter::posted_slots(&d);
         subs.push(reporter::Submission { price: u.price as u64, publish_time: u.publish_time, slot });
     }
-    let a = reporter::aggregate(&subs, clock.slot, reporter::QUORUM).ok_or(RouterError::WitnessDisagrees)?;
+    let a = reporter::aggregate(&subs, clock.slot, set.quorum as usize).ok_or(RouterError::WitnessDisagrees)?;
     // The publish time never goes back, whichever reporters made the quorum this time.
     let mut publish = a.publish_time;
     let mut prev = publish.saturating_sub(1);

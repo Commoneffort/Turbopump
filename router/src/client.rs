@@ -188,7 +188,7 @@ pub fn request_close(payer: &Pubkey, t: &TraderKeys, vault: &Pubkey) -> Instruct
     }
 }
 
-/// Posts reporter `index`'s price for `feed` into its own submission account (signed by it).
+/// Posts the reporter in seat `index` its price for `feed`, into its own submission account.
 pub fn post_price(reporter: &Pubkey, index: u8, feed: &[u8; 32], price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Instruction {
     let mut data = vec![TAG_POST_PRICE];
     data.extend_from_slice(feed);
@@ -197,22 +197,102 @@ pub fn post_price(reporter: &Pubkey, index: u8, feed: &[u8; 32], price_e6: u64, 
     data.extend_from_slice(&prev_publish_time.to_le_bytes());
     Instruction {
         program_id: crate::id(),
-        accounts: vec![AccountMeta::new(*reporter, true), w(percolator_vault::reporter::submission_address(feed, index).0), ro(system_program::ID)],
+        accounts: vec![
+            AccountMeta::new(*reporter, true),
+            w(percolator_vault::reporter::submission_address(feed, index).0),
+            ro(system_program::ID),
+            ro(crate::reporters::set_address(&id()).0),
+        ],
         data,
     }
 }
 
-/// Sets `feed`'s report to the median of all its reporters' fresh submissions (anyone may send it).
-pub fn aggregate_price(payer: &Pubkey, feed: &[u8; 32]) -> Instruction {
+/// Sets `feed`'s report to the median of the seated reporters' fresh submissions (`seats`: the
+/// reporter set's seated seats, in order). Anyone may send it.
+pub fn aggregate_price(payer: &Pubkey, feed: &[u8; 32], seats: &[u8]) -> Instruction {
     let mut data = vec![TAG_AGGREGATE_PRICE];
     data.extend_from_slice(feed);
-    let mut accounts = vec![AccountMeta::new(*payer, true), w(percolator_vault::reporter::report_address(feed).0), ro(system_program::ID)];
-    for (i, k) in percolator_vault::reporter::REPORTERS.iter().enumerate() {
-        if *k != Pubkey::default() {
-            accounts.push(ro(percolator_vault::reporter::submission_address(feed, i as u8).0));
-        }
+    let mut accounts = vec![
+        AccountMeta::new(*payer, true),
+        w(percolator_vault::reporter::report_address(feed).0),
+        ro(system_program::ID),
+        ro(crate::reporters::set_address(&id()).0),
+    ];
+    for &i in seats {
+        accounts.push(ro(percolator_vault::reporter::submission_address(feed, i).0));
     }
     Instruction { program_id: crate::id(), accounts, data }
+}
+
+/// Creates the reporter set from the build's starting list (anyone, once).
+pub fn init_reporter_set(payer: &Pubkey) -> Instruction {
+    Instruction {
+        program_id: id(),
+        accounts: vec![AccountMeta::new(*payer, true), w(crate::reporters::set_address(&id()).0), ro(system_program::ID)],
+        data: vec![TAG_INIT_REPORTER_SET],
+    }
+}
+
+/// A reporter proposes a change to the reporter set (`reporters::KIND_*`).
+pub fn propose_reporter_change(reporter: &Pubkey, nonce: u64, kind: u8, seat: u8, quorum: u8, key: &Pubkey) -> Instruction {
+    let mut data = vec![TAG_PROPOSE_REPORTER_CHANGE];
+    data.extend_from_slice(&nonce.to_le_bytes());
+    data.extend_from_slice(&[kind, seat, quorum]);
+    data.extend_from_slice(key.as_ref());
+    Instruction {
+        program_id: id(),
+        accounts: vec![
+            AccountMeta::new(*reporter, true),
+            ro(crate::reporters::set_address(&id()).0),
+            w(crate::reporters::proposal_address(&id(), nonce).0),
+            ro(system_program::ID),
+        ],
+        data,
+    }
+}
+
+/// A reporter votes for a proposal.
+pub fn vote_reporter_change(reporter: &Pubkey, nonce: u64) -> Instruction {
+    Instruction {
+        program_id: id(),
+        accounts: vec![AccountMeta::new_readonly(*reporter, true), ro(crate::reporters::set_address(&id()).0), w(crate::reporters::proposal_address(&id(), nonce).0)],
+        data: vec![TAG_VOTE_REPORTER_CHANGE],
+    }
+}
+
+fn proposal_ix(tag: u8, caller: &Pubkey, nonce: u64, proposer: &Pubkey) -> Instruction {
+    Instruction {
+        program_id: id(),
+        accounts: vec![
+            AccountMeta::new_readonly(*caller, true),
+            w(crate::reporters::set_address(&id()).0),
+            w(crate::reporters::proposal_address(&id(), nonce).0),
+            w(*proposer),
+        ],
+        data: vec![tag],
+    }
+}
+/// Applies an approved change after the timelock (anyone).
+pub fn execute_reporter_change(caller: &Pubkey, nonce: u64, proposer: &Pubkey) -> Instruction {
+    proposal_ix(TAG_EXECUTE_REPORTER_CHANGE, caller, nonce, proposer)
+}
+/// Closes a proposal that can no longer apply (anyone); its rent goes back to the proposer.
+pub fn close_reporter_proposal(caller: &Pubkey, nonce: u64, proposer: &Pubkey) -> Instruction {
+    let mut ix = proposal_ix(TAG_CLOSE_REPORTER_PROPOSAL, caller, nonce, proposer);
+    ix.accounts[1].is_writable = false;
+    ix
+}
+/// Removes the reporter in `seat` if it has posted no BTC price for `reporters::SILENT_SLOTS`.
+pub fn remove_silent_reporter(caller: &Pubkey, seat: u8) -> Instruction {
+    Instruction {
+        program_id: id(),
+        accounts: vec![
+            AccountMeta::new_readonly(*caller, true),
+            w(crate::reporters::set_address(&id()).0),
+            ro(percolator_vault::reporter::submission_address(&percolator_vault::feeds::MAJOR_FEEDS[0], seat).0),
+        ],
+        data: vec![TAG_REMOVE_SILENT_REPORTER, seat],
+    }
 }
 
 /// Queues the settlement of a vault's epoch at the first Pyth price after its target time.

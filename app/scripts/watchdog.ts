@@ -98,6 +98,8 @@ async function witness(): Promise<number> {
     } catch (e: any) { say("witness refill failed:", String(e?.message ?? e).slice(0, 120)); }
   }
   // Its prices (reporter slot 1): a median needs a quorum of reporters posting every slot or two.
+  await C.loadReporterSet(conn);
+  if (C.reporterIndex(w) < 0) return sent;
   const accs = await conn.getMultipleAccountsInfo(C.FEEDS.map(f => C.submissionAddress(f.id, C.reporterIndex(w))));
   const slot = await conn.getSlot("confirmed");
   const stale = C.FEEDS.filter((_, i) => !accs[i] || slot - C.decodeReport(new Uint8Array(accs[i]!.data)).slot > 150).map(f => f.symbol);

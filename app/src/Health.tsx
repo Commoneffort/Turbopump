@@ -48,6 +48,7 @@ async function readHealth(): Promise<Health> {
   // Percolator's header totals (from byte 749): collateral it holds, insurance, accounts' capital,
   // profit it has booked to accounts.
   const [held, insurance, capital, profit] = [0, 1, 2, 3].map(i => u128(m.data, 749 + 16 * i));
+  if (C.X1) await C.loadReporterSet(view).catch(() => null);
   const vaults = (await C.listVaults(view)).filter(v => v.canonical && v.status === 1 && v.lastNav > 0n);
   const now = Date.now() / 1000;
   const rows: VaultRow[] = [];
@@ -159,8 +160,8 @@ export default function HealthPage({ tick }: { tick: number }) {
       {C.X1 && (
         <p className="muted small">
           X1 prices: each reporter key posts its own price from its own source, and the price a market moves to is their median. It counts
-          only prices from the last {C.REPORT_FRESH_SLOTS} slots and needs {C.REPORT_QUORUM} reporters within {C.REPORT_AGREE_BPS / 100}% of it, so no single key moves a market.
-          Today the team holds the {C.reporterSlots().length} filled reporter slots; outside operators take the rest.
+          only prices from the last {C.REPORT_FRESH_SLOTS} slots and needs {C.reportQuorum()} reporters within {C.REPORT_AGREE_BPS / 100}% of it, so no single key moves a market.
+          {C.reporterSlots().length} reporters are seated; they vote on who joins or leaves, and every change waits 7 days before it applies.
         </p>
       )}
       {h && <p className="muted small">Read {ago((Date.now() - h.at) / 1000)}. "Price" is how old the price each market last moved to is.</p>}

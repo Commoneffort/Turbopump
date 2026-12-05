@@ -141,8 +141,14 @@ So the natural liquidity provider on Percolator is the operator of a market, not
 | 8 | `RequestClose` | anyone, for any trader | Queues a forced close: a close-out on a close-only market (unilateral reduce at the mark), or the liquidation of an account below its liquidation level (partly closed against the vault if still below at the fill price) |
 | 9 | `RequestSettle` | anyone | Queues the settlement of a vault's epoch at the first Pyth price after its target |
 | 10 | `Settle` | anyone | Rolls the vault's epoch at that price, with its position open |
-| 11 | `PostPrice` | a reporter key (`reporter::REPORTERS`) | Writes that reporter's price for a feed into its own submission account; moves nothing by itself |
+| 11 | `PostPrice` | a reporter seated in the reporter set | Writes that reporter's price for a feed into its own submission account; moves nothing by itself |
 | 45 | `AggregatePrice` | anyone | Sets a feed's report to the median of every reporter's submission posted in the last 2 slots, only when `reporter::QUORUM` agree within 1.5%; all filled reporter slots must be passed, in order |
+| 46 | `InitReporterSet` | anyone, once | Creates the reporter set from the build's starting list; after that the compiled list is not read |
+| 47 | `ProposeReporterChange` | a seated reporter | Proposes seating a key, removing a seat, or a new quorum; its own vote counts |
+| 48 | `VoteReporterChange` | a seated reporter | Votes for a proposal; approved at more than half of the seated (and at least the quorum) |
+| 49 | `ExecuteReporterChange` | anyone | Applies an approved change 7 days after approval; bumps the set's version (other proposals go stale) |
+| 50 | `CloseReporterProposal` | anyone | Closes a stale or expired proposal; rent back to the proposer |
+| 51 | `RemoveSilentReporter` | anyone (X1) | Removes a reporter with no BTC price for about a day |
 | 12 / 13 | `PlaceOrder` / `CancelOrder` | trader | Creates or removes a standing order: stop, take profit, trailing stop, limit or TWAP |
 | 14 | `TriggerOrder` | anyone | Queues the trade of an order whose condition holds against the vault's mark, or removes an order that can no longer do anything |
 | 15 | `OpenStats` | anyone, for any trader | Opens the account's track record, starting from its equity now. From then on `Deposit` and `Withdraw` book what they move in it and every `Fill` books the account's equity, so profit (equity minus the start minus net deposits), profitable days, volume and the last 16 fills are the router's own figures |
@@ -248,7 +254,7 @@ X1 has no Pyth, so the vault and router are built with `--features devnet,x1`: t
 market lists at, its mark, and every fill, settlement and liquidation price is the one the
 router's reporter key posts (`PostPrice`), taken from an exchange-median price service. The rule
 that a request fills at the first price at or after its target is the same; what differs is the
-trust: on X1 the price is the median of the router's reporter keys (`reporter::REPORTERS`, each posting into its own account; `AggregatePrice` keeps the median of the prices from the last 2 slots only when `QUORUM` reporters agree within 1.5%, and every reporter account must be passed). The reporters are trusted together; today the team holds the two filled slots, and three are kept for outside operators (`app/scripts/reporter-node.ts`). See SECURITY.md.
+trust: on X1 the price is the median of the router's reporter keys (`reporter::REPORTERS`, each posting into its own account; `AggregatePrice` keeps the median of the prices from the last 2 slots only when `QUORUM` reporters agree within 1.5%, and every reporter account must be passed). The reporters are trusted together. Who reports is kept in an on-chain reporter set that the reporters govern themselves (`router/src/reporters.rs`: proposals, majority votes, a 7-day timelock, removal of a silent reporter by anyone; `app/scripts/reporters.ts`); today the team holds the two seated keys, and outside operators join by the reporters' vote (`app/scripts/reporter-node.ts`). See SECURITY.md.
 
 **Markets (19):** SOL, BTC, ETH, HYPE, ZEC, FARTCOIN, gold (XAU), silver (XAG), TSLA, NVDA,
 MSTR, AAPL, GOOGL, META, AMD, COIN, PLTR, SPCX, SPY: everything the price service has except

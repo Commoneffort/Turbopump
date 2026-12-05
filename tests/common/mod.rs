@@ -526,9 +526,20 @@ impl World {
         self.reporter_kp(1)
     }
 
+    /// The router's reporter set, created from the build's starting list on first use.
+    pub fn reporter_set(&mut self) -> percolator_router::reporters::ReporterSet {
+        let key = percolator_router::reporters::set_address(&percolator_router::id()).0;
+        if self.env.svm.get_account(&key).map_or(true, |a| a.data.is_empty()) {
+            let payer = Keypair::new();
+            self.env.svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+            self.send(vec![rclient::init_reporter_set(&payer.pubkey())], &[&payer]).expect("init reporter set");
+        }
+        bytemuck::pod_read_unaligned(&self.env.svm.get_account(&key).unwrap().data)
+    }
+
     /// Posts `signer`'s own submission for the vault's feed; returns its account.
     pub fn submit(&mut self, signer: &Keypair, price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Result<Pubkey, String> {
-        let index = percolator_vault::reporter::reporter_index(&signer.pubkey()).unwrap_or(0);
+        let index = self.reporter_set().seat_of(&signer.pubkey()).unwrap_or(0);
         let mut ix = rclient::post_price(&signer.pubkey(), index, &FEED, price_e6, publish_time, prev_publish_time);
         ix.accounts[0].pubkey = signer.pubkey();
         self.send(vec![ix], &[signer])?;
@@ -539,7 +550,8 @@ impl World {
     pub fn aggregate(&mut self) -> Result<Pubkey, String> {
         let payer = Keypair::new();
         self.env.svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
-        self.send(vec![rclient::aggregate_price(&payer.pubkey(), &FEED)], &[&payer])?;
+        let seats = self.reporter_set().seats();
+        self.send(vec![rclient::aggregate_price(&payer.pubkey(), &FEED, &seats)], &[&payer])?;
         Ok(percolator_vault::reporter::report_address(&FEED).0)
     }
 

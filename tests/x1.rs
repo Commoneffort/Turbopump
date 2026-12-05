@@ -404,11 +404,13 @@ fn a_price_needs_a_quorum_of_fresh_agreeing_reporters() {
         w.submit(&kp, if i < 2 { p4 * 1012 / 1000 } else { p4 }, t, t - 1).unwrap();
     }
     let payer = w.reporter_kp(0);
-    let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED);
+    let seats = w.reporter_set().seats();
+    let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED, &seats);
     ix.accounts.pop();
     assert!(w.send(vec![ix], &[&payer]).is_err(), "a reporter left out");
-    let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED);
-    ix.accounts.swap(3, 4);
+    let seats = w.reporter_set().seats();
+    let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED, &seats);
+    ix.accounts.swap(4, 5);
     assert!(w.send(vec![ix], &[&payer]).is_err(), "out of order");
     w.aggregate().unwrap();
     w.advance_to(report).unwrap();

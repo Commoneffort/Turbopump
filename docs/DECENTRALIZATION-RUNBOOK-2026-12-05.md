@@ -254,16 +254,41 @@ Options:
 - Tests: 199 pass (median, quorum, 1 outlier, 2 colluding of 5, spread → dial, stale submissions,
   caller leaving a reporter out or reordering, a reporter writing another's slot).
 
-### 7.2 Still to do for the price
+### 7.2 Who chooses reporters: the reporters (option C, built 2026-12-05)
 
-1. Recruit outside operators for slots 2–4 (other X1 validators, X1's oracle team). Each runs
-   `reporter-node.ts` on their own machine with their own exchange sources; give them the key slot
-   by compiling their public key into `REPORTERS` (one router upgrade).
-2. Then set the X1 `QUORUM` to 3 (same upgrade). From then on no team key, and no two, set a price.
-3. Changing the reporter set is an upgrade, so it falls under the Stage 2 multisig + timelock: users
-   see a reporter change coming before it applies.
-4. Move the team's second key to a separate machine with its own provider (today both team keys run
+Decided by the user: the reporters govern their own set. Built in `router/src/reporters.rs`:
+
+- The seats (up to 8) and the quorum live in an on-chain account (`["reporter_set"]`). Anyone creates
+  it once (`InitReporterSet`, tag 46) from the build's starting list; after that the compiled
+  `REPORTERS` list is never read. `PostPrice` and `AggregatePrice` read the set.
+- A seated reporter proposes (tag 47): seat a key in an empty seat, remove a seat, or set the
+  quorum. Reporters vote (tag 48). Approved at **more than half of the seated reporters, and at
+  least the quorum**. Then a **7-day timelock**; after it anyone applies it (tag 49).
+- Every applied change bumps the set's version; proposals made for an older version can't apply
+  and anyone closes them (tag 50), as anyone can close one not approved within 30 days.
+- **Silent reporters**: on X1 anyone removes a reporter with no BTC price for ~1 day (216,000 slots)
+  without a vote (tag 51). Not on Solana, where reporters only post when Pyth fails.
+- **Limits no vote can break**: the quorum stays above half of the seated reporters and at most
+  their number; seating a reporter raises it to keep it above half (2 of 2 → 2 of 3 → 3 of 4 →
+  3 of 5); a removal that would leave fewer reporters than the quorum is refused.
+- Tools: `app/scripts/reporters.ts` (status, init, propose-add/remove/quorum, vote, execute,
+  close, remove-silent).
+- What still overrides it: the program upgrade key. Stage 2 (multisig + timelock) and Stage 4
+  (burn) close that.
+
+Deploy step (both networks): after the router upgrade, run
+`NETWORK=… npx tsx scripts/reporters.ts init` **before** restarting the executor and reporter nodes:
+`PostPrice` refuses every post until the set exists.
+
+### 7.3 Still to do for the price
+
+1. Recruit outside operators (other X1 validators, X1's oracle team). Each runs
+   `reporter-node.ts` on their own machine with their own exchange sources. Seating each one is a
+   reporters' vote plus 7 days; no program upgrade.
+2. With 5 seated the quorum is 3 of 5 automatically; from then on no team key, and no two, set a price.
+3. Move the team's second key to a separate machine with its own provider (today both team keys run
    on one server).
+4. Reporter pay: the capped work pool (proposed, not built) would pay reporters per accepted median.
 
 ## 8. Fee and treasury decisions (2026-12-05)
 
