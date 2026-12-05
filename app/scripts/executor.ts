@@ -670,8 +670,12 @@ const altFile = () => `../deploy/logs/alt-${C.NETWORK}-${payer.publicKey.toBase5
 async function ensureAlt(vaults: C.Vault[]) {
   if (!ALT_ON || !vaults.length) return;
   const want = new Set<string>([C.MARKET, C.ROUTER, C.VAULT_PROGRAM, C.PERCOLATOR, C.routerAuthority(), C.tiersAddress(), SystemProgram.programId, ComputeBudgetProgram.programId, SYSVAR_CLOCK_PUBKEY,
+    C.reporterSetAddress(),
     ...(reporter ? [reporter.publicKey] : []),
-    ...vaults.flatMap(v => [v.key, C.bookAddress(v.key), v.lpPortfolio, v.delegate, C.carryAddress(v.key), C.rangeAddress(v.key), ...(v.feed ? [C.reportAddress(v.feed.id), C.witnessAddress(v.feed.id)] : [])]),
+    // (A price is the median of every seated reporter's submission, so a fill with its price names
+    // them all, and the feed's tally: about 230 bytes without the table.)
+    ...vaults.flatMap(v => [v.key, C.bookAddress(v.key), v.lpPortfolio, v.delegate, C.carryAddress(v.key), C.rangeAddress(v.key),
+      ...(v.feed ? [C.reportAddress(v.feed.id), C.tallyAddress(v.feed.id), ...C.reporterSlots().map(i => C.submissionAddress(v.feed!.id, i))] : [])]),
   ].map(k => k.toBase58()));
   // (Signers cannot be read from a table: the reporter signs its price posts, so it stays out.)
   if (reporter) want.delete(reporter.publicKey.toBase58());
@@ -702,11 +706,11 @@ async function recentBlockhash() {
   return blockhash.hash;
 }
 /** Sends `ixs` signed by the payer: through the lookup table when there is one. */
-async function sendIxs(ixs: TransactionInstruction[], skipPreflight = true) {
-  if (!ALTS.length) return conn.sendTransaction(new Transaction().add(...ixs), [payer], { skipPreflight });
+async function sendIxs(ixs: TransactionInstruction[], skipPreflight = true, signers: Keypair[] = []) {
+  if (!ALTS.length) return conn.sendTransaction(new Transaction().add(...ixs), [payer, ...signers], { skipPreflight });
   const msg = new TransactionMessage({ payerKey: payer.publicKey, recentBlockhash: await recentBlockhash(), instructions: ixs }).compileToV0Message(ALTS);
   const tx = new VersionedTransaction(msg);
-  tx.sign([payer]);
+  tx.sign([payer, ...signers]);
   return conn.sendTransaction(tx, { skipPreflight });
 }
 
@@ -1157,9 +1161,11 @@ async function priceAndFill(v: C.Vault, b: C.Book, j: { price: bigint; publish: 
     C.advanceMark(v, C.reportAddress(v.feed!.id), market),
     C.fillRequest(payer.publicKey, v, r, true),
   ];
-  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: Number(process.env.ONE_TX_UNITS ?? 1_200_000) }), ...ixs);
+  // (Through the lookup table: the median names every reporter's submission and the tally, which
+  // without it makes this transaction about 160 bytes too large.)
+  const all = [ComputeBudgetProgram.setComputeUnitLimit({ units: Number(process.env.ONE_TX_UNITS ?? 1_200_000) }), ...ixs];
   try {
-    const sig = await conn.sendTransaction(tx, [payer, reporter], { skipPreflight: true });
+    const sig = await sendIxs(all, true, [reporter]);
     await confirmed(sig);
     const st = (await conn.getSignatureStatuses([sig]).catch(() => null))?.value?.[0];
     if (st?.err) throw new Error(JSON.stringify(st.err));
