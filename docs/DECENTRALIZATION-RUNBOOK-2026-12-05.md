@@ -152,8 +152,39 @@ percolator-lean `74d0e1b`).
   only the taker's — router as matcher is the candidate seam. (5) `oracleAuth` is frozen at market
   birth: our pusher key (or an OracleAdapter PDA) becomes permanent per market.
 
-**Stage 0b — router seam: NEXT.** Minimal router-owned PDA portfolios + CPI into op11 (router signs both
-sides) and op23 (router as matcher); measure CU, confirm feature gaps (funding, liens, carry, 8-leg cap).
+**Stage 0b — router seam: DONE 2026-12-05 (X1 testnet).** Seam program `4hNu3wjnMRp8LBLReFyEzsHq7hKNocyUE3G6RmmkRS6t`
+(stand-in for the router; source + script in `spikes/lean-v2-seam/`, result `_spike_lean_v2/seam-flow.result.json`).
+A fresh lean market (`C5GusVB5…`) whose `oracleAuth` is the router's PDA, priced from our LIVE 5-reporter
+BTC median (router AggregatePrice → seam reads the report → op 4), then:
+- Router-owned portfolios: op 5 with an owner PDA `["owner", wallet]` works (portfolio at a seam PDA,
+  created by the seam, owned by the engine). Deposits (op 6) stay permissionless.
+- **op 11 with the router signing BOTH sides works**: open + close 0.01 BTC at the median (43,564 →
+  43,554), capital accounted, then op 7 withdraw signed by the router PDA paid alice all of it.
+- **op 23 with the router as matcher works** when the trader signs the trade themselves (EOA portfolio):
+  the engine calls the router back for the quote (here: the mark, full size).
+- **op 23 with the router as caller AND matcher is impossible**: "Cross-program invocation reentrancy
+  not allowed" (router → engine → router). So delayed/executor fills cannot use op 23.
+- CU (one tx: median + mark + fill): router median 27.7k (engine-independent) · op 4 0.6k · **op 11
+  engine 4.1k** (v16 trade ≈ 129k) · seam overhead ~25k, mostly `find_program_address` — pass bumps
+  in the real router. op 23 engine 10.7k including the router's 5k quote callback.
+
+**Seam decision: op 11, router-owned portfolios, router PDA as each market's oracle authority** — the same
+custody shape as v16 today. op 23 stays available for a later "trader signs, instant fill" lane (the
+maker lane), not for delayed fills.
+
+Design points found for Stage 1:
+1. The mark is market-wide and moves one clamped step per slot (`maxMoveBps ≤ 1500`, halved on
+   consecutive slots). The router pushes the CURRENT median as mark each slot; a request's delayed
+   target-slot price is applied with op 11's `execPrice` (spread moved between the two parties,
+   clamped to `maxMoveBps` of mark). Big gaps → the fill waits for the ramp, as `isRamping` does for op 23.
+2. `oracleAuth` is frozen per market: the router's oracle PDA seeds can never change, or markets are
+   orphaned. Good for decentralization (no human key), but pick the seeds once.
+3. One oracle step per slot (err 126): batch every fill of a slot behind one push.
+4. 8 legs per portfolio = 8 markets per cross-margin account (X1 runs 5); isolated sub-accounts map
+   to separate portfolios (`["pfl", wallet, sub]`).
+5. Funding is built into op 4 (`fundingCfg`); ours is off today (create markets with funding off).
+   Carry, liens, fees to the vault, sessions, copy, risk dial stay router-side ledgers.
+6. `CreateMarket` caps `maxOi × price ≤ $100B` (a 10 M-unit cap failed at BTC's price; 1,000 BTC passed).
 
 ### Stage 1 — Port the router's engine interface to lean v2
 - Dual-ABI parse/CPI layer (v16 + v2), dispatch by account data length.

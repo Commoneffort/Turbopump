@@ -1,0 +1,41 @@
+{
+  "aliceOwnerIsRouterPda": true,
+  "op11": {
+    "openMark": 43564.077595,
+    "closeMark": 43554.236647,
+    "aliceCapBefore": 1000,
+    "aliceCapAfter": 999.465949
+  },
+  "withdrawn": 999.465949,
+  "withdrawOk": true,
+  "op23RouterAsMatcher": "works",
+  "op23RouterCallerAndMatcher": "refused: Program E3ZM3KmZuW2s6fn4cp9mnv3vKdKxsK9RDYwV2Kmqvwze failed: Cross-program invocation reentrancy not allowed for this instruction",
+  "cu": {
+    "alloc dex": 300,
+    "InitDex (op0)": 5567,
+    "alloc market": 300,
+    "CreateMarket (op2), oracle=router": 2265,
+    "router InitPortfolio alice": 25118,
+    "router InitPortfolio LP": 10129,
+    "Deposit alice 1,000 (op6)": 1982,
+    "Deposit LP 50,000 (op6)": 1982,
+    "median+mark+op11 open (router fill)": 62320,
+    "median+mark+op11 close (router fill)": 61553,
+    "router Withdraw alice (op7)": 24838,
+    "router InitMatcherCtx": 8016,
+    "router BindLpMatcher (op22)": 9156,
+    "alloc bob portfolio": 300,
+    "InitPortfolio bob, EOA (op5)": 1275,
+    "Deposit bob 1,000 (op6)": 1982,
+    "median+mark+op23 open (router=matcher)": 43395,
+    "median+mark+op23 close (router=matcher)": 42883
+  },
+  "accounts": {
+    "dex": "98PSwUizEnjHQ9KthewpssqLxdAZj566gQDBmjhBbbFJ",
+    "market": "C5GusVB5m1e1uUSCNVjG5hXt8DAzwx2i7qwsJDHsstgR",
+    "mint": "3az2W1Da3F8mc3QZcq568C636UKxhrew58iA2715WMSg",
+    "alicePfl": "DWG9BqA5eE6MrezaZmfeK2zvbgRknW9WaTsdSFPqk25T",
+    "lpPfl": "7mY2c1xwnLiCF331TM7bh5QYQ5n7tP7xo6iHc8vFUcEz",
+    "bobPfl": "8rWyciejudrMYbaSzQAmCaB1sk1RGr1pCKv9anYAagfH"
+  }
+}
