@@ -29,7 +29,7 @@ const cfg = JSON.parse(fs.readFileSync(CONFIG, "utf8"));
 const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed", disableRetryOnRateLimit: true });
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
   process.env.KEYPAIR ?? `${process.env.HOME}/.config/solana/percolator-x1/deployer.json`, "utf8"))));
-const POLL_MS = Number(process.env.POLL_MS ?? 800);
+const POLL_MS = Number(process.env.POLL_MS ?? 300);
 const LIQ_SCAN_MS = Number(process.env.LIQ_SCAN_MS ?? 10_000);
 const GRACE_SLOTS = 250n;
 const HARVEST_MIN = 1_000_000n; // 1 USDC of accrued rewards
@@ -69,7 +69,7 @@ async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMark
 }
 
 async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
-  const [va, ma, ba, ra, la] = await conn.getMultipleAccountsInfo([k.vault, k.market, k.book, k.report, k.lp]);
+  const [va, ma, ba, la] = await conn.getMultipleAccountsInfo([k.vault, k.market, k.book, k.lp]);
   if (!va || !ma || !ba || !la) return;
   const v = C.decodeVault(k.vault, va.data);
   const m = L.decodeMarket(ma.data);
@@ -79,14 +79,14 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   const lpSize = lpLeg ? L.legSize(lpLeg, m) : 0n;
 
   // 1. Requests: advance to the median a waiting request needs, then fill / settle / expire.
+  // The median is set only when someone aggregates the reporters' posts (anyone may): the
+  // keeper does it in the advance's own transaction. The router takes a newer median while the
+  // earliest target is still ahead of it, then only the first one at or after that target
+  // (router `advance`); refused attempts fail in simulation and cost nothing.
   if (book.entries.length) {
     const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
-    if (ra) {
-      const rd = Buffer.from(ra.data);
-      const posted = rd.readBigUInt64LE(72), prev = rd.readBigUInt64LE(80);
-      const fits = earliest > posted || (prev < BigInt(earliest) && BigInt(earliest) <= posted);
-      if (posted > BigInt(book.markPublish) && fits && earliest <= posted) await send(`advance ${k.feedHex.slice(0, 6)}`, [L.advance(k)]);
-    }
+    if (!L.markAtTarget(book, earliest) && BigInt(book.markPublish) < BigInt(earliest))
+      await send(`advance ${k.feedHex.slice(0, 6)}`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.advance(k)]);
     const reqs = await conn.getMultipleAccountsInfo(book.entries.map(e => e.request));
     for (let i = 0; i < book.entries.length; i++) {
       const e = book.entries[i], ra2 = reqs[i];
@@ -119,7 +119,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   }
 
   // 3. Heartbeat, top-up, harvest.
-  if (slot > m.lastOracleSlot + m.maxStaleness / 2n + 10n) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [L.heartbeat(k)]);
+  if (slot > m.lastOracleSlot + m.maxStaleness / 2n + 10n) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.heartbeat(k)]);
   if (lpSize !== 0n && lpLeg) {
     const eq = lp.capital + lp.totalLockedMm + L.legPnl(lpLeg, m);
     if (eq * 10_000n < v.lastNav * TOPUP_BELOW_BPS) await send("top-up", [L.topUp(k, mint)]);

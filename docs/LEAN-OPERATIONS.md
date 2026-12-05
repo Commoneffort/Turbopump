@@ -1,0 +1,85 @@
+# Lean v2 trading: how it works and how anyone can run it (2026-12-05)
+
+Stage 1 of the [decentralization runbook](DECENTRALIZATION-RUNBOOK-2026-12-05.md): trading moved from
+the Rust v16 engine to the lean v2 engine, with our router and vaults on top. Live on **X1 testnet**
+beside v16 (v16 keeps running until users have moved).
+
+## Addresses (X1 testnet)
+
+| What | Address |
+|---|---|
+| Lean engine | `E3ZM3KmZuW2s6fn4cp9mnv3vKdKxsK9RDYwV2Kmqvwze` |
+| Vault program | `BSync6F8gtJs3Wj4w8L6H3ZtS397w2XoCYGEAJGmeYX` |
+| Router | `DkK9TSMpVXLq26HeqxTXLysXyRKDYHTKU94SLFDWgjw3` |
+| Lean dex (test USDC) | see `deploy/x1-testnet.lean.json` |
+| Vaults and their markets | see `deploy/x1-testnet.lean.json` |
+
+Every other account is derived (`app/src/lean.ts`, `leanVaultKeys`).
+
+## Who can do what
+
+Nobody holds a key over a lean dex or market. The engine has no dex admin; a market's only
+authorities are two addresses of our vault program, fixed when the market is created:
+
+- **Price pushes** (`lean_oracle` address of the vault): the vault signs them only when the router
+  asks, at the reporters' median (`LeanPushMark`), or for anyone after half the staleness window
+  (`LeanHeartbeat`). Each push is one engine step: the engine refuses a move larger than its limit,
+  so a big move takes several slots.
+- **Fee rewards** (the vault itself): `LeanHarvest`, anyone, pays them into the vault, which
+  splits them like v16 fees (depositors, opener 5%, work pool). No key receives any.
+
+The upgrade keys of the three programs are the only human power left (Stage 2: multisig +
+timelock; Stage 4, key removal, is not planned without counsel).
+
+## The flows
+
+| Step | Instruction | Who |
+|---|---|---|
+| Open a trading account | router `LeanOpenAccount` (60) | the trader |
+| Deposit | engine `DepositCollateral` (op 6) into the account's portfolio | the trader |
+| Ask to trade | router `LeanRequest` (62): size, reduce-only; margin is checked over every leg | the trader (or a one-click session key) |
+| Take the median | router `Advance` (5) + router `AggregatePrice` in the same transaction | anyone |
+| Fill | router `LeanFill` (64): at the mark once it holds the request's price | anyone (earns the request's bond) |
+| Withdraw | router `LeanWithdraw` (61): only to the wallet's own token account | the trader |
+| Vault deposit / withdraw request | vault `RequestDeposit` (17) / `RequestWithdraw` (18), then `Claim` (20) | the depositor |
+| Roll an epoch (vault flat) | vault `LeanRollEpoch` (54) | anyone |
+| Roll an epoch (vault holds a position) | router `RequestSettle` (9) then `Settle` (10): at a delayed price | anyone |
+| Leavers cannot be paid | vault `LeanRequireFlat` (56): the vault only reduces until flat | anyone |
+| Quiet market | vault `LeanHeartbeat` (52) | anyone |
+| Thin vault liquidity | vault `LeanTopUp` (57): the vault's cash reserve into its liquidity | anyone |
+| Fees into the vault | vault `LeanHarvest` (55) | anyone |
+| Liquidation | vault `LeanLiquidate` (58): the vault takes the account over, caller gets the engine's fee | anyone |
+
+A fill or settlement whose price the lean market has not reached yet moves the market one step and
+**succeeds** (so the step is kept); it is then sent again in the next slot. It fails
+(`NotConverged`) only when no step was possible in that slot.
+
+## Run the keeper yourself
+
+Everything the keeper does is permissionless. It pays only transaction fees and earns request
+bonds and liquidation fees.
+
+```bash
+git clone <this repository> && cd percolator-vault/app && npm install
+# any funded X1 key; collateral token account only needed to receive liquidation fees
+NETWORK=x1-testnet RPC=https://rpc.testnet.x1.xyz KEYPAIR=~/my-key.json npx tsx scripts/lean-keeper.ts
+```
+
+Several keepers can run at once: a request is filled once; the others' attempts fail in
+simulation and cost nothing.
+
+Status (read-only): `NETWORK=x1-testnet npx tsx scripts/lean-status.ts`.
+Drill (a test trader buys, closes and withdraws): `scripts/lean-drill.ts`.
+Opening a new lean vault (10 XNT opening fee, burned): `FEEDS=SOL scripts/lean-setup.ts`.
+
+## Talk to the chain directly
+
+The page is a convenience. `app/src/lean.ts` builds every instruction above from public data,
+with no server involved; the Rust builders are in `src/lean.rs` (engine) and the tests in
+`lean-tests/tests/` show each flow end to end against the real engine binary.
+
+## Not yet on lean
+
+Standing orders, copy trading, shield, the carry/fee ledger, track records, maker quotes,
+sponsored gas and isolated sub-accounts still run on v16 only. Forced close goes through
+`LeanLiquidate` instead of v16's `RequestClose`.

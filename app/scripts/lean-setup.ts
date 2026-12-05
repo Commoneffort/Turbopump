@@ -1,0 +1,126 @@
+// Sets up lean v2 trading on a network (Stage 1, Milestone 5): the lean dex for the network's test
+// USDC (once), then for each feed asked a lean vault (its lean market priced at the reporters'
+// current median), its work pool and its router book, and a seed deposit from the deploy wallet.
+// Writes deploy/<network>.lean.json for the keeper and the page. Idempotent: what exists is kept.
+//
+//   NETWORK=x1-testnet RPC=... KEYPAIR=... FEEDS=BTC SEED_USDC=400 npx tsx scripts/lean-setup.ts
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import * as C from "../src/chain";
+import * as L from "../src/lean";
+
+const NETWORK = process.env.NETWORK ?? "x1-testnet";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG = process.env.LEAN_CONFIG ?? `${HERE}/../../deploy/${NETWORK}.lean.json`;
+const conn = new Connection(process.env.RPC ?? C.RPC_URL, "confirmed");
+const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
+  process.env.KEYPAIR ?? `${process.env.HOME}/.config/solana/percolator-x1/deployer.json`, "utf8"))));
+const mint = C.MINT;
+const SYMBOLS = (process.env.FEEDS ?? "BTC").split(",").map(s => s.trim());
+const SEED = BigInt(Math.round(Number(process.env.SEED_USDC ?? 0) * 1e6));
+const DEX_VAULT_RENT_FLOOR = 2_039_280n;
+
+async function send(label: string, ixs: TransactionInstruction[], signers: Keypair[] = []) {
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
+  tx.feePayer = payer.publicKey;
+  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+  tx.sign(payer, ...signers);
+  const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+  await conn.confirmTransaction(sig, "confirmed");
+  console.log(`${label}: ${sig}`);
+  return sig;
+}
+
+async function engineAccount(space: number) {
+  const k = Keypair.generate();
+  const lamports = await conn.getMinimumBalanceForRentExemption(space);
+  return { k, ix: SystemProgram.createAccount({ fromPubkey: payer.publicKey, newAccountPubkey: k.publicKey, lamports, space, programId: L.LEAN_PROGRAM }) };
+}
+
+async function main() {
+  const cfg = fs.existsSync(CONFIG) ? JSON.parse(fs.readFileSync(CONFIG, "utf8")) : { network: NETWORK, mint: mint.toBase58(), vaults: [] };
+  const save = () => fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2) + "\n");
+  console.log(`lean setup on ${NETWORK} by ${payer.publicKey.toBase58()} (${(await conn.getBalance(payer.publicKey)) / 1e9} coin)`);
+
+  // 1. The dex (one per collateral mint).
+  if (!cfg.dex) {
+    const { k, ix } = await engineAccount(L.DEX_LEN);
+    const [vault, bump] = PublicKey.findProgramAddressSync([Buffer.from("dvlt"), k.publicKey.toBuffer()], L.LEAN_PROGRAM);
+    const data = Buffer.alloc(12);
+    data.writeUInt8(0, 0);
+    data.writeUInt8(bump, 1);
+    data.writeUInt8(6, 2);
+    data.writeUInt8(0, 3);
+    data.writeBigUInt64LE(DEX_VAULT_RENT_FLOOR, 4);
+    const init = new TransactionInstruction({
+      programId: L.LEAN_PROGRAM,
+      keys: [
+        { pubkey: k.publicKey, isSigner: false, isWritable: true },
+        { pubkey: payer.publicKey, isSigner: true, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
+        { pubkey: vault, isSigner: false, isWritable: true },
+        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      ],
+      data,
+    });
+    await send("InitDex", [ix, init], [k]);
+    cfg.dex = k.publicKey.toBase58();
+    save();
+  }
+  const dex = new PublicKey(cfg.dex);
+
+  // 2. A vault per feed.
+  for (const sym of SYMBOLS) {
+    const feed = C.FEEDS.find((f: any) => f.symbol === sym);
+    if (!feed) throw new Error(`no feed ${sym}`);
+    let entry = cfg.vaults.find((v: any) => v.feed === feed.id);
+    const vaultKey = L.leanVaultAddress(dex, feed.id);
+    if (!(await conn.getAccountInfo(vaultKey))) {
+      // The opening reads the reporters' median, which must be at most 10 slots old: aggregated in
+      // the same transaction (retried when too few reporters posted in the last 2 slots).
+      for (let attempt = 0; ; attempt++) {
+        const { k: mk, ix } = await engineAccount(L.MARKET_LEN);
+        const keys = L.leanVaultKeys(dex, feed.id, mk.publicKey);
+        try {
+          await send(`OpenLeanVault ${sym}`, [ix, C.aggregatePrice(payer.publicKey, feed.id), L.openLeanVault(payer.publicKey, keys, mint)], [mk]);
+          entry = { symbol: sym, feed: feed.id, market: mk.publicKey.toBase58(), vault: vaultKey.toBase58() };
+          cfg.vaults.push(entry);
+          save();
+          break;
+        } catch (e: any) {
+          if (attempt >= 5) throw e;
+          console.log(`  retry (${String(e?.message ?? e).match(/custom program error: 0x[0-9a-f]+/)?.[0] ?? "error"})`);
+          await new Promise(r => setTimeout(r, 1500));
+        }
+      }
+    }
+    const keys = L.leanVaultKeys(dex, feed.id, new PublicKey(entry.market));
+    if (!(await conn.getAccountInfo(keys.pool))) await send(`OpenWorkPool ${sym}`, [L.openWorkPool(payer.publicKey, keys)]);
+    if (!(await conn.getAccountInfo(keys.book))) await send(`OpenBook ${sym}`, [L.openBook(payer.publicKey, keys)]);
+    if (SEED > 0n) {
+      const src = getAssociatedTokenAddressSync(mint, payer.publicKey);
+      const data = Buffer.alloc(9);
+      data.writeUInt8(L.V_REQUEST_DEPOSIT, 0);
+      data.writeBigUInt64LE(SEED, 1);
+      await send(`seed deposit ${sym} ${Number(SEED) / 1e6} USDC`, [new TransactionInstruction({
+        programId: L.VAULT_PROGRAM,
+        keys: [
+          { pubkey: payer.publicKey, isSigner: true, isWritable: true },
+          { pubkey: keys.vault, isSigner: false, isWritable: true },
+          { pubkey: L.ticketAddress(keys.vault, payer.publicKey), isSigner: false, isWritable: true },
+          { pubkey: src, isSigner: false, isWritable: true },
+          { pubkey: keys.buffer, isSigner: false, isWritable: true },
+          { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+          { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+      })]);
+    }
+  }
+  console.log(JSON.stringify(cfg, null, 2));
+}
+main().catch(e => { console.error(e); process.exit(1); });

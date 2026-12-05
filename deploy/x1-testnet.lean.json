@@ -1,0 +1,13 @@
+{
+  "network": "x1-testnet",
+  "mint": "7jpUVrakCqTm68aatnDHYe7qhSF7Zq39PWoSKM1u2Aaw",
+  "vaults": [
+    {
+      "symbol": "BTC",
+      "feed": "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+      "market": "AcJKvGJBcyeEy5LQwUFNbo8PXDbkqhqeu8wgPGSvhghA",
+      "vault": "3VKjhbsgqKe2Y7Vv1EUrYvtMCZMf9ZCbWrbaUJ2g8PSo"
+    }
+  ],
+  "dex": "DGcgcdNvDP8KU21VKsHQbFuVp5dDmNN5oxBdVjs4rTY6"
+}
