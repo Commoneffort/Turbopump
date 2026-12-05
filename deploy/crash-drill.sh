@@ -87,9 +87,9 @@ bg oracle "$ROOT/app" npx tsx scripts/fake-oracle.ts
 COMMON="NETWORK=x1-testnet RPC=$RPC KEYPAIR=$KEY"
 bg executor "$ROOT/app" env $COMMON JACK_URLS=http://127.0.0.1:18090,http://127.0.0.1:18091 npx tsx scripts/executor.ts
 bg keeper "$ROOT" deploy/x1-tool keeper
-# The X1 router moves a mark only with the witness's agreement: the witness reads the backup port.
+# The X1 router needs a quorum of reporters: the second reporter (the old witness) reads the backup port.
 solana airdrop -u $RPC 1000 "$(solana-keygen pubkey keys/witness-keypair.json)" >/dev/null
-bg witness "$ROOT/app" env NETWORK=x1-testnet RPC=$RPC WITNESS_PRICES=http://127.0.0.1:18091 npx tsx scripts/witness.ts
+bg witness "$ROOT/app" env NETWORK=x1-testnet RPC=$RPC WITNESS_PRICES=http://127.0.0.1:18091 npx tsx scripts/reporter-node.ts
 DRILL="env $COMMON BOT_LOG=$D/bots.jsonl EXEC_LOG=$D/executor.log ORACLE_CONTROL=http://127.0.0.1:18090"
 
 say "== markets and liquidity"

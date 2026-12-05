@@ -188,8 +188,8 @@ pub fn request_close(payer: &Pubkey, t: &TraderKeys, vault: &Pubkey) -> Instruct
     }
 }
 
-/// Posts a reported price for `feed` (signed by the reporter).
-pub fn post_price(reporter: &Pubkey, feed: &[u8; 32], price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Instruction {
+/// Posts reporter `index`'s price for `feed` into its own submission account (signed by it).
+pub fn post_price(reporter: &Pubkey, index: u8, feed: &[u8; 32], price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Instruction {
     let mut data = vec![TAG_POST_PRICE];
     data.extend_from_slice(feed);
     data.extend_from_slice(&price_e6.to_le_bytes());
@@ -197,16 +197,22 @@ pub fn post_price(reporter: &Pubkey, feed: &[u8; 32], price_e6: u64, publish_tim
     data.extend_from_slice(&prev_publish_time.to_le_bytes());
     Instruction {
         program_id: crate::id(),
-        accounts: vec![AccountMeta::new(*reporter, true), w(percolator_vault::reporter::report_address(feed).0), ro(system_program::ID)],
+        accounts: vec![AccountMeta::new(*reporter, true), w(percolator_vault::reporter::submission_address(feed, index).0), ro(system_program::ID)],
         data,
     }
 }
 
-/// The witness's `PostPrice` for a feed (its own account).
-pub fn post_witness_price(witness: &Pubkey, feed: &[u8; 32], price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Instruction {
-    let mut ix = post_price(witness, feed, price_e6, publish_time, prev_publish_time);
-    ix.accounts[1].pubkey = percolator_vault::reporter::witness_address(feed).0;
-    ix
+/// Sets `feed`'s report to the median of all its reporters' fresh submissions (anyone may send it).
+pub fn aggregate_price(payer: &Pubkey, feed: &[u8; 32]) -> Instruction {
+    let mut data = vec![TAG_AGGREGATE_PRICE];
+    data.extend_from_slice(feed);
+    let mut accounts = vec![AccountMeta::new(*payer, true), w(percolator_vault::reporter::report_address(feed).0), ro(system_program::ID)];
+    for (i, k) in percolator_vault::reporter::REPORTERS.iter().enumerate() {
+        if *k != Pubkey::default() {
+            accounts.push(ro(percolator_vault::reporter::submission_address(feed, i as u8).0));
+        }
+    }
+    Instruction { program_id: crate::id(), accounts, data }
 }
 
 /// Queues the settlement of a vault's epoch at the first Pyth price after its target time.
@@ -276,11 +282,9 @@ pub fn advance(k: &VaultKeys, pyth: &Pubkey, observation_sequence: u64, authorit
     }
 }
 
-/// `advance` with a reported price in an X1 build: the witness's account for the feed goes last.
+/// `advance` with a reported price (the reporters' median) in an X1 build.
 pub fn advance_reported(k: &VaultKeys, feed: &[u8; 32], observation_sequence: u64, authority_epoch: u64) -> Instruction {
-    let mut ix = advance(k, &percolator_vault::reporter::report_address(feed).0, observation_sequence, authority_epoch);
-    ix.accounts.push(ro(percolator_vault::reporter::witness_address(feed).0));
-    ix
+    advance(k, &percolator_vault::reporter::report_address(feed).0, observation_sequence, authority_epoch)
 }
 
 pub fn fill(executor: &Pubkey, k: &VaultKeys, t: &TraderKeys) -> Instruction {

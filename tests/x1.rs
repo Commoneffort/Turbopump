@@ -1,4 +1,4 @@
-//! The X1 build (`--features x1`): there is no Pyth there, so the reporter's posted price is the
+//! The X1 build (`--features x1`): there is no Pyth there, so the reporters' median price is the
 //! price source for listing, marks, fills, settlements and liquidations. These tests run the
 //! production Percolator binary with the vault and router built for X1.
 //!
@@ -93,7 +93,7 @@ fn a_stale_report_cannot_list_a_market() {
 }
 
 #[test]
-fn only_the_reporter_posts_prices() {
+fn only_the_reporters_post_prices() {
     let mut w = live();
     let reporter_kp = w.reporter();
     let mallory = Keypair::new();
@@ -318,55 +318,101 @@ fn liquidation_and_epoch_settlement_work_on_reported_prices() {
 }
 
 #[test]
-fn the_reporter_key_is_not_the_test_key_in_a_deployment_build() {
-    assert_eq!(reporter::WITNESS, solana_sdk::signer::keypair::keypair_from_seed(&[43; 32]).unwrap().pubkey());
-    // This build is the test one (x1 without devnet): its reporter is the fixed test key. A
-    // deployment adds `devnet`, which compiles in the operator's reporter key and Percolator id.
-    assert_eq!(reporter::REPORTER, solana_sdk::signer::keypair::keypair_from_seed(&[42; 32]).unwrap().pubkey());
+fn the_reporter_keys_are_the_test_keys_in_a_test_build() {
+    // This build is the test one (x1 without devnet): its reporters are the keys of seeds 42 to
+    // 46 and the quorum is 3 of 5. A deployment adds `devnet`, which compiles in the operators'
+    // keys and the deployment quorum.
+    for (i, k) in reporter::REPORTERS.iter().enumerate() {
+        assert_eq!(*k, solana_sdk::signer::keypair::keypair_from_seed(&[42 + i as u8; 32]).unwrap().pubkey());
+    }
+    assert_eq!(reporter::QUORUM, 3);
     let _ = Pubkey::default();
 }
 
+/// One price round: reporters `who` each post their price (in a new slot), then anyone aggregates.
+fn round(w: &mut World, who: &[(u8, u64)]) -> Result<u64, String> {
+    w.goto_slot(w.env.current_slot() + 1);
+    let t = now(w);
+    w.pyth_time = t;
+    for &(i, p) in who {
+        let kp = w.reporter_kp(i);
+        w.submit(&kp, p, t, t - 1)?;
+    }
+    w.aggregate().map(|_| 0)
+}
+
 #[test]
-fn a_reported_price_needs_the_witness() {
+fn a_price_needs_a_quorum_of_fresh_agreeing_reporters() {
     let mut w = live();
-    let reporter_kp = w.reporter();
-    let witness = w.witness();
-    let start = w.clock_ts().max(w.pyth_time) + 1;
-    at(&mut w, start);
-    // The witness posts to its own account; a stranger cannot.
+    let report = reporter::report_address(&FEED).0;
+    // Near the current mark, so only the reporters' spread moves the risk dial (not the speed of
+    // the price).
+    let p = w.book().mark_price + 1_000;
+    // Each reporter writes only its own account; a stranger none.
     let mallory = Keypair::new();
     w.env.svm.airdrop(&mallory.pubkey(), 1_000_000_000).unwrap();
-    expect(w.post_report(&mallory, 1_010_000, start, start - 1).map(|_| 0), router_code(RouterError::NotReporter));
-    let wacc = w.post_report(&witness, 1_010_000, start, start - 1).unwrap();
-    assert_eq!(wacc, reporter::witness_address(&FEED).0);
-    // Agrees (within 1.5%, a few seconds apart): the mark moves.
-    let t1 = start + 4;
-    at(&mut w, t1);
-    let report = w.post_report(&reporter_kp, 1_020_000, t1, w.pyth_time).unwrap();
-    w.pyth_time = t1;
+    let t = now(&w) + 1;
+    at(&mut w, t);
+    expect(w.submit(&mallory, p, t, t - 1).map(|_| 0), router_code(RouterError::NotReporter));
+    let r0 = w.reporter_kp(0);
+    let mut ix = rclient::post_price(&r0.pubkey(), 1, &FEED, p, t, t - 1);
+    ix.accounts[0].pubkey = r0.pubkey();
+    assert!(w.send(vec![ix], &[&r0]).is_err(), "reporter 0 cannot write reporter 1's submission");
+
+    // The setup's own prices age out first (they came from reporters 0, 1, 3 and 4).
+    w.goto_slot(w.env.current_slot() + reporter::FRESH_SLOTS + 1);
+    // Two reporters are not enough.
+    expect(round(&mut w, &[(0, p), (1, p)]), router_code(RouterError::WitnessDisagrees));
+    // Three are; the mark moves to their median.
+    round(&mut w, &[(0, p), (1, p), (2, p)]).unwrap();
     w.advance_to(report).unwrap();
-    assert_eq!({ w.book().mark_price }, 1_020_000);
-    // ...but 1% apart is wide (the risk dial, `percolator_router::risk`): opening is held at 4x.
+    assert_eq!({ w.book().mark_price }, p);
+    assert_eq!(w.book().price_dial, 1, "the reporters agree exactly");
+
+    // One reporter far off (stolen key, broken feed): the median is the others', the mark moves on
+    // as if it were not there.
+    let p2 = p + 1_000;
+    round(&mut w, &[(0, p2), (1, p2), (2, p2 * 13 / 10), (3, p2)]).unwrap();
+    w.advance_to(report).unwrap();
+    assert_eq!({ w.book().mark_price }, p2);
+    // Two colluding of five cannot either.
+    let p3 = p + 2_000;
+    round(&mut w, &[(0, p3), (1, p3), (2, p3), (3, p3 * 13 / 10), (4, p3 * 13 / 10)]).unwrap();
+    w.advance_to(report).unwrap();
+    assert_eq!({ w.book().mark_price }, p3);
+
+    // (The colluders' prices are still fresh for FRESH_SLOTS and would be counted: let them age out.)
+    w.goto_slot(w.env.current_slot() + reporter::FRESH_SLOTS + 1);
+    // Three that are 1% apart agree, but the spread raises the risk dial: opening is held at 4x.
+    let p4 = p + 3_000;
+    round(&mut w, &[(0, p4), (1, p4 * 101 / 100), (2, p4 * 99 / 100)]).unwrap();
+    w.advance_to(report).unwrap();
+    assert_eq!({ w.book().mark_price }, p4);
     assert_eq!(w.book().price_dial, 4);
-    // A reported price 3% away from the witness's: refused.
-    let t2 = t1 + 4;
-    at(&mut w, t2);
-    let report = w.post_report(&reporter_kp, 1_041_000, t2, t1).unwrap();
-    expect(w.advance_to(report), router_code(RouterError::WitnessDisagrees));
-    // The witness silent for more than WITNESS_SECS: refused even at its price.
-    let t3 = start + reporter::WITNESS_SECS + 5;
-    at(&mut w, t3);
-    let report = w.post_report(&reporter_kp, 1_010_000, t3, t2).unwrap();
-    expect(w.advance_to(report), router_code(RouterError::WitnessDisagrees));
-    // Without the witness account at all: refused.
-    w.post_report(&witness, 1_010_000, t3, start).unwrap();
-    let mut ix = w.advance_ix(&report);
+    // Three 3% apart do not agree: no price.
+    expect(round(&mut w, &[(0, p4), (1, p4 * 103 / 100), (2, p4 * 97 / 100)]), router_code(RouterError::WitnessDisagrees));
+
+    // Old submissions do not count: after FRESH_SLOTS, one new post alone is no quorum.
+    w.goto_slot(w.env.current_slot() + reporter::FRESH_SLOTS + 1);
+    expect(round(&mut w, &[(0, p4)]), router_code(RouterError::WitnessDisagrees));
+
+    // The caller cannot leave a reporter out to pick the median, nor pass them out of order.
+    w.goto_slot(w.env.current_slot() + 1);
+    let t = now(&w);
+    for i in 0..5u8 {
+        let kp = w.reporter_kp(i);
+        w.submit(&kp, if i < 2 { p4 * 1012 / 1000 } else { p4 }, t, t - 1).unwrap();
+    }
+    let payer = w.reporter_kp(0);
+    let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED);
     ix.accounts.pop();
-    expect(w.send(vec![ix], &[]), router_code(RouterError::WitnessDisagrees));
-    // With it, the same price is accepted.
+    assert!(w.send(vec![ix], &[&payer]).is_err(), "a reporter left out");
+    let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED);
+    ix.accounts.swap(3, 4);
+    assert!(w.send(vec![ix], &[&payer]).is_err(), "out of order");
+    w.aggregate().unwrap();
     w.advance_to(report).unwrap();
-    assert_eq!({ w.book().mark_price }, 1_010_000);
-    assert_eq!(w.book().price_dial, 1, "the sources agree again");
+    assert_eq!({ w.book().mark_price }, p4, "the median of all five");
 }
 
 // ---- Lazy settlement (router `lazy`, engine fork `execute_trade_with_fee_cohort_tolerant_not_atomic`) ----

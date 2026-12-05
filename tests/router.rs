@@ -403,15 +403,16 @@ fn a_reported_price_only_rescues_a_request_pyth_did_not_serve() {
     at(&mut w, target + 1);
     let report = w.post_report(&reporter, 1_020_000, target, target - 1).unwrap();
     expect(w.advance_to(report), router_code(RouterError::FallbackNotAllowed));
-    // ...and afterwards only with the first price at or after its target, not a later one.
+    // ...and afterwards only with the first price at or after its target, not a later one. The
+    // reporters' median keeps its own history (each one's previous time is the one before it),
+    // so a later median cannot pose as the first.
     at(&mut w, target + FALLBACK_SECS);
+    w.advance_to(report).unwrap();
+    assert_eq!({ w.book().mark_price }, 1_020_000);
     let late = w.post_report(&reporter, 1_050_000, target + 5, target + 4).unwrap();
     expect(w.advance_to(late), router_code(RouterError::FallbackNotAllowed));
-    let first = w.post_report(&reporter, 1_020_000, target + 6, target - 1).unwrap();
-    w.advance_to(first).unwrap();
-    assert_eq!({ w.book().mark_price }, 1_020_000);
     w.price = 1_020_000;
-    w.pyth_time = target + 6;
+    w.pyth_time = target + 5;
     w.converge();
     w.fill(0, id).unwrap();
     assert_eq!(position(&w, 0), 5 * UNIT as i128);

@@ -80,9 +80,9 @@ async function problem(key: string, bad: boolean, text: string) {
 }
 
 // ---- the checks ----
-// The X1 price witness (scripts/witness.ts) spends ~4 XNT a day and may run on another machine:
+// The X1 second price reporter (scripts/reporter-node.ts) spends a few XNT a day and may run on another machine:
 // it is refilled here by address (no key needed) from the paying wallet, and its prices on chain
-// must stay under the router's WITNESS_SECS (30 s) or X1 marks stop moving. Returns what was sent.
+// must keep posting every slot or two or there is no quorum and X1 marks stop moving. Returns what was sent.
 const WITNESS = "DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ";
 async function witness(): Promise<number> {
   const w = new (await import("@solana/web3.js")).PublicKey(WITNESS);
@@ -97,10 +97,11 @@ async function witness(): Promise<number> {
       await send(`refilled the price witness ${WITNESS.slice(0, 8)}… with ${coin(amount)} (it had ${coin(bal)})`);
     } catch (e: any) { say("witness refill failed:", String(e?.message ?? e).slice(0, 120)); }
   }
-  const accs = await conn.getMultipleAccountsInfo(C.FEEDS.map(f => C.witnessAddress(f.id)));
-  const now = Math.floor(Date.now() / 1000);
-  const stale = C.FEEDS.filter((_, i) => !accs[i] || now - C.decodeReport(new Uint8Array(accs[i]!.data)).publish > 60).map(f => f.symbol);
-  await problem("witness silent", stale.length > 0, `the price witness has posted nothing for over 60 s on ${stale.join(", ")}: X1 prices there are frozen. Check the witness machine (journalctl -u witness) or deploy/logs/x1-witness.log.`);
+  // Its prices (reporter slot 1): a median needs a quorum of reporters posting every slot or two.
+  const accs = await conn.getMultipleAccountsInfo(C.FEEDS.map(f => C.submissionAddress(f.id, C.reporterIndex(w))));
+  const slot = await conn.getSlot("confirmed");
+  const stale = C.FEEDS.filter((_, i) => !accs[i] || slot - C.decodeReport(new Uint8Array(accs[i]!.data)).slot > 150).map(f => f.symbol);
+  await problem("witness silent", stale.length > 0, `the second price reporter has posted nothing for over a minute on ${stale.join(", ")}: without its prices there is no quorum and X1 prices there are frozen. Check its machine (journalctl -u witness) or deploy/logs/x1-witness.log.`);
   return sent;
 }
 

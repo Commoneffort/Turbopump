@@ -25,8 +25,8 @@ type VaultRow = {
   limit: number;
   cover?: { held: bigint; paid: bigint };
   markAge?: number;
-  witnessAge?: number;
-  witnessGap?: number;
+  agreed?: number;
+  spreadBps?: number;
 };
 type Health = {
   held: bigint;
@@ -61,12 +61,11 @@ async function readHealth(): Promise<Health> {
     const equity = s.lp.capital + s.lp.pnl;
     const extra = await view.getMultipleAccountsInfo([
       C.coverAddress(v.key), C.coverTokensAddress(v.key), C.bookAddress(v.key),
-      ...(C.X1 && v.feed ? [C.reportAddress(v.feed.id), C.witnessAddress(v.feed.id)] : []),
+      ...(C.X1 && v.feed ? [C.reportAddress(v.feed.id)] : []),
     ]);
-    const [cover, coverTokens, book, report, witness] = extra;
+    const [cover, coverTokens, book, report] = extra;
     const b = book ? C.decodeBook(new Uint8Array(book.data)) : undefined;
     const r = report ? C.decodeReport(new Uint8Array(report.data)) : undefined;
-    const w = witness ? C.decodeReport(new Uint8Array(witness.data)) : undefined;
     rows.push({
       symbol: v.feed?.symbol ?? "?",
       nav,
@@ -80,8 +79,8 @@ async function readHealth(): Promise<Health> {
       limit: s.asset.price > 0n ? Number(C.liveNav(s)) * C.tierPositionBps(C.tierOfFeed(v.feedHex)) / 10_000 / Number(s.asset.price) : 0,
       cover: cover && coverTokens ? { held: tokenAmount(new Uint8Array(coverTokens.data)), paid: C.decodeCover(new Uint8Array(cover.data)).totalCovered } : undefined,
       markAge: b?.slotTime ? (b.markSet > 0 ? now - b.markSet : undefined) : b && b.markPublish > 0 ? now - b.markPublish : undefined,
-      witnessAge: w ? now - w.publish : undefined,
-      witnessGap: w && r && r.e6 > 0n ? Math.abs(Number(w.e6) / Number(r.e6) - 1) : undefined,
+      agreed: r && r.agreed > 0 ? r.agreed : undefined,
+      spreadBps: r && r.agreed > 0 ? r.spreadBps : undefined,
     });
   }
   return { held, capital, insurance, profit, vaults: rows, at: Date.now() };
@@ -149,7 +148,7 @@ export default function HealthPage({ tick }: { tick: number }) {
                 <td className="r">{r.cover ? `${usd(r.cover.held, 0)}${r.cover.paid > 0n ? ` · paid ${usd(r.cover.paid, 0)}` : ""}` : "none"}</td>
                 <td className="r">
                   {r.markAge === undefined ? "—" : ago(r.markAge)}
-                  {C.X1 && <span className="muted small">{r.witnessAge === undefined ? " · no witness" : ` · witness ${ago(r.witnessAge)}${r.witnessGap !== undefined ? `, ${pct(r.witnessGap, 2)} apart` : ""}`}</span>}
+                  {C.X1 && <span className="muted small">{r.agreed === undefined ? " · no median yet" : ` · ${r.agreed} reporters agreed, ${pct((r.spreadBps ?? 0) / 10_000, 2)} apart`}</span>}
                 </td>
                 <td>{r.reduceOnly ? <span className="warn-tag">reduce-only (paying withdrawals)</span> : "open"}</td>
               </tr>
@@ -159,8 +158,9 @@ export default function HealthPage({ tick }: { tick: number }) {
       </div>
       {C.X1 && (
         <p className="muted small">
-          X1 prices: the reporter key posts each price from Jack's oracle (jack0.x1.xyz, our exchange median as backup); a second key, the witness,
-          posts its own from a separate source. Once the router build of 2026-10-20 is live, a price moves a market only when the two agree within 1.5% and 30 seconds.
+          X1 prices: each reporter key posts its own price from its own source, and the price a market moves to is their median. It counts
+          only prices from the last {C.REPORT_FRESH_SLOTS} slots and needs {C.REPORT_QUORUM} reporters within {C.REPORT_AGREE_BPS / 100}% of it, so no single key moves a market.
+          Today the team holds the {C.reporterSlots().length} filled reporter slots; outside operators take the rest.
         </p>
       )}
       {h && <p className="muted small">Read {ago((Date.now() - h.at) / 1000)}. "Price" is how old the price each market last moved to is.</p>}

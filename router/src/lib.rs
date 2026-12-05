@@ -82,6 +82,8 @@ pub const SLOT_TIME: bool = cfg!(feature = "x1");
 /// Our price reaches the chain within about a slot of the exchanges, so three slots after a
 /// request lands the price it fills at is still unknown to anyone.
 pub const DELAY_SLOTS: i64 = 3;
+// Every reporter price in a median must postdate the requests it fills (`reporter::FRESH_SLOTS`).
+const _: () = assert!((reporter::FRESH_SLOTS as i64) < DELAY_SLOTS);
 /// Slot-time batch grid: targets are rounded up to a multiple of this many slots. Small: with
 /// lazy settlement (`lazy`) a price move no longer means re-valuing every holder, so moving the
 /// mark more often costs little.
@@ -345,6 +347,8 @@ pub const TAG_TRIGGER_SHIELD: u8 = 42;
 pub const TAG_REMOVE_SHIELD: u8 = 43;
 /// Liquidation tape (`liqtape`): anyone starts a vault's.
 pub const TAG_OPEN_LIQ_TAPE: u8 = 44;
+/// Anyone: the median of the reporters' fresh prices for a feed into its report account.
+pub const TAG_AGGREGATE_PRICE: u8 = 45;
 /// Widest trail, in basis points.
 pub const MAX_TRAIL_BPS: u64 = 5_000;
 /// Shortest time between two slices of a TWAP order, and the most slices one can have.
@@ -476,8 +480,9 @@ pub enum RouterError {
     BadImage,
     /// `Swap` delivered less than its `min_out` to the output account.
     Slippage,
-    /// X1: a reported price the witness has not confirmed (no recent witness price for the feed,
-    /// or one too far from it).
+    /// `AggregatePrice` without a quorum: fewer than `reporter::QUORUM` reporters posted in the
+    /// last `reporter::FRESH_SLOTS` slots and agree within `reporter::AGREE_BPS` of their median.
+    /// (Named for the witness check it replaced; the error code is unchanged.)
     WitnessDisagrees,
     /// `Withdraw` while the account owes the vaults fees: `PayFees` first (see `carry`).
     FeesOwed,
@@ -534,6 +539,7 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
         TAG_REQUEST_SETTLE => request_settle(program_id, accounts),
         TAG_SETTLE => settle(program_id, accounts, u64_at(0)?),
         TAG_POST_PRICE => post_price(program_id, accounts, rest),
+        TAG_AGGREGATE_PRICE => aggregate_price(program_id, accounts, rest),
         TAG_PLACE_ORDER => place_order(program_id, accounts, rest),
         TAG_CANCEL_ORDER => cancel_order(program_id, accounts),
         TAG_TRIGGER_ORDER => trigger_order(program_id, accounts),
@@ -1814,32 +1820,28 @@ fn settle_order(order_ai: &AccountInfo, mut o: Order, traded: i128, wallet: &Acc
     if done { close(order_ai, 0, wallet, wallet) } else { store(order_ai, &o) }
 }
 
-/// Posts a price for a feed into the router's account for it. Only the reporter can, and the
-/// price is not verifiable on chain (see `percolator_vault::reporter`); `advance` decides when
-/// such a price may move a mark.
+/// Posts one reporter's price for a feed into that reporter's own submission account. Only a key
+/// in `reporter::REPORTERS` can, and only into its own slot's account. The price moves nothing by
+/// itself: `AggregatePrice` takes the median of the reporters' fresh submissions.
 ///
-/// Accounts: 0 reporter [s, w], 1 the feed's price account [w], 2 system program.
+/// Accounts: 0 reporter [s, w], 1 its submission account for the feed [w], 2 system program.
 /// Data: feed id [32], price (e6, u64), publish time (i64), previous publish time (i64).
 #[inline(never)]
 fn post_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let reporter_ai = acc(accounts, 0)?;
-    let report_ai = acc(accounts, 1)?;
+    let sub_ai = acc(accounts, 1)?;
     let system = acc(accounts, 2)?;
     signer(reporter_ai)?;
-    writable(report_ai)?;
+    writable(sub_ai)?;
     key_is(system, &system_program::ID)?;
-    // The reporter and the witness each write their own account for the feed.
-    let witness = *reporter_ai.key == reporter::WITNESS;
-    if *reporter_ai.key != reporter::REPORTER && !witness {
-        return Err(RouterError::NotReporter.into());
-    }
+    let index = reporter::reporter_index(reporter_ai.key).ok_or(RouterError::NotReporter)?;
     if data.len() != 56 {
         return Err(RouterError::InvalidInstruction.into());
     }
     let feed: [u8; 32] = data[..32].try_into().unwrap();
     let price = u64::from_le_bytes(data[32..40].try_into().unwrap());
     let publish = i64::from_le_bytes(data[40..48].try_into().unwrap());
-    let mut prev = i64::from_le_bytes(data[48..56].try_into().unwrap());
+    let prev = i64::from_le_bytes(data[48..56].try_into().unwrap());
     let clock = Clock::get()?;
     // A positive price, published after the one before it and not in the future (a few seconds
     // of clock difference are allowed). In slot time the post's slot orders prices, and several
@@ -1847,16 +1849,36 @@ fn post_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
     if price == 0 || price > i64::MAX as u64 || (!SLOT_TIME && prev >= publish) || publish > clock.unix_timestamp.saturating_add(5) {
         return Err(RouterError::BadOracle.into());
     }
-    let (key, bump) = if witness { reporter::witness_address(&feed) } else { reporter::report_address(&feed) };
-    let seed = if witness { reporter::SEED_WITNESS } else { reporter::SEED_REPORT };
-    key_is(report_ai, &key)?;
-    // The slot of the post before this one (0 for the first).
+    let (key, bump) = reporter::submission_address(&feed, index);
+    key_is(sub_ai, &key)?;
+    write_price(program_id, reporter_ai, sub_ai, system, &[reporter::SEED_SUBMISSION, &feed, &[index], &[bump]], bump, &feed, price, publish, prev, &clock)?;
+    sub_ai.try_borrow_mut_data()?[reporter::REPORT_INDEX_OFF] = index;
+    Ok(())
+}
+
+/// Writes a price into a report-layout account (a reporter's submission or a feed's report),
+/// creating it on first use: one write per slot, and in slot time a publish time that never goes
+/// back; otherwise publish times must rise.
+#[allow(clippy::too_many_arguments)]
+fn write_price<'a>(
+    program_id: &Pubkey,
+    payer: &AccountInfo<'a>,
+    ai: &AccountInfo<'a>,
+    system: &AccountInfo<'a>,
+    seeds: &[&[u8]],
+    bump: u8,
+    feed: &[u8; 32],
+    price: u64,
+    publish: i64,
+    mut prev: i64,
+    clock: &Clock,
+) -> ProgramResult {
+    // The slot of the write before this one (0 for the first).
     let mut prev_slot = 0u64;
-    if report_ai.owner == program_id {
-        let stored = reporter::decode(&report_ai.try_borrow_data()?).map_err(|_| RouterError::BadOracle)?;
-        let (stored_slot, _) = reporter::posted_slots(&report_ai.try_borrow_data()?);
+    if ai.owner == program_id {
+        let stored = reporter::decode(&ai.try_borrow_data()?).map_err(|_| RouterError::BadOracle)?;
+        let (stored_slot, _) = reporter::posted_slots(&ai.try_borrow_data()?);
         if SLOT_TIME {
-            // One post per slot, and its publish time never goes back.
             if clock.slot <= stored_slot || publish < stored.publish_time {
                 return Err(RouterError::WrongUpdate.into());
             }
@@ -1865,26 +1887,87 @@ fn post_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
             return Err(RouterError::WrongUpdate.into());
         }
         prev_slot = stored_slot;
-        // An account written before posts recorded their slot: extended to hold them.
-        if report_ai.data_len() < reporter::REPORT_LEN {
-            let need = Rent::get()?.minimum_balance(reporter::REPORT_LEN).saturating_sub(report_ai.lamports());
+        // An account written before writes recorded their slot: extended to hold them.
+        if ai.data_len() < reporter::REPORT_LEN {
+            let need = Rent::get()?.minimum_balance(reporter::REPORT_LEN).saturating_sub(ai.lamports());
             if need > 0 {
-                invoke(&system_instruction::transfer(reporter_ai.key, report_ai.key, need), &[reporter_ai.clone(), report_ai.clone(), system.clone()])?;
+                invoke(&system_instruction::transfer(payer.key, ai.key, need), &[payer.clone(), ai.clone(), system.clone()])?;
             }
-            report_ai.realloc(reporter::REPORT_LEN, false)?;
+            ai.realloc(reporter::REPORT_LEN, false)?;
         }
     } else {
-        create_pda(reporter_ai, report_ai, system, program_id, reporter::REPORT_LEN, 0, &[seed, &feed, &[bump]])?;
+        create_pda(payer, ai, system, program_id, reporter::REPORT_LEN, 0, seeds)?;
     }
-    let mut d = report_ai.try_borrow_mut_data()?;
+    let mut d = ai.try_borrow_mut_data()?;
     d[..8].copy_from_slice(&reporter::REPORT_MAGIC.to_le_bytes());
-    d[reporter::REPORT_FEED_OFF..reporter::REPORT_FEED_OFF + 32].copy_from_slice(&feed);
+    d[reporter::REPORT_FEED_OFF..reporter::REPORT_FEED_OFF + 32].copy_from_slice(feed);
     d[reporter::REPORT_PRICE_OFF..reporter::REPORT_PRICE_OFF + 8].copy_from_slice(&price.to_le_bytes());
     d[reporter::REPORT_PUBLISH_OFF..reporter::REPORT_PUBLISH_OFF + 8].copy_from_slice(&publish.to_le_bytes());
     d[reporter::REPORT_PREV_OFF..reporter::REPORT_PREV_OFF + 8].copy_from_slice(&prev.to_le_bytes());
     d[reporter::REPORT_BUMP_OFF] = bump;
     d[reporter::REPORT_SLOT_OFF..reporter::REPORT_SLOT_OFF + 8].copy_from_slice(&clock.slot.to_le_bytes());
     d[reporter::REPORT_PREV_SLOT_OFF..reporter::REPORT_PREV_SLOT_OFF + 8].copy_from_slice(&prev_slot.to_le_bytes());
+    Ok(())
+}
+
+/// Sets a feed's price to the median of its reporters' fresh submissions (`reporter::aggregate`):
+/// at least `reporter::QUORUM` of them, posted in the last `reporter::FRESH_SLOTS` slots, within
+/// `reporter::AGREE_BPS` of the median. Anyone may call it (the executor does, right before it
+/// moves a mark); the result depends only on what the reporters posted, so the caller chooses
+/// nothing but the moment, and only a fresh median counts.
+///
+/// Accounts: 0 payer [s, w] (pays the report account's rent the first time), 1 the feed's report
+/// account [w], 2 system program, then the submission account for the feed of every filled slot of
+/// `reporter::REPORTERS`, in slot order. Data: feed id [32].
+#[inline(never)]
+fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    let payer = acc(accounts, 0)?;
+    let report_ai = acc(accounts, 1)?;
+    let system = acc(accounts, 2)?;
+    signer(payer)?;
+    writable(report_ai)?;
+    key_is(system, &system_program::ID)?;
+    let feed: [u8; 32] = data.get(..32).and_then(|f| f.try_into().ok()).ok_or(RouterError::InvalidInstruction)?;
+    let (key, bump) = reporter::report_address(&feed);
+    key_is(report_ai, &key)?;
+    let clock = Clock::get()?;
+    // Every filled reporter slot's submission account, in slot order: the caller cannot leave a
+    // reporter out to pick which prices make the median.
+    let mut subs = Vec::with_capacity(reporter::REPORTERS.len());
+    let mut next = 3;
+    for (index, k) in reporter::REPORTERS.iter().enumerate() {
+        if *k == Pubkey::default() {
+            continue;
+        }
+        let ai = acc(accounts, next)?;
+        next += 1;
+        key_is(ai, &reporter::submission_address(&feed, index as u8).0)?;
+        if ai.owner != program_id {
+            continue; // that reporter has never posted for this feed
+        }
+        let d = ai.try_borrow_data()?;
+        let u = reporter::decode(&d).map_err(|_| RouterError::BadOracle)?;
+        let (slot, _) = reporter::posted_slots(&d);
+        subs.push(reporter::Submission { price: u.price as u64, publish_time: u.publish_time, slot });
+    }
+    let a = reporter::aggregate(&subs, clock.slot, reporter::QUORUM).ok_or(RouterError::WitnessDisagrees)?;
+    // The publish time never goes back, whichever reporters made the quorum this time.
+    let mut publish = a.publish_time;
+    let mut prev = publish.saturating_sub(1);
+    if report_ai.owner == program_id {
+        let stored = reporter::decode(&report_ai.try_borrow_data()?).map_err(|_| RouterError::BadOracle)?;
+        if SLOT_TIME {
+            publish = publish.max(stored.publish_time);
+        } else if publish <= stored.publish_time {
+            return Err(RouterError::WrongUpdate.into());
+        }
+        prev = stored.publish_time;
+    }
+    write_price(program_id, payer, report_ai, system, &[reporter::SEED_REPORT, &feed, &[bump]], bump, &feed, a.price, publish, prev, &clock)?;
+    let mut d = report_ai.try_borrow_mut_data()?;
+    d[reporter::REPORT_INDEX_OFF] = 0;
+    d[reporter::REPORT_SPREAD_OFF..reporter::REPORT_SPREAD_OFF + 2].copy_from_slice(&(a.spread_bps.min(u16::MAX as u64) as u16).to_le_bytes());
+    d[reporter::REPORT_COUNT_OFF] = a.count as u8;
     Ok(())
 }
 
@@ -1939,21 +2022,13 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     if at <= mark_at {
         return Err(RouterError::WrongUpdate.into());
     }
-    // A reported price is the reporter's word. Where Pyth exists it only rescues a queued request
-    // that Pyth has not served for `FALLBACK_SECS` after its target, and only as that request's
-    // price. In an X1 build it is the price source and follows the same rules as a Pyth update.
-    // In an X1 build the witness must confirm it (account 7): recent, and within its band.
-    // How far the price's sources disagree (see `risk`): Pyth's own confidence interval, and on
-    // X1 the gap to the witness.
+    // A reported price is the reporters' median (`AggregatePrice`: a quorum of fresh, agreeing
+    // reporters). Where Pyth exists it only rescues a queued request that Pyth has not served for
+    // `FALLBACK_SECS` after its target, and only as that request's price. In an X1 build it is the
+    // price source and follows the same rules as a Pyth update.
+    // How far the price's sources disagree (see `risk`): Pyth's own confidence interval, or the
+    // reporters' spread, which a report carries as its confidence.
     let mut disagreement = u.conf_bps();
-    if reported && cfg!(feature = "x1") {
-        let w = accounts.get(7).ok_or(RouterError::WitnessDisagrees)?;
-        let wu = reporter::read_witness(w, &v.oracle_feeds[0]).map_err(|_| RouterError::WitnessDisagrees)?;
-        if !reporter::witness_agrees(&u, &wu) {
-            return Err(RouterError::WitnessDisagrees.into());
-        }
-        disagreement = disagreement.max(reporter::witness_gap_bps(&u, &wu));
-    }
     if reported && !cfg!(feature = "x1") {
         let now = Clock::get()?.unix_timestamp;
         let rescues = earliest_target(book_ai, &b)?.is_some_and(|t| now >= t.saturating_add(reporter::FALLBACK_SECS) && u.is_first_at_or_after(t));

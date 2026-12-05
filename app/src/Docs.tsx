@@ -89,10 +89,11 @@ export default function Docs() {
           <p className="callout">
             <b>You are looking at the X1 testnet deployment.</b> The programs are the same as on Solana devnet, and this page describes
             the Solana one. What differs on X1: there is no Pyth, so wherever this page says "Pyth price", the price is one posted by
-            the router's reporter key, taken from an exchange-median price service. A trade still fills at the first price at or after
-            its target time, but that price is the reporter's word. A second key, the witness, posts its own price for every
-            market, and the mark only moves to a reported price that the witness's own price, at most 30 seconds old, is within
-            1.5% of. So one key alone can no longer set a price, but the two keys together are still trusted for prices. Markets cover crypto, stocks and metals; stocks only have a price while their exchanges are open, and a
+            the median of the router's reporter keys: each posts its own price from its own sources, and the router takes the median of
+            the prices posted in the last two slots, only when enough reporters agree within 1.5% of it. A trade still fills at the first
+            price at or after its target time, and every price in that median was posted after the trade was asked for. One key alone
+            cannot set a price. Today the team holds the filled reporter slots (two keys, both needed); outside operators take the
+            remaining slots, and the number that must agree rises to three of five. Markets cover crypto, stocks and metals; stocks only have a price while their exchanges are open, and a
             trade queued outside those hours expires. Collateral is a test USDC; fees and rent are paid in test XNT.
           </p>
         )}
@@ -523,7 +524,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           <li><b>Only feeds deep enough to quote.</b> Markets can be opened on the program's list of feeds only, and a Pyth price whose publishers disagree by more than 1% is refused.</li>
           <li><b>Cash reserve and margin top-up.</b> The vault keeps 30% of its value as cash outside Percolator, so ordinary withdrawals are paid without closing its position. If its margin inside Percolator runs below 40% of its value, anyone can move cash back in up to 60% (<code>TopUpMargin</code>; the executor checks every 30 seconds).</li>
           <li><b>Loss cover.</b> Each vault can have a cover fund that anyone may put money into, so that a market's first depositors do not carry its first losses. After each roll, if a share is worth less than the highest it has been, the cover pays the difference for every share into the vault, as far as the fund goes. It pays once per roll, anyone can trigger it (the executor does right after each roll), and nobody can take money back out of it.</li>
-          <li><b>A second price key on X1.</b> On X1 a reported price only moves the mark if the witness key has posted its own price for the market in the last 30 seconds and the two are within 1.5% of each other. One stolen or broken key cannot set a price alone. The two keys read different exchanges: the reporter reads Jack's oracle, then our price service on Coinbase, Kraken, OKX, Bybit and KuCoin; the witness reads a second copy of the service on Bitstamp, Gemini, Bitfinex and MEXC. Both still run on one server today.</li>
+          <li><b>A median of price keys on X1.</b> On X1 the price is the median of the reporter keys' own prices (<code>AggregatePrice</code>, which anyone may send): only prices posted in the last two slots count, and enough reporters must be within 1.5% of the median. The caller must include every reporter, so it cannot pick which prices make the median. One stolen or broken key cannot set a price alone, and how far the reporters are apart raises the risk dial. The two team keys read different exchanges: the first reads Jack's oracle, then our price service on Coinbase, Kraken, OKX, Bybit and KuCoin; the second reads a second copy of the service on Bitstamp, Gemini, Bitfinex and MEXC. Three slots are kept for outside operators (<code>app/scripts/reporter-node.ts</code>).</li>
           <li><b>Places kept for liquidations.</b> The last four places in each market's queue cannot be taken by trades, and the fill of any request from an account below the liquidation level is a liquidation instead. A trader cannot stay ahead of a liquidation by keeping the queue full. The executor sends liquidations that share a price together, up to six to a transaction, so many liquidations in a crash do not wait one behind the other.</li>
           <li><b>Price band.</b> A new mark may differ from the one before it by at most 2% plus 0.5% for each second between the two prices. A broken feed or a wrong price is refused; a real move that large is accepted once enough time has passed.</li>
           <li><b>Orders that cannot fill do not block the market.</b> A request whose price the mark has held for 30 seconds without a fill can be removed, so the requests behind it, liquidations included, move on.</li>
@@ -585,8 +586,8 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           <li><b>Orders</b>: each order type triggers only when its condition holds, a limit never fills worse than its price, a trailing stop follows the best price, TWAP slices come no sooner than their interval, reduce-only orders cannot grow a position, and an order cannot be used to skip the margin check.</li>
           <li><b>Track records and copying</b>: profit is booked by the router and cannot be written by the trader; a copy's size comes from the two accounts and the caller cannot enlarge or reverse it; a copy trade is an ordinary request with the same margin check.</li>
           <li><b>Risk limits</b>: a liquidation closes only what brings the account back above its opening margin, and the rest at a later fall; ordinary trades stop at 80% of the vault's limit while closes may use all of it; fills that add to a crowded side shrink as the vault fills; each tier's limits; an asset without a recorded tier opens at the strictest level; a feed not on the list cannot be opened; a Pyth price with a confidence interval over 1% is refused; the risk dial halves leverage and the vault's new risk (or more) while prices disagree and around stock market closes.</li>
-          <li><b>Reported prices</b>: on the X1 build only the reporter and the witness post, a stale report cannot list a market, a price the witness disagrees with does not move the mark, and a trade fills at the first reported price after its target and nothing else.</li>
-          <li><b>Swaps</b>: against copies of real xDEX pools on both builds, the platform's fee is exactly 0.2% rounded up, the wallet receives exactly what the quote says, a swap below the minimum is undone, and only xDEX's own program can be called.</li>
+          <li><b>Reported prices</b>: on the X1 build only reporter keys post, each into its own account; a median needs three of five fresh reporters within 1.5%; one far-off reporter, or two colluding, do not move it; a caller cannot leave a reporter out; a stale report cannot list a market; and a trade fills at the first median after its target and nothing else.</li>
+          <li><b>Swaps</b>: against copies of real xDEX pools on both builds, the platform takes no fee, the wallet receives exactly what the quote says, a swap below the minimum is undone, and only xDEX's own program can be called.</li>
           <li><b>Loss cover</b>: it pays a fall below the highest share price once per roll, never twice for the same roll, and nobody can withdraw from it.</li>
           <li><b>Property tests</b>: withdrawals never exceed NAV, deposit-then-withdraw never profits, incumbents are never diluted, fills never break the caps.</li>
           <li><b>Layout tests</b>: every account offset and every Percolator instruction encoding is checked against Percolator's own types and decoder.</li>
@@ -701,10 +702,10 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           two of them racing all the time.
         </p>
         <p>
-          <b>One limit on X1.</b> X1 has no Pyth, so its prices are posted by the router's reporter key, with the witness key
-          confirming each one (see the box at the top). Those keys are ours, and only they can post a price. Everything else is
-          open to anyone on X1 too, but a trade fills only once the reporter has posted the price at its target. If our reporter
-          stops, X1 trades wait for it. On Solana the prices are Pyth's, and anyone with a Hermes key can post them, so nothing
+          <b>One limit on X1.</b> X1 has no Pyth, so its prices are the median of the router's reporter keys (see the box at the
+          top). Only those keys can post a price, and today they are ours. Everything else is open to anyone on X1 too, but a trade
+          fills only once enough reporters have posted. If they stop, X1 trades wait. Outside operators taking the free reporter
+          slots is how this limit goes away. On Solana the prices are Pyth's, and anyone with a Hermes key can post them, so nothing
           there depends on us.
         </p>
         <p>
@@ -723,7 +724,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           requests, and every 30 seconds applies loss covers and margin top-ups. It starts each vault's holding-fee meter and opens
           a fee ledger (paying its rent, under a cent) for any trader whose order is waiting without one, and counts what each
           account owes the vaults when it checks for liquidations. On X1 a separate script
-          (<code>app/scripts/witness.ts</code>) posts the witness's prices. On Solana it needs
+          (<code>app/scripts/reporter-node.ts</code>) posts the other reporters' prices. On Solana it needs
           a Pyth API key and makes only a few Hermes requests per trade; on X1 it needs none.
         </p>
         <p>
@@ -809,7 +810,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
         <table className="doc-table">
           <thead><tr><th></th><th>Solana devnet</th><th>X1 testnet</th></tr></thead>
           <tbody>
-            <tr><td>Prices</td><td>Pyth, verified on chain; a reported price only as a fallback after 20 seconds</td><td>X1 has no Pyth: every price is posted by the router's reporter key from an exchange-median service, and only used if the witness key agrees within 1.5%; the two keys are trusted</td></tr>
+            <tr><td>Prices</td><td>Pyth, verified on chain; a reported price only as a fallback after 20 seconds</td><td>X1 has no Pyth: every price is the median of the router's reporter keys, each posting from its own sources; enough must agree within 1.5%; the reporters are trusted together</td></tr>
             <tr><td>Spot swaps</td><td>xDEX on devnet</td><td>xDEX on X1 testnet</td></tr>
             <tr><td>Collateral</td><td>Test USDC</td><td>Test USDC</td></tr>
             <tr><td>Fees and rent paid in</td><td>Devnet SOL</td><td>Test XNT</td></tr>

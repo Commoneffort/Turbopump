@@ -34,10 +34,11 @@ case "$1" in
     if [ -z "$NO_WITNESS" ] && ! running price-witness-source; then
       (cd app && PORT=8092 EXCHANGES=bitstamp,gemini,bitfinex,mexc SYMBOLS=${PRICE_SYMBOLS:-BTC,ETH,SOL} setsid sh -c 'echo $$ > ../deploy/logs/price-witness-source.pid; while :; do npx tsx scripts/price-service.ts; echo "$(date -u +%T) restart: price-witness-source exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/price-witness-source.log 2>&1 < /dev/null &)
     fi
-    # The price witness (scripts/witness.ts): its own key and price source; the router takes an
-    # X1 mark only with its price. Better run on another machine (set NO_WITNESS=1 here then).
+    # The second price reporter (scripts/reporter-node.ts, reporter slot 1): its own key and price
+    # source; the router's median needs it for a quorum. Better run on another machine (set
+    # NO_WITNESS=1 here then).
     if [ -z "$NO_WITNESS" ] && ! running x1-witness; then
-      (cd app && NETWORK=x1-testnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/x1-witness.pid; while :; do npx tsx scripts/witness.ts; echo "$(date -u +%T) restart: x1-witness exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-witness.log 2>&1 < /dev/null &)
+      (cd app && NETWORK=x1-testnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/x1-witness.pid; while :; do npx tsx scripts/reporter-node.ts; echo "$(date -u +%T) restart: x1-witness exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-witness.log 2>&1 < /dev/null &)
     fi
     # Telegram alerts for traders (scripts/alerts-bot.ts: /watch <wallet>; reads only, no keys).
     if ! running x1-alerts; then

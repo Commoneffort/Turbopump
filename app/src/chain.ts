@@ -402,7 +402,10 @@ export function decodePyth(d: Uint8Array) {
 export function decodeReport(d: Uint8Array) {
   // (Since 2026-11-05 the account also holds the slot of the post and of the post before it.)
   const slots = d.length >= 88 ? { slot: Number(u64(d, 72)), prevSlot: Number(u64(d, 80)) } : { slot: 0, prevSlot: 0 };
-  return { e6: u64(d, 40), publish: Number(i64(d, 48)), prev: Number(i64(d, 56)), ...slots };
+  // A median (report account): how many reporters agreed and how far apart they were (bps); a
+  // submission: its reporter slot. (0 in accounts written before the median.)
+  const median = { index: d[65], spreadBps: d[66] | (d[67] << 8), agreed: d[68] };
+  return { e6: u64(d, 40), publish: Number(i64(d, 48)), prev: Number(i64(d, 56)), ...slots, ...median };
 }
 /** Price and publish time from a feed's price account on this network (see `priceAccount`). */
 export const decodePrice = (d: Uint8Array) => (X1 ? decodeReport(d) : decodePyth(d));
@@ -1621,26 +1624,53 @@ export const requestTrade = (wallet: PublicKey, vault: PublicKey, size: bigint, 
   });
   return opts.actor ? byKey(ix, opts.actor, wallet, marketOfVault(vault)) : ix;
 };
-/** The router's price account for a feed, written only by the reporter key (`PostPrice`). A
- *  reported price is not verifiable on chain. On Solana the router accepts it only for a queued
- *  request that Pyth has not served for `REPORT_FALLBACK_SECS`; in an X1 build it is the source. */
+/** The router's price account for a feed: the median of the reporters' fresh prices, written by
+ *  `AggregatePrice` (anyone may send it). A reported price is not verifiable on chain; it needs a
+ *  quorum of reporters to agree. On Solana the router accepts it only for a queued request that
+ *  Pyth has not served for `REPORT_FALLBACK_SECS`; in an X1 build it is the source. */
 export const reportAddress = (feedHex: string) => rpda(Buffer.from("report"), Buffer.from(feedHex, "hex"));
 export const REPORT_FALLBACK_SECS = R.fallback_secs;
-/** The witness's price account for a feed: a second key's price, which must agree with the
- *  reporter's (within WITNESS_BPS, WITNESS_SECS apart) for a reported price to move an X1 mark. */
-export const witnessAddress = (feedHex: string) => rpda(Buffer.from("witness"), Buffer.from(feedHex, "hex"));
-export const WITNESS_SECS = 30;
-export const WITNESS_BPS = 150;
-export const postWitnessPrice = (witness: PublicKey, feedHex: string, priceE6: bigint, publish: number, prev: number) => new TransactionInstruction({
+/** The router's reporter slots (`percolator_vault::reporter::REPORTERS`, deployment build): 0 the
+ *  team's reporter (the executor), 1 the team's second key (the old witness), 2 to 4 for outside
+ *  operators (empty: the default key). Keep in step with the program. */
+export const REPORTERS = [
+  "9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk",
+  "DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ",
+  "11111111111111111111111111111111",
+  "11111111111111111111111111111111",
+  "11111111111111111111111111111111",
+].map(k => new PublicKey(k));
+/** How many reporters must agree (X1 deployment; 1 on Solana, where it is only a fallback). */
+export const REPORT_QUORUM = X1 ? 2 : 1;
+/** A reporter's price counts in the median only if posted in the last this many slots. */
+export const REPORT_FRESH_SLOTS = 2;
+/** Most a reporter's price may be from the median and still count, in bps. */
+export const REPORT_AGREE_BPS = 150;
+/** `key`'s reporter slot, or -1. */
+export const reporterIndex = (key: PublicKey) => (key.equals(PublicKey.default) ? -1 : REPORTERS.findIndex(k => k.equals(key)));
+/** The filled reporter slots. */
+export const reporterSlots = () => REPORTERS.flatMap((k, i) => (k.equals(PublicKey.default) ? [] : [i]));
+/** Reporter `index`'s own price account for a feed (same layout as the report account). */
+export const submissionAddress = (feedHex: string, index: number) => rpda(Buffer.from("submission"), Buffer.from(feedHex, "hex"), Buffer.from([index]));
+/** One reporter's price for a feed, into its own submission account (signed by that reporter). */
+export const postPrice = (reporter: PublicKey, feedHex: string, priceE6: bigint, publish: number, prev: number) => {
+  const index = reporterIndex(reporter);
+  if (index < 0) throw new Error(`${reporter.toBase58()} holds no reporter slot`);
+  return new TransactionInstruction({
+    programId: ROUTER,
+    keys: [rw(reporter, true), rw(submissionAddress(feedHex, index)), ro(SystemProgram.programId)],
+    data: Buffer.concat([new W().u8(11).done(), Buffer.from(feedHex, "hex"), new W().u64(priceE6).u64(BigInt(publish)).u64(BigInt(prev)).done()]),
+  });
+};
+/** Sets a feed's report to the median of its reporters' fresh prices (router `AggregatePrice`). */
+export const aggregatePrice = (payer: PublicKey, feedHex: string) => new TransactionInstruction({
   programId: ROUTER,
-  keys: [rw(witness, true), rw(witnessAddress(feedHex)), ro(SystemProgram.programId)],
-  data: Buffer.concat([new W().u8(11).done(), Buffer.from(feedHex, "hex"), new W().u64(priceE6).u64(BigInt(publish)).u64(BigInt(prev)).done()]),
+  keys: [rw(payer, true), rw(reportAddress(feedHex)), ro(SystemProgram.programId), ...reporterSlots().map(i => ro(submissionAddress(feedHex, i)))],
+  data: Buffer.concat([new W().u8(45).done(), Buffer.from(feedHex, "hex")]),
 });
-export const postPrice = (reporter: PublicKey, feedHex: string, priceE6: bigint, publish: number, prev: number) => new TransactionInstruction({
-  programId: ROUTER,
-  keys: [rw(reporter, true), rw(reportAddress(feedHex)), ro(SystemProgram.programId)],
-  data: Buffer.concat([new W().u8(11).done(), Buffer.from(feedHex, "hex"), new W().u64(priceE6).u64(BigInt(publish)).u64(BigInt(prev)).done()]),
-});
+/** A reporter's price and the median right after it, in one go (what the executor sends). */
+export const reportedPrice = (reporter: PublicKey, payer: PublicKey, feedHex: string, priceE6: bigint, publish: number, prev: number) =>
+  [postPrice(reporter, feedHex, priceE6, publish, prev), aggregatePrice(payer, feedHex)];
 /** Queues the settlement of a vault's epoch at the first Pyth price after its target time. */
 export const requestSettle = (payer: PublicKey, vault: PublicKey) => new TransactionInstruction({
   programId: ROUTER,
@@ -1724,8 +1754,6 @@ export const advanceMark = (v: Vault, pyth: PublicKey, market: Uint8Array) => {
   return new TransactionInstruction({
     programId: ROUTER,
     keys: [ro(routerAuthority()), ro(v.key), rw(bookAddress(v.key)), rw(v.market), ro(pyth), ro(VAULT_PROGRAM), ro(PERCOLATOR),
-      // X1: a reported price is only taken with the witness's price for the feed (router WitnessDisagrees otherwise).
-      ...(X1 && v.feed && pyth.equals(reportAddress(v.feed.id)) ? [ro(witnessAddress(v.feed.id))] : []),
       // The vault's price range takes the new mark in (lazy settlement; ignored if not open).
       ...(LAZY_FILLS ? [rw(rangeAddress(v.key))] : [])],
     data: new W().u8(5).u64(s.nextObservation).u64(s.authorityEpoch).done(),

@@ -160,14 +160,14 @@ impl World {
     /// (a new receiver-owned account); in an X1 build, the reporter posts it.
     #[cfg(feature = "x1")]
     pub fn pyth_update(&mut self, price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Pubkey {
-        let reporter = self.reporter();
-        let key = self.post_report(&reporter, price_e6, publish_time, prev_publish_time).expect("post reported price");
-        // The witness confirms it (its own account; a test of the witness posts its own prices).
+        // The second reporter posts too (a test of the quorum posts its own prices), then the
+        // first, joined by two more operators, and the median is taken.
         if self.auto_witness {
             let witness = self.witness();
-            self.post_report(&witness, price_e6, publish_time, prev_publish_time).expect("witness post");
+            self.post_report(&witness, price_e6, publish_time, prev_publish_time).expect("second reporter post");
         }
-        key
+        let reporter = self.reporter();
+        self.post_report(&reporter, price_e6, publish_time, prev_publish_time).expect("post reported price")
     }
 
     /// A Pyth update account, whatever the build's price source is.
@@ -238,12 +238,7 @@ impl World {
     /// Router `Advance` to a Pyth update.
     pub fn advance_ix(&self, pyth: &Pubkey) -> Instruction {
         let seq = self.env.primary_control_sequences(self.asset() as usize);
-        let mut ix = rclient::advance(self.keys.as_ref().unwrap(), pyth, seq.oracle_observation + 1, seq.authority_epoch);
-        // X1 builds: a reported price needs the witness's account for the feed.
-        if cfg!(feature = "x1") && *pyth == percolator_vault::reporter::report_address(&FEED).0 {
-            ix.accounts.push(AccountMeta::new_readonly(percolator_vault::reporter::witness_address(&FEED).0, false));
-        }
-        ix
+        rclient::advance(self.keys.as_ref().unwrap(), pyth, seq.oracle_observation + 1, seq.authority_epoch)
     }
 
     pub fn advance_to(&mut self, pyth: Pubkey) -> Result<u64, String> {
@@ -510,38 +505,57 @@ impl World {
         u64::from_le_bytes(self.env.svm.get_account(&self.share_mint).unwrap().data[36..44].try_into().unwrap())
     }
 
-    /// The test build's reporter key (see `percolator_vault::reporter`).
+    /// The test build's reporter in slot `i` of `percolator_vault::reporter::REPORTERS` (the key of
+    /// seed `[42 + i; 32]`), funded.
+    pub fn reporter_kp(&mut self, i: u8) -> Keypair {
+        let kp = solana_sdk::signer::keypair::keypair_from_seed(&[42 + i; 32]).unwrap();
+        assert_eq!(kp.pubkey(), percolator_vault::reporter::REPORTERS[i as usize]);
+        if self.env.svm.get_balance(&kp.pubkey()).unwrap_or(0) == 0 {
+            self.env.svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap();
+        }
+        kp
+    }
+
+    /// Reporter 0 (the team's original reporter key in a deployment).
     pub fn reporter(&mut self) -> Keypair {
-        let kp = solana_sdk::signer::keypair::keypair_from_seed(&[42; 32]).unwrap();
-        assert_eq!(kp.pubkey(), percolator_vault::reporter::REPORTER);
-        if self.env.svm.get_balance(&kp.pubkey()).unwrap_or(0) == 0 {
-            self.env.svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap();
-        }
-        kp
+        self.reporter_kp(0)
     }
 
-    /// The test build's witness key (seed `[43; 32]`).
+    /// Reporter 1 (the team's original witness key in a deployment).
     pub fn witness(&mut self) -> Keypair {
-        let kp = solana_sdk::signer::keypair::keypair_from_seed(&[43; 32]).unwrap();
-        assert_eq!(kp.pubkey(), percolator_vault::reporter::WITNESS);
-        if self.env.svm.get_balance(&kp.pubkey()).unwrap_or(0) == 0 {
-            self.env.svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap();
-        }
-        kp
+        self.reporter_kp(1)
     }
 
-    /// Posts a reported price for the vault's feed, signed by `signer`; returns its account.
-    pub fn post_report(&mut self, signer: &Keypair, price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Result<Pubkey, String> {
-        let mut ix = rclient::post_price(&signer.pubkey(), &FEED, price_e6, publish_time, prev_publish_time);
+    /// Posts `signer`'s own submission for the vault's feed; returns its account.
+    pub fn submit(&mut self, signer: &Keypair, price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Result<Pubkey, String> {
+        let index = percolator_vault::reporter::reporter_index(&signer.pubkey()).unwrap_or(0);
+        let mut ix = rclient::post_price(&signer.pubkey(), index, &FEED, price_e6, publish_time, prev_publish_time);
         ix.accounts[0].pubkey = signer.pubkey();
-        if signer.pubkey() == percolator_vault::reporter::WITNESS {
-            ix.accounts[1].pubkey = percolator_vault::reporter::witness_address(&FEED).0;
-        }
         self.send(vec![ix], &[signer])?;
-        if signer.pubkey() == percolator_vault::reporter::WITNESS {
-            return Ok(percolator_vault::reporter::witness_address(&FEED).0);
-        }
+        Ok(percolator_vault::reporter::submission_address(&FEED, index).0)
+    }
+
+    /// `AggregatePrice` for the vault's feed (sent by an outsider); returns the report account.
+    pub fn aggregate(&mut self) -> Result<Pubkey, String> {
+        let payer = Keypair::new();
+        self.env.svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+        self.send(vec![rclient::aggregate_price(&payer.pubkey(), &FEED)], &[&payer])?;
         Ok(percolator_vault::reporter::report_address(&FEED).0)
+    }
+
+    /// Posts `signer`'s price. For reporter 0 the shorthand of a whole round: reporters 3 and 4
+    /// post the same price too, and the median is taken; returns the report account (the price
+    /// the router reads). For any other key, only its submission; returns that account.
+    pub fn post_report(&mut self, signer: &Keypair, price_e6: u64, publish_time: i64, prev_publish_time: i64) -> Result<Pubkey, String> {
+        let sub = self.submit(signer, price_e6, publish_time, prev_publish_time)?;
+        if signer.pubkey() != percolator_vault::reporter::REPORTERS[0] {
+            return Ok(sub);
+        }
+        for i in [3u8, 4] {
+            let kp = self.reporter_kp(i);
+            self.submit(&kp, price_e6, publish_time, prev_publish_time)?;
+        }
+        self.aggregate()
     }
 
     /// Renews the vault's matcher approval (anyone can; keepers do it periodically).

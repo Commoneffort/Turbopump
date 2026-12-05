@@ -224,5 +224,57 @@ Options:
   keys (e.g. 5, needing 3 fresh). Only decentralized if the other keys belong to independent operators
   (other X1 validators, X1's own oracle team); with mostly our keys it is the same control under a
   different shape.
-- Recommendation: **A as the primary source, B (with outside operators) as the fallback** for anything
-  Pyth does not list. Decision pending.
+- **Decided 2026-12-05: B, the on-chain median.** Option A needs no guardians of our own (Wormhole's
+  19 guardians sign; anyone relays), but it is a deployment project and still covers only what Pyth
+  lists. A stays possible later as one more source.
+
+### 7.1 What was built (branch `decentralize/2026-12-05`)
+
+- `PostPrice` (router tag 11) now writes into the reporter's **own** submission account
+  (`["submission", feed, slot_index]`). Only keys in `reporter::REPORTERS` (5 slots) can post,
+  each only into its own slot.
+- `AggregatePrice` (new tag 45, **anyone** may send) takes the median of the submissions posted in
+  the last `FRESH_SLOTS` = 2 slots, and writes it into the feed's report account only if `QUORUM`
+  reporters are within `AGREE_BPS` = 1.5% of the median. Every filled slot's account must be passed,
+  in order, so the caller cannot leave a reporter out to choose the median.
+- Freshness is tied to the request delay: `FRESH_SLOTS < DELAY_SLOTS` (3) is a compile-time assert
+  in the router. Every price in the median a request fills at was posted *after* the request landed,
+  so nobody sees any part of their fill price before asking. Cost: reporters post about every slot
+  (one tx for all feeds, roughly 1 XNT/day each at X1 fees).
+- The agreeing reporters' spread is stored with the price and read as its confidence, so it raises
+  the risk dial exactly as the old witness gap did. The witness check in `Advance` is gone.
+- Slots: 0 = team reporter (the executor, `9Khh…`), 1 = team second key (the old witness, `DQA2…`),
+  2–4 empty, for outside operators. `QUORUM` = 2 on X1 deployments while only the team's two keys
+  exist (the same trust as reporter + witness before); **raise to 3 once slots 2–4 are filled.**
+  Solana deployments keep quorum 1 (there the report only rescues requests Pyth did not serve).
+- Off chain: `app/scripts/reporter-node.ts` (was `witness.ts`) is the package an outside operator
+  runs with their own key and price source; `reporter-check.ts` shows every reporter's freshness and
+  the median; the executor posts slot 0's price and aggregates in the same transaction; the Health
+  page shows how many reporters agreed and their spread.
+- Tests: 199 pass (median, quorum, 1 outlier, 2 colluding of 5, spread → dial, stale submissions,
+  caller leaving a reporter out or reordering, a reporter writing another's slot).
+
+### 7.2 Still to do for the price
+
+1. Recruit outside operators for slots 2–4 (other X1 validators, X1's oracle team). Each runs
+   `reporter-node.ts` on their own machine with their own exchange sources; give them the key slot
+   by compiling their public key into `REPORTERS` (one router upgrade).
+2. Then set the X1 `QUORUM` to 3 (same upgrade). From then on no team key, and no two, set a price.
+3. Changing the reporter set is an upgrade, so it falls under the Stage 2 multisig + timelock: users
+   see a reporter change coming before it applies.
+4. Move the team's second key to a separate machine with its own provider (today both team keys run
+   on one server).
+
+## 8. Fee and treasury decisions (2026-12-05)
+
+- **The treasury is eliminated.** No key receives any fee (commit `d1610343`):
+  - The 10% platform share of vault fees **stays in the vault**: depositors get 95%, the market
+    opener 5%. Nothing is "harvested" to anyone else.
+  - Market-opening fee, name / copy / badge / featured fees, and forfeited request bonds are
+    **burned** (sent to the incinerator, emptied by X1 every block).
+  - The 0.2% swap fee is removed.
+  - Loss-cover withdrawal (tag 41) is deleted: a cover only pays depositors.
+- **Removed with it** (all were paid from the treasury): the weekly contest, volume rebates and the
+  first-month fee refund, with their payout scripts.
+- **Gas sponsoring stays.** It is not a control point: the sponsor pays fees for others, and on
+  mainnet that is ledger debt repaid at withdrawal (see the mainnet-drain rule).
