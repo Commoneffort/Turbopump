@@ -422,11 +422,11 @@ pub fn set_tier(payer: &Pubkey, vault: &Pubkey, market: &Pubkey) -> Instruction 
     }
 }
 
-/// Sends what expired requests left in a vault's book to the platform's treasury.
+/// Burns what expired requests left in a vault's book (sends it to the incinerator).
 pub fn sweep(vault: &Pubkey) -> Instruction {
     Instruction {
         program_id: id(),
-        accounts: vec![w(book_address(&id(), vault).0), w(percolator_vault::processor::TREASURY)],
+        accounts: vec![w(book_address(&id(), vault).0), w(percolator_vault::processor::BURN)],
         data: vec![TAG_SWEEP],
     }
 }
@@ -584,7 +584,7 @@ pub fn set_profile(wallet: &Pubkey, name: &str, old_name: Option<&str>, badge: u
             w(rec(name)),
             w(rec(old_name.unwrap_or(name))),
             ro(system_program::ID),
-            w(percolator_vault::processor::TREASURY),
+            w(percolator_vault::processor::BURN),
         ],
         data,
     }
@@ -630,7 +630,7 @@ pub fn set_copy(t: &TraderKeys, leader: &Pubkey, ratio_bps: u32, max_notional: u
             w(*leader),
             ro(trader_address(&id(), &t.market, leader).0),
             ro(system_program::ID),
-            w(percolator_vault::processor::TREASURY),
+            w(percolator_vault::processor::BURN),
         ],
         data,
     }
@@ -643,7 +643,7 @@ pub fn set_badge_image(wallet: &Pubkey, len: u16, first: &[u8]) -> Instruction {
     data.extend_from_slice(first);
     Instruction {
         program_id: id(),
-        accounts: vec![AccountMeta::new(*wallet, true), w(badge_address(&id(), wallet).0), w(percolator_vault::processor::TREASURY), ro(system_program::ID)],
+        accounts: vec![AccountMeta::new(*wallet, true), w(badge_address(&id(), wallet).0), w(percolator_vault::processor::BURN), ro(system_program::ID)],
         data,
     }
 }
@@ -660,7 +660,7 @@ pub fn write_badge_image(wallet: &Pubkey, offset: u16, bytes: &[u8]) -> Instruct
 pub fn feature(wallet: &Pubkey) -> Instruction {
     Instruction {
         program_id: id(),
-        accounts: vec![AccountMeta::new(*wallet, true), w(profile_address(&id(), wallet).0), w(percolator_vault::processor::TREASURY), ro(system_program::ID)],
+        accounts: vec![AccountMeta::new(*wallet, true), w(profile_address(&id(), wallet).0), w(percolator_vault::processor::BURN), ro(system_program::ID)],
         data: vec![TAG_FEATURE],
     }
 }
@@ -739,9 +739,9 @@ impl XdexPool {
     }
 }
 
-/// Swaps `amount_in` (fee included) of token 0 for token 1 (`zero_for_one`) or the reverse, for
-/// at least `min_out` arriving in `output`. `fee_account` is the treasury's account of the input mint.
-pub fn swap(wallet: &Pubkey, fee_account: &Pubkey, p: &XdexPool, zero_for_one: bool, input: &Pubkey, output: &Pubkey, amount_in: u64, min_out: u64) -> Instruction {
+/// Swaps `amount_in` of token 0 for token 1 (`zero_for_one`) or the reverse, for at least
+/// `min_out` arriving in `output`. The router takes no fee.
+pub fn swap(wallet: &Pubkey, p: &XdexPool, zero_for_one: bool, input: &Pubkey, output: &Pubkey, amount_in: u64, min_out: u64) -> Instruction {
     let (in_vault, out_vault, in_prog, out_prog, in_mint, out_mint) = if zero_for_one {
         (p.vault0, p.vault1, p.program0, p.program1, p.mint0, p.mint1)
     } else {
@@ -754,7 +754,6 @@ pub fn swap(wallet: &Pubkey, fee_account: &Pubkey, p: &XdexPool, zero_for_one: b
         program_id: id(),
         accounts: vec![
             AccountMeta::new(*wallet, true),
-            w(*fee_account),
             ro(p.program),
             AccountMeta::new(*wallet, true),
             ro(p.authority()),

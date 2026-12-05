@@ -287,11 +287,11 @@ fn valid_name(name: &[u8]) -> bool {
 /// Sets the wallet's name and badge. A name is 3 to 16 letters, digits or underscores, and no
 /// two wallets hold the same one (compared without case): the name's own account records who
 /// has it. Changing the name frees the old one. Taking a name, and changing it to another,
-/// costs `NAME_FEE_LAMPORTS`, paid to the platform's treasury; a new badge or colour, or the
+/// costs `NAME_FEE_LAMPORTS`, burned; a new badge or colour, or the
 /// same name in other capitals, costs nothing.
 ///
 /// Accounts: 0 wallet [s, w], 1 profile [w], 2 the new name's account [w], 3 the old name's
-/// account [w] (any account when the name does not change), 4 system program, 5 treasury [w]
+/// account [w] (any account when the name does not change), 4 system program, 5 incinerator [w]
 /// (read only when a name is taken).
 /// Data: name length (u8), name (16 bytes, zero padded), badge (u8), colour (u8).
 #[inline(never)]
@@ -355,7 +355,7 @@ pub(crate) fn set_profile(program_id: &Pubkey, accounts: &[AccountInfo], data: &
         }
     } else {
         // A name this wallet did not hold: its first, or a different one.
-        pay_treasury(wallet, acc(accounts, 5)?, system, NAME_FEE_LAMPORTS)?;
+        burn_fee(wallet, acc(accounts, 5)?, system, NAME_FEE_LAMPORTS)?;
         create_pda(wallet, name_ai, system, program_id, NAME_LEN, 0, &[SEED_NAME, &lower[..len], &[nbump]])?;
         store(name_ai, &NameRec { magic: NAME_MAGIC, wallet: *wallet.key, bump: nbump, _pad: [0; 7] })?;
     }
@@ -436,11 +436,11 @@ pub(crate) fn set_referrer(program_id: &Pubkey, accounts: &[AccountInfo]) -> Pro
 
 /// Starts copying `leader`, or changes the terms (one leader at a time per trading account).
 /// Starting to copy a trader (the first time, again after stopping, or a different one) costs
-/// `COPY_FEE_LAMPORTS`, paid to the platform's treasury, plus `COPY_LEADER_FEE_LAMPORTS`, paid to
+/// `COPY_FEE_LAMPORTS`, burned, plus `COPY_LEADER_FEE_LAMPORTS`, paid to
 /// the leader's wallet; changing the terms costs nothing.
 ///
 /// Accounts: 0 wallet [s, w], 1 copy [w], 2 the wallet's trader account, 3 leader wallet [w],
-/// 4 leader's trader account, 5 system program, 6 treasury [w].
+/// 4 leader's trader account, 5 system program, 6 incinerator [w].
 /// Data: ratio (u32, bps of the leader's leverage), most notional on one market (u64, 0 = no limit).
 #[inline(never)]
 pub(crate) fn set_copy(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
@@ -493,7 +493,7 @@ pub(crate) fn set_copy(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8
         c
     };
     if c.leader != *leader.key {
-        pay_treasury(wallet, acc(accounts, 6)?, system, COPY_FEE_LAMPORTS)?;
+        burn_fee(wallet, acc(accounts, 6)?, system, COPY_FEE_LAMPORTS)?;
         writable(leader)?;
         invoke(&system_instruction::transfer(wallet.key, leader.key, COPY_LEADER_FEE_LAMPORTS), &[wallet.clone(), leader.clone(), system.clone()])?;
         c.leader = *leader.key;
@@ -656,28 +656,29 @@ pub(crate) fn trigger_copy(program_id: &Pubkey, accounts: &[AccountInfo], data: 
 
 // ---- fees and badge pictures ----
 
-/// `lamports` from `wallet` to the platform's treasury, by the system program.
-fn pay_treasury<'a>(wallet: &AccountInfo<'a>, treasury: &AccountInfo<'a>, system: &AccountInfo<'a>, lamports: u64) -> ProgramResult {
-    writable(treasury)?;
-    key_is(treasury, &percolator_vault::processor::TREASURY)?;
-    invoke(&system_instruction::transfer(wallet.key, treasury.key, lamports), &[wallet.clone(), treasury.clone(), system.clone()])
+/// Burns `lamports` from `wallet`: sends them to the incinerator, whose lamports the runtime
+/// destroys. A fee here only makes spam cost something; nobody receives it.
+fn burn_fee<'a>(wallet: &AccountInfo<'a>, burn: &AccountInfo<'a>, system: &AccountInfo<'a>, lamports: u64) -> ProgramResult {
+    writable(burn)?;
+    key_is(burn, &percolator_vault::processor::BURN)?;
+    invoke(&system_instruction::transfer(wallet.key, burn.key, lamports), &[wallet.clone(), burn.clone(), system.clone()])
 }
 
 /// Starts a new badge picture for the wallet (its first, or one that replaces the one it has)
-/// and writes the picture's first bytes. Costs `BADGE_IMAGE_FEE_LAMPORTS`, paid to the
-/// platform's treasury, every time. The picture is a JPEG file of at most `BADGE_MAX_BYTES`;
+/// and writes the picture's first bytes. Costs `BADGE_IMAGE_FEE_LAMPORTS`, burned,
+/// every time. The picture is a JPEG file of at most `BADGE_MAX_BYTES`;
 /// the rest of it follows with `WriteBadgeImage`, and it counts once every byte is there.
 ///
 /// Only the wallet itself can write its picture, the account has one fixed size, and nothing
 /// the router does depends on what the bytes are.
 ///
-/// Accounts: 0 wallet [s, w], 1 badge [w], 2 treasury [w], 3 system program.
+/// Accounts: 0 wallet [s, w], 1 badge [w], 2 incinerator [w], 3 system program.
 /// Data: format (u8, 1 = JPEG), length of the whole picture (u16), then its first bytes.
 #[inline(never)]
 pub(crate) fn set_badge_image(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let wallet = acc(accounts, 0)?;
     let badge_ai = acc(accounts, 1)?;
-    let treasury = acc(accounts, 2)?;
+    let burn = acc(accounts, 2)?;
     let system = acc(accounts, 3)?;
     signer(wallet)?;
     writable(wallet)?;
@@ -699,7 +700,7 @@ pub(crate) fn set_badge_image(program_id: &Pubkey, accounts: &[AccountInfo], dat
     } else {
         create_pda(wallet, badge_ai, system, program_id, BADGE_LEN, 0, &[SEED_BADGE, wallet.key.as_ref(), &[bump]])?;
     }
-    pay_treasury(wallet, treasury, system, BADGE_IMAGE_FEE_LAMPORTS)?;
+    burn_fee(wallet, burn, system, BADGE_IMAGE_FEE_LAMPORTS)?;
     let b = BadgeImage { magic: BADGE_MAGIC, wallet: *wallet.key, len: len as u16, written: first.len() as u16, format, bump, _pad: [0; 2], created: Clock::get()?.unix_timestamp };
     let mut d = badge_ai.try_borrow_mut_data()?;
     d[..BADGE_HEAD].copy_from_slice(bytemuck::bytes_of(&b));
@@ -764,17 +765,17 @@ fn load_head(ai: &AccountInfo, program_id: &Pubkey) -> Result<BadgeImage, Progra
 }
 
 /// One more day in the leaderboard's featured row for the wallet (`FEATURE_SECS`), for
-/// `FEATURE_FEE_LAMPORTS` paid to the platform's treasury. Paid again while a day is running,
+/// `FEATURE_FEE_LAMPORTS`, burned. Paid again while a day is running,
 /// it adds a day at the end; at most `FEATURE_MAX_AHEAD_SECS` ahead. Being featured changes
 /// nothing but where the page shows the wallet: its record is the router's as before.
 ///
-/// Accounts: 0 wallet [s, w], 1 the wallet's profile [w] (it needs a name first), 2 treasury [w],
+/// Accounts: 0 wallet [s, w], 1 the wallet's profile [w] (it needs a name first), 2 incinerator [w],
 /// 3 system program.
 #[inline(never)]
 pub(crate) fn feature(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let wallet = acc(accounts, 0)?;
     let profile_ai = acc(accounts, 1)?;
-    let treasury = acc(accounts, 2)?;
+    let burn = acc(accounts, 2)?;
     let system = acc(accounts, 3)?;
     signer(wallet)?;
     writable(wallet)?;
@@ -790,7 +791,7 @@ pub(crate) fn feature(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
     if until > now.saturating_add(FEATURE_MAX_AHEAD_SECS) {
         return Err(RouterError::FeaturedEnough.into());
     }
-    pay_treasury(wallet, treasury, system, FEATURE_FEE_LAMPORTS)?;
+    burn_fee(wallet, burn, system, FEATURE_FEE_LAMPORTS)?;
     p.featured_until = u32::try_from(until).map_err(|_| RouterError::Overflow)?;
     store(profile_ai, &p)
 }

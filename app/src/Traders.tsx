@@ -406,66 +406,6 @@ export function useActions(me: Me, send: Send, reload: () => void) {
   };
 }
 
-// ---------------------------------------------------------------- the weekly contest
-
-function ContestBox({ rows, me, go }: { rows: S.TraderRow[]; me?: string; go: (to: string) => void }) {
-  const week = S.contestWeek();
-  // Our own test and demo accounts take no place (contest.ts pays nobody among them either).
-  const standings = useMemo(() => S.contestStandings(rows.filter(r => r.stats && !tagOf(r.wallet)).map(r => ({ wallet: r.wallet, stats: r.stats! })), week), [rows, week.start]);
-  const byWallet = new Map(rows.map(r => [r.wallet, r]));
-  const [now, setNow] = useState(Date.now() / 1000);
-  useEffect(() => { const id = setInterval(() => setNow(Date.now() / 1000), 1000); return () => clearInterval(id); }, []);
-  const left = Math.max(0, week.end - now);
-  const mine = me ? standings.findIndex(r => r.wallet === me) : -1;
-  const pool = S.CONTEST.prizes.reduce((a, b) => a + b, 0);
-  const parts: [number, string][] = [[Math.floor(left / 86_400), "days"], [Math.floor(left % 86_400 / 3600), "hours"], [Math.floor(left % 3600 / 60), "min"], [Math.floor(left % 60), "sec"]];
-  const place = ["1st", "2nd", "3rd", "4th", "5th"];
-  return (
-    <section className="contest2" id="contest">
-      <div className="c2-hero">
-        <div className="c2-title">
-          <svg className="c2-cup" viewBox="0 0 64 64" aria-hidden><path d="M18 8h28v8c0 10-6 18-14 18S18 26 18 16zM18 12H9c0 9 4 14 10 15M46 12h9c0 9-4 14-10 15M32 34v10M22 56h20M25 56l2-12h10l2 12" fill="none" stroke="currentColor" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" /></svg>
-          <div>
-            <span className="c2-kicker">Weekly trading contest</span>
-            <h2><b>${pool.toLocaleString()}</b> in prizes</h2>
-            <p>Most profit this week wins. Paid from the treasury after the week, once the winners are checked; one prize per owner.</p>
-          </div>
-        </div>
-        <div className="c2-clock" aria-label="Time left this week">
-          <span className="c2-clock-l">Ends Sunday 24:00 UTC</span>
-          <div>{parts.map(([v, l]) => <span key={l} className="c2-cell"><b className="mono">{String(v).padStart(2, "0")}</b><em>{l}</em></span>)}</div>
-        </div>
-      </div>
-      <div className="c2-prizes">
-        {S.CONTEST.prizes.map((p, i) => {
-          const r = standings[i];
-          return (
-            <div key={i} className={`c2-prize p${i + 1}`}>
-              <span className="c2-place">{place[i]}</span>
-              <b className="c2-amt mono">${p}</b>
-              {r ? <button className="c2-who" onClick={() => openTrader(r.wallet)}><Badge wallet={r.wallet} profile={byWallet.get(r.wallet)?.profile} size={16} /><span>{nameOf(r.wallet, byWallet.get(r.wallet)?.profile)}</span><em className={`mono ${tone(r.pnl)}`}>{signed(r.pnl)}</em></button>
-                : <span className="c2-open">Open: could be you</span>}
-            </div>
-          );
-        })}
-      </div>
-      <div className="c2-foot">
-        <div className="c2-rules">
-          <span>💰 ${S.CONTEST.minBase.toLocaleString()}+ in the account</span>
-          <span>📅 account {S.CONTEST.minAgeDays}+ days old</span>
-          <span>🔁 {S.CONTEST.minTrades}+ trades this week</span>
-          <span>🤖 test bots excluded</span>
-        </div>
-        <div className="c2-me">
-          {me ? <span>{mine >= 0 ? <>You are <b>#{mine + 1}</b> of {standings.length} with <b className={tone(standings[mine].pnl)}>{signed(standings[mine].pnl)}</b></> : "You are not ranked yet this week."}</span> : <span>Connect a wallet to see your place.</span>}
-          <button className="btn primary" onClick={() => go("/")}>Trade to enter</button>
-        </div>
-      </div>
-      {standings.length > S.CONTEST.prizes.length && <div className="muted small">{standings.length} traders qualify this week.</div>}
-    </section>
-  );
-}
-
 // ---------------------------------------------------------------- the board
 
 type Sort = "pnl" | "roi" | "days" | "volume" | "copiers";
@@ -514,13 +454,11 @@ export function TradersPage({ send, busy, tick, go }: { send: Send; busy?: strin
           <h2>Leaderboard</h2>
           <p className="muted small">
             Find traders who make money and copy them: pay {S.COPY_FEE_TEXT} once and your account repeats every trade they make, automatically.
-            Every profit here is read from the trader's own account on chain, so nobody can fake their numbers.
-            Good trading pays too: {S.LEADER_PAID ? "you get half of every copier's fee, and " : ""}the weekly contest pays ${S.CONTEST.prizes.reduce((a, b) => a + b, 0)} to its top {S.CONTEST.prizes.length} traders.
+            Every profit here is read from the trader's own account on chain, so nobody can fake their numbers.{S.LEADER_PAID ? <>
+            Good trading pays too: you get half of every copier's fee.</> : null}
           </p>
         </div>
       </div>
-
-      {board && <ContestBox rows={board.rows} me={me.wallet} go={go} />}
 
       <section className="mecard">
         {!publicKey ? <div className="quiet">Connect a wallet to set your name and badge, follow traders and copy them.</div> : editing ? <ProfileEditor me={me} has={!!me.wallet && !!board?.pictures.has(me.wallet)} send={send} busy={busy} done={() => { setEditing(false); reload(); }} reload={reload} /> : (

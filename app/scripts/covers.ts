@@ -1,4 +1,4 @@
-// Loss covers (vault program InitCover / CoverLoss / WithdrawCover): money that pays a vault's
+// Loss covers (vault program InitCover / CoverLoss): money that pays a vault's
 // providers back when its share price falls below its highest. Needs the vault build of
 // 2026-10-20 (commit 92a01184) deployed.
 //
@@ -6,9 +6,9 @@
 //   NETWORK=... npx tsx scripts/covers.ts init                  creates a cover for every live vault
 //   NETWORK=... npx tsx scripts/covers.ts fund <USDC> [SYMBOL]  adds money to each (or one) cover
 //
-// `fund` on a test network mints the test USDC (FAUCET_KEY). With TREASURY_KEY set it instead
-// moves the treasury's own USDC (what a real deployment does), so the first losses of a market
-// are the platform's and not its first providers'.
+// `fund` on a test network mints the test USDC (FAUCET_KEY). With DONOR_KEY set it instead moves
+// that wallet's own USDC (what a real deployment does). Money in a cover can never be taken back
+// out (WithdrawCover was removed 2026-12-05 with the treasury): it is a gift to the providers.
 import fs from "fs";
 import { Connection, Keypair, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { createMintToInstruction, createTransferInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -46,9 +46,9 @@ const live = async () => (await C.listVaults(conn)).filter(v => v.canonical && v
     for (const v of vaults.filter(v => !a2 || v.feed?.symbol === a2)) {
       const to = C.coverTokensAddress(v.key);
       if (!(await conn.getAccountInfo(to))) { console.log(`no cover for ${v.feed?.symbol}: run init first`); continue; }
-      if (process.env.TREASURY_KEY) {
-        const t = load(process.env.TREASURY_KEY);
-        await send(`${usd(amount)} USDC from the treasury into ${v.feed?.symbol}'s cover`, [createTransferInstruction(getAssociatedTokenAddressSync(C.MINT, t.publicKey, true), to, t.publicKey, amount)], [t]);
+      if (process.env.DONOR_KEY) {
+        const t = load(process.env.DONOR_KEY);
+        await send(`${usd(amount)} USDC from ${t.publicKey.toBase58()} into ${v.feed?.symbol}'s cover (for good)`, [createTransferInstruction(getAssociatedTokenAddressSync(C.MINT, t.publicKey, true), to, t.publicKey, amount)], [t]);
       } else {
         const faucet = load(process.env.FAUCET_KEY ?? (C.X1 ? "../keys/x1-faucet.json" : "../keys/faucet.json"));
         await send(`${usd(amount)} test USDC into ${v.feed?.symbol}'s cover`, [createMintToInstruction(C.MINT, to, faucet.publicKey, amount)], [faucet]);

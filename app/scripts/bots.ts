@@ -196,9 +196,8 @@ function depositFloat(pk: PublicKey) {
   return floats.get(pk.toBase58()) ?? Number(C.expiryDeposit(2_000n * C.UNIT, 1_000_000n));
 }
 // Below this the paying wallet is reported on every pass (PAYER_WARN to change it). The watchdog
-// keeps that wallet topped up from the treasury between 80 and 150 XNT on X1 (2 and 4 SOL on
-// devnet) and warns below 60 XNT (1.5 SOL): the same warning level here. (It was 300 XNT, a day of
-// fees with 19 markets: with the watchdog's top-up that failed on every pass by design.)
+// warns below 60 XNT (1.5 SOL on devnet): the same warning level here. (The watchdog used to top
+// the wallet up from the treasury; the treasury was removed 2026-12-05.)
 const PAYER_WARN = Number(process.env.PAYER_WARN ?? (C.X1 ? 60 : 1.5));
 async function gas(kp: Keypair, extra = 0) {
   const float = depositFloat(kp.publicKey) + extra;

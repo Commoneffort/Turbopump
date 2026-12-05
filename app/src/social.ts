@@ -89,7 +89,7 @@ export const refreshRecord = (t: C.Trader & { key: PublicKey }) => new Transacti
   data: Buffer.from([35]),
 });
 /** Sets the wallet's name and badge; `oldName` is the name it holds now, if any. Taking a name,
- *  or changing it to another, costs `NAME_FEE` (paid to the treasury); badge and colour do not. */
+ *  or changing it to another, costs `NAME_FEE` (burned); badge and colour do not. */
 export const setProfile = (wallet: PublicKey, name: string, oldName: string | undefined, badge: number, color: number) => {
   const data = Buffer.alloc(2 + NAME_MAX + 2);
   data[0] = 16; data[1] = name.length;
@@ -97,57 +97,16 @@ export const setProfile = (wallet: PublicKey, name: string, oldName: string | un
   data[2 + NAME_MAX] = badge; data[3 + NAME_MAX] = color;
   return new TransactionInstruction({
     programId: C.ROUTER,
-    keys: [rw(wallet, true), rw(profileAddress(wallet)), rw(nameAddress(name)), rw(nameAddress(oldName ?? name)), ro(SystemProgram.programId), rw(C.TREASURY)],
+    keys: [rw(wallet, true), rw(profileAddress(wallet)), rw(nameAddress(name)), rw(nameAddress(oldName ?? name)), ro(SystemProgram.programId), rw(C.BURN)],
     data,
   });
 };
 export const follow = (wallet: PublicKey, leader: PublicKey) => new TransactionInstruction({
   programId: C.ROUTER, keys: [rw(wallet, true), rw(followAddress(wallet, leader)), ro(leader), ro(SystemProgram.programId)], data: Buffer.from([17]),
 });
-// ---- rebates ----
-// (Referrals were removed on 2026-10-20: a second wallet could refer the first, and earn on
-// volume whose fees the first-month refund already paid back. The router's `SetReferrer`, tag
-// 24, still exists on chain; nothing reads what it writes.)
-/** What the platform gives back out of the treasury's income, as shares of the fee traders pay
- *  (`C.TRADE_FEE_BPS` of what they trade): a wallet that trades a lot in a week earns part of its
- *  own fees back, never more in total than the treasury took in that week. */
-export const REBATE = {
-  tiers: [{ weekVolume: 1_000_000, share: 0.10 }, { weekVolume: 100_000, share: 0.05 }], // 10% / 5% of its own fees
-  mostOfIncome: 1, // never more than what the treasury took in
-};
-/** New wallets' first month: their own trade fees back, in full, up to `capPerWeek` each, paid
- *  weekly by scripts/rebates.ts out of a budget the treasury sets aside (`weekBudget`), not out of
- *  that week's income (which is a fifth of the fees, so it could not pay all of them back). */
-export const NEW_WALLET = { days: 30, share: 1, capPerWeek: 50, weekBudget: 2_000 };
-
-/** The weekly trading contest, Monday 00:00 to Sunday 24:00 UTC: ranked by the dollar profit of
- *  the week's trading days, among accounts funded with at least `minBase` whose track record was
- *  opened at least `minAgeDays` before the week ended and that traded at least `minTrades` times
- *  in the week. The top places win `prizes` (USDC), paid by scripts/contest.ts from the treasury
- *  after the week, once someone has looked at the winners and approved them, and to one wallet
- *  per funder (scripts/funders.ts). Ranking by profit, not return, means many small accounts
- *  betting both ways cannot buy a winner: a prize takes real money at risk. */
-export const CONTEST = { prizes: [500, 250, 100, 50, 50], minTrades: 5, minBase: 1_000, minAgeDays: 7 };
-const DAY = 86_400;
-/** The contest week containing `secs` (unix): its first day number and its end (unix secs). */
-export function contestWeek(secs = Date.now() / 1000) {
-  const day = Math.floor(secs / DAY);
-  const monday = day - ((new Date(day * DAY * 1000).getUTCDay() + 6) % 7);
-  return { firstDay: monday, start: monday * DAY, end: (monday + 7) * DAY };
-}
-export type ContestRow = { wallet: string; pnl: number; base: number; ret: number; trades: number };
-/** The week's standings from track records (`stats` keyed by wallet), best first. */
-export function contestStandings(stats: { wallet: string; stats: Stats }[], week = contestWeek()): ContestRow[] {
-  const out: ContestRow[] = [];
-  for (const { wallet, stats: s } of stats) {
-    const base = s.startEquity + s.deposited;
-    const trades = s.fills.filter(f => f.time >= week.start && f.time < week.end).length;
-    if (base < CONTEST.minBase || trades < CONTEST.minTrades || week.end - s.startTime < CONTEST.minAgeDays * DAY) continue;
-    const pnl = s.days.filter(d => d.day >= week.firstDay && d.day < week.firstDay + 7).reduce((t, d) => t + d.pnl, 0);
-    out.push({ wallet, pnl, base, ret: pnl / base, trades });
-  }
-  return out.sort((a, b) => b.pnl - a.pnl);
-}
+// Volume rebates, the first month's fee refund and the weekly contest were removed 2026-12-05
+// with the treasury that paid them. (Referrals were removed on 2026-10-20; the router's
+// `SetReferrer`, tag 24, still exists on chain and nothing reads what it writes.)
 
 /** A share of the trade fee as millionths of the volume (100 = one basis point). */
 export const feeSharePerMillion = (share: number) => share * C.TRADE_FEE_BPS * 100;
@@ -157,14 +116,14 @@ export const unfollow = (wallet: PublicKey, leader: PublicKey) => new Transactio
 });
 /** Starts copying `leader`, or changes the terms: `ratioBps` of the leader's leverage, and at
  *  most `maxNotional` (collateral atoms, 0 = no limit) on any one market. Starting to copy a
- *  trader costs `SOCIAL_FEE` to the treasury (router `COPY_FEE_LAMPORTS`) plus `SOCIAL_FEE` to the
+ *  trader costs `SOCIAL_FEE`, burned (router `COPY_FEE_LAMPORTS`), plus `SOCIAL_FEE` to the
  *  leader (`COPY_LEADER_FEE_LAMPORTS`); new terms cost nothing. */
 export const setCopy = (wallet: PublicKey, leader: PublicKey, ratioBps: number, maxNotional: bigint, leaderMarket = C.activeMarket()) => {
   const data = Buffer.alloc(13);
   data[0] = 19; data.writeUInt32LE(ratioBps, 1); data.writeBigUInt64LE(maxNotional, 5);
   return new TransactionInstruction({
     programId: C.ROUTER,
-    keys: [rw(wallet, true), rw(copyAddress(wallet)), rw(C.traderAddress(wallet)), rw(leader), ro(C.traderAddress(leader, 0, leaderMarket)), ro(SystemProgram.programId), rw(C.TREASURY)],
+    keys: [rw(wallet, true), rw(copyAddress(wallet)), rw(C.traderAddress(wallet)), rw(leader), ro(C.traderAddress(leader, 0, leaderMarket)), ro(SystemProgram.programId), rw(C.BURN)],
     data,
   });
 };
@@ -188,13 +147,13 @@ export const triggerCopy = (payer: PublicKey, c: Copy, vault: PublicKey, size = 
 // ---------------------------------------------------------------- fees and badge pictures
 
 /** What starting to copy a trader costs, and what a badge picture costs (router
- *  `SOCIAL_FEE_LAMPORTS`): 10 XNT on X1, 0.02 SOL on devnet. Paid to the platform's treasury. */
+ *  `SOCIAL_FEE_LAMPORTS`): 10 XNT on X1, 0.02 SOL on devnet. Burned: nobody receives it. */
 export const SOCIAL_FEE = C.X1 ? 10_000_000_000n : 20_000_000n;
 export const SOCIAL_FEE_TEXT = C.X1 ? "10 XNT" : "0.02 SOL";
 /** Whether this network's router pays the copied trader too (`COPY_LEADER_FEE_LAMPORTS`): both
  *  routers do since 2026-10-19. */
 export const LEADER_PAID = true;
-/** Starting to copy a trader: `SOCIAL_FEE` to the treasury plus the same to the trader copied. */
+/** Starting to copy a trader: `SOCIAL_FEE` burned plus the same to the trader copied. */
 export const COPY_FEE = LEADER_PAID ? 2n * SOCIAL_FEE : SOCIAL_FEE;
 export const COPY_FEE_TEXT = LEADER_PAID ? (C.X1 ? "20 XNT" : "0.04 SOL") : SOCIAL_FEE_TEXT;
 /** A tenth of that: a name (taking one, or changing it), and one day in the leaderboard's
@@ -204,7 +163,7 @@ export const SMALL_FEE_TEXT = C.X1 ? "1 XNT" : "0.002 SOL";
 export const FEATURE_SECS = 86_400, FEATURE_MAX_AHEAD_SECS = 30 * 86_400;
 /** One more day in the featured row for `wallet` (it needs a name first). */
 export const feature = (wallet: PublicKey) => new TransactionInstruction({
-  programId: C.ROUTER, keys: [rw(wallet, true), rw(profileAddress(wallet)), rw(C.TREASURY), ro(SystemProgram.programId)], data: Buffer.from([28]),
+  programId: C.ROUTER, keys: [rw(wallet, true), rw(profileAddress(wallet)), rw(C.BURN), ro(SystemProgram.programId)], data: Buffer.from([28]),
 });
 
 /** A badge picture as the router stores it: a 56-byte header, then room for 2,048 bytes. The
@@ -228,7 +187,7 @@ export const setBadgeImage = (wallet: PublicKey, len: number, first: Uint8Array)
   const head = Buffer.alloc(4);
   head[0] = 25; head[1] = 1; head.writeUInt16LE(len, 2);
   return new TransactionInstruction({
-    programId: C.ROUTER, keys: [rw(wallet, true), rw(badgeAddress(wallet)), rw(C.TREASURY), ro(SystemProgram.programId)], data: Buffer.concat([head, Buffer.from(first)]),
+    programId: C.ROUTER, keys: [rw(wallet, true), rw(badgeAddress(wallet)), rw(C.BURN), ro(SystemProgram.programId)], data: Buffer.concat([head, Buffer.from(first)]),
   });
 };
 /** The picture's next bytes, starting at `offset`. */

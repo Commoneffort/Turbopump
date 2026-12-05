@@ -74,9 +74,9 @@ fn set_copy(w: &mut World, follower: usize, leader: usize, ratio_bps: u32, max_n
     w.send(vec![rclient::set_copy(&t, &l.wallet, ratio_bps, max_notional)], &[&kp])
 }
 /// Anyone (the harness payer) brings the follower in line; returns the id of the queued request.
-/// What the platform's treasury holds, in lamports.
-fn treasury(w: &World) -> u64 {
-    w.env.svm.get_balance(&percolator_vault::processor::TREASURY).unwrap_or(0)
+/// What has been burned (sent to the incinerator), in lamports. Fees are burned, not paid to anyone.
+fn burned(w: &World) -> u64 {
+    w.env.svm.get_balance(&percolator_vault::processor::BURN).unwrap_or(0)
 }
 
 fn trigger(w: &mut World, follower: usize, leader: usize, size: i128) -> Result<u64, String> {
@@ -237,14 +237,14 @@ fn a_featured_day_is_paid_for_by_the_wallet_itself() {
     assert!(w.send(vec![rclient::feature(&a.kp.pubkey())], &[&a.kp]).is_err());
     w.send(vec![rclient::set_profile(&a.kp.pubkey(), "featured_1", None, 0, 0)], &[&a.kp]).unwrap();
     assert_eq!({ profile(&w, &a.kp.pubkey()).featured_until }, 0);
-    let before = treasury(&w);
+    let before = burned(&w);
     let now = w.clock_ts();
     w.send(vec![rclient::feature(&a.kp.pubkey())], &[&a.kp]).unwrap();
-    assert_eq!((treasury(&w) - before, { profile(&w, &a.kp.pubkey()).featured_until } as i64), (fee, now + percolator_router::FEATURE_SECS));
+    assert_eq!((burned(&w) - before, { profile(&w, &a.kp.pubkey()).featured_until } as i64), (fee, now + percolator_router::FEATURE_SECS));
     // Paid again while the day runs: a day more at the end.
     w.send(vec![rclient::feature(&a.kp.pubkey())], &[&a.kp]).unwrap();
-    assert_eq!((treasury(&w) - before, { profile(&w, &a.kp.pubkey()).featured_until } as i64), (2 * fee, now + 2 * percolator_router::FEATURE_SECS));
-    // Nobody can feature another wallet's profile, and the fee goes to the treasury only.
+    assert_eq!((burned(&w) - before, { profile(&w, &a.kp.pubkey()).featured_until } as i64), (2 * fee, now + 2 * percolator_router::FEATURE_SECS));
+    // Nobody can feature another wallet's profile, and the fee is burned.
     let mut theirs = rclient::feature(&b.kp.pubkey());
     theirs.accounts[1].pubkey = rstate::profile_address(&RID(), &a.kp.pubkey()).0;
     expect(w.send(vec![theirs], &[&b.kp]), RouterError::BadAccount);
@@ -256,7 +256,7 @@ fn a_featured_day_is_paid_for_by_the_wallet_itself() {
         w.send(vec![rclient::feature(&a.kp.pubkey())], &[&a.kp]).unwrap();
     }
     expect(w.send(vec![rclient::feature(&a.kp.pubkey())], &[&a.kp]), RouterError::FeaturedEnough);
-    assert_eq!(treasury(&w) - before, 30 * fee);
+    assert_eq!(burned(&w) - before, 30 * fee);
     // A new badge keeps the time that was paid for.
     w.send(vec![rclient::set_profile(&a.kp.pubkey(), "featured_1", Some("featured_1"), 4, 1)], &[&a.kp]).unwrap();
     assert_eq!({ profile(&w, &a.kp.pubkey()).featured_until } as i64, now + 30 * percolator_router::FEATURE_SECS);
@@ -267,13 +267,13 @@ fn a_name_belongs_to_one_wallet() {
     let mut w = live();
     let (a, b) = (w.new_user(0), w.new_user(0));
     let profile = |w: &World, k: &Pubkey| read::<Profile>(w, &rstate::profile_address(&RID(), k).0);
-    // Taking a name costs the fee, paid to the treasury and to nobody else.
-    let (fee, before) = (percolator_router::NAME_FEE_LAMPORTS, treasury(&w));
+    // Taking a name costs the fee, burned: nobody receives it.
+    let (fee, before) = (percolator_router::NAME_FEE_LAMPORTS, burned(&w));
     let mut elsewhere = rclient::set_profile(&a.kp.pubkey(), "Satoshi_1", None, 3, 2);
     elsewhere.accounts[5].pubkey = b.kp.pubkey();
     expect(w.send(vec![elsewhere], &[&a.kp]), RouterError::BadAccount);
     w.send(vec![rclient::set_profile(&a.kp.pubkey(), "Satoshi_1", None, 3, 2)], &[&a.kp]).unwrap();
-    assert_eq!(treasury(&w) - before, fee);
+    assert_eq!(burned(&w) - before, fee);
     let p = profile(&w, &a.kp.pubkey()).unwrap();
     assert_eq!((&p.name[..p.name_len as usize], p.badge, p.color), (&b"Satoshi_1"[..], 3, 2));
     // Nobody else gets it, in any case of letters.
@@ -285,11 +285,11 @@ fn a_name_belongs_to_one_wallet() {
     // The holder can change badge and letter case, and take another name, which frees the first.
     w.send(vec![rclient::set_profile(&a.kp.pubkey(), "satoshi_1", Some("Satoshi_1"), 5, 1)], &[&a.kp]).unwrap();
     assert_eq!(profile(&w, &a.kp.pubkey()).unwrap().badge, 5);
-    assert_eq!(treasury(&w) - before, fee, "a new badge or other capitals: no fee");
+    assert_eq!(burned(&w) - before, fee, "a new badge or other capitals: no fee");
     w.send(vec![rclient::set_profile(&a.kp.pubkey(), "nakamoto", Some("satoshi_1"), 5, 1)], &[&a.kp]).unwrap();
-    assert_eq!(treasury(&w) - before, 2 * fee, "another name: the fee again");
+    assert_eq!(burned(&w) - before, 2 * fee, "another name: the fee again");
     w.send(vec![rclient::set_profile(&b.kp.pubkey(), "Satoshi_1", None, 1, 1)], &[&b.kp]).unwrap();
-    assert_eq!(treasury(&w) - before, 3 * fee);
+    assert_eq!(burned(&w) - before, 3 * fee);
     assert_eq!(&profile(&w, &b.kp.pubkey()).unwrap().name[..9], b"Satoshi_1");
     // Renaming must free the name the profile actually holds.
     let mut cheat = rclient::set_profile(&a.kp.pubkey(), "another", Some("nakamoto"), 0, 0);
@@ -428,8 +428,8 @@ fn a_copy_is_the_followers_to_set_and_to_end() {
     expect(set_copy(&mut w, 1, 0, 30_001, 0), RouterError::InvalidInstruction);
     expect(set_copy(&mut w, 1, 1, 10_000, 0), RouterError::InvalidInstruction);
     // Half the leader's leverage, at most 100 on a market. Starting to copy costs two fees, one
-    // to the platform's treasury and one to the leader; changing the terms costs nothing.
-    let before_fee = treasury(&w);
+    // burned and one to the leader; changing the terms costs nothing.
+    let before_fee = burned(&w);
     let leader0 = w.traders[&0].1.wallet;
     let leader2 = w.traders[&2].1.wallet;
     let bal = |w: &World, k: &Pubkey| w.env.svm.get_balance(k).unwrap_or(0);
@@ -443,10 +443,10 @@ fn a_copy_is_the_followers_to_set_and_to_end() {
     elsewhere.accounts[6].pubkey = f.wallet;
     expect(w.send(vec![elsewhere], &[&kp1]), RouterError::BadAccount);
     set_copy(&mut w, 1, 0, 10_000, 100_000_000).unwrap();
-    assert_eq!(treasury(&w) - before_fee, percolator_router::COPY_FEE_LAMPORTS);
+    assert_eq!(burned(&w) - before_fee, percolator_router::COPY_FEE_LAMPORTS);
     assert_eq!(bal(&w, &leader0) - lead0_before, percolator_router::COPY_LEADER_FEE_LAMPORTS, "the leader is paid");
     set_copy(&mut w, 1, 0, 5_000, 100_000_000).unwrap();
-    assert_eq!(treasury(&w) - before_fee, percolator_router::COPY_FEE_LAMPORTS, "new terms, same trader: no second fee");
+    assert_eq!(burned(&w) - before_fee, percolator_router::COPY_FEE_LAMPORTS, "new terms, same trader: no second fee");
     assert_eq!(bal(&w, &leader0) - lead0_before, percolator_router::COPY_LEADER_FEE_LAMPORTS, "nor a second leader fee");
     w.taker_trade(0, 2_000 * U).unwrap();
     sync(&mut w, 1, 0).unwrap();
@@ -458,7 +458,7 @@ fn a_copy_is_the_followers_to_set_and_to_end() {
     expect(w.send(vec![stop], &[&other]), RouterError::BadAccount);
     // Another leader: one at a time, and the count starts again.
     set_copy(&mut w, 1, 2, 10_000, 0).unwrap();
-    assert_eq!(treasury(&w) - before_fee, 2 * percolator_router::COPY_FEE_LAMPORTS, "a new leader is a new copy");
+    assert_eq!(burned(&w) - before_fee, 2 * percolator_router::COPY_FEE_LAMPORTS, "a new leader is a new copy");
     assert_eq!(bal(&w, &leader2) - lead2_before, percolator_router::COPY_LEADER_FEE_LAMPORTS, "and the new leader is paid");
     let c = copy(&w, 1).unwrap();
     assert_eq!((c.leader, { c.triggers }), (w.traders[&2].1.wallet, 0));
@@ -498,15 +498,15 @@ fn a_badge_picture_is_paid_for_and_only_its_wallet_writes_it() {
     expect(w.send(vec![rclient::set_badge_image(&a, 1_500, &[])], &[&ka]), RouterError::BadImage);
     expect(w.send(vec![rclient::set_badge_image(&a, BADGE_MAX_BYTES as u16 + 1, &picture[..600])], &[&ka]), RouterError::BadImage);
     expect(w.send(vec![rclient::set_badge_image(&a, 500, &picture[..600])], &[&ka]), RouterError::BadImage);
-    // The fee goes to the treasury and nowhere else.
+    // The fee is burned and goes nowhere else.
     let mut elsewhere = rclient::set_badge_image(&a, 1_500, &picture[..600]);
     elsewhere.accounts[2].pubkey = a;
     expect(w.send(vec![elsewhere], &[&ka]), RouterError::BadAccount);
     assert!(w.env.svm.get_account(&badge).is_none());
 
-    let before = treasury(&w);
+    let before = burned(&w);
     w.send(vec![rclient::set_badge_image(&a, 1_500, &picture[..600])], &[&ka]).unwrap();
-    assert_eq!(treasury(&w) - before, fee);
+    assert_eq!(burned(&w) - before, fee);
     let (h, _) = stored(&w);
     assert_eq!((h.wallet, { h.len }, { h.written }, h.format), (a, 1_500, 600, BADGE_FORMAT_JPEG));
     // In order only, never past the end, and nothing empty.
@@ -537,7 +537,7 @@ fn a_badge_picture_is_paid_for_and_only_its_wallet_writes_it() {
     // A new picture costs the fee again and leaves nothing of the old one behind.
     let small: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 7, 7, 7, 7];
     w.send(vec![rclient::set_badge_image(&a, small.len() as u16, &small)], &[&ka]).unwrap();
-    assert_eq!(treasury(&w) - before, 2 * fee);
+    assert_eq!(burned(&w) - before, 2 * fee);
     let (h, bytes) = stored(&w);
     assert_eq!(({ h.len }, { h.written }, &bytes[..8]), (8, 8, &small[..]));
     assert!(bytes[8..].iter().all(|x| *x == 0), "the old picture's bytes are gone");
@@ -548,7 +548,7 @@ fn a_badge_picture_is_paid_for_and_only_its_wallet_writes_it() {
     w.send(vec![rclient::remove_badge_image(&a)], &[&ka]).unwrap();
     assert!(w.env.svm.get_account(&badge).map_or(true, |x| x.lamports == 0));
     assert_eq!(w.env.svm.get_balance(&a).unwrap(), had + rent);
-    assert_eq!(treasury(&w) - before, 2 * fee);
+    assert_eq!(burned(&w) - before, 2 * fee);
 }
 
 #[test]

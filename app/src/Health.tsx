@@ -1,6 +1,6 @@
 // #/health: where the money is, read live from the chain. Percolator's own totals (what it holds
 // against what it owes), each vault's value, share price, cash reserve, margin and loss cover, the
-// platform treasury, and how fresh the prices are. Nothing here is signed; everyone sees the same.
+// and how fresh the prices are. Nothing here is signed; everyone sees the same.
 import { useEffect, useState } from "react";
 import * as C from "./chain";
 import { view } from "./view";
@@ -34,7 +34,6 @@ type Health = {
   insurance: bigint;
   profit: bigint;
   vaults: VaultRow[];
-  treasuryCoin: number;
   at: number;
 };
 
@@ -85,7 +84,7 @@ async function readHealth(): Promise<Health> {
       witnessGap: w && r && r.e6 > 0n ? Math.abs(Number(w.e6) / Number(r.e6) - 1) : undefined,
     });
   }
-  return { held, capital, insurance, profit, vaults: rows, treasuryCoin: (await view.getBalance(C.TREASURY)) / 1e9, at: Date.now() };
+  return { held, capital, insurance, profit, vaults: rows, at: Date.now() };
 }
 
 const pct = (x: number, dp = 1) => `${x >= 0 ? "" : "−"}${fmt(Math.abs(x) * 100, dp)}%`;
@@ -118,7 +117,6 @@ export default function HealthPage({ tick }: { tick: number }) {
           <Stat label="Collateral held" value={h ? usd(h.held, 0) : "…"} sub="in Percolator's vault" />
           <Stat label="Owed to accounts" value={h ? usd(owed, 0) : "…"} sub="capital + insurance + booked profit" />
           <Stat label={solvent ? "Solvent" : "SHORT"} value={h ? usd(spare < 0n ? -spare : spare, 2) : "…"} sub={solvent ? "held beyond what is owed" : "owed beyond what is held"} />
-          <Stat label="Treasury" value={h ? `${fmt(h.treasuryCoin, 1)} ${C.COIN}` : "…"} sub="pays the services; funds loss covers" />
         </div>
       </section>
       {err && <div className="banner warn">Could not read the chain: {err}</div>}
@@ -188,7 +186,7 @@ function Organic({ tick }: { tick: number }) {
   const fresh = real.filter(r => r.stats!.startTime >= now - week);
   const volume = (rs: S.TraderRow[]) => rs.reduce((t, r) => t + r.stats!.volume, 0);
   const all = volume(records), realVol = volume(real);
-  const newWallets = real.filter(r => now - r.stats!.startTime <= S.NEW_WALLET.days * 86_400);
+  const newWallets = real.filter(r => now - r.stats!.startTime <= 30 * 86_400);
   const fee = (v: number) => v * S.feeSharePerMillion(1) / 1e6;
   const pctOf = (a: number, b: number) => (b > 0 ? `${fmt(a / b * 100, 0)}%` : "—");
   return (
@@ -196,13 +194,13 @@ function Organic({ tick }: { tick: number }) {
       <h3 className="section-title">Real use</h3>
       <p className="muted small">
         Leaves out our test bots and demo accounts. Active: traded in the last 7 days. Coming back: active, and also traded in the 7 days before.
-        Fees are worked out at today's trade fee ({C.TRADE_FEE_PCT} a side). Volume from wallets in their first month may have had its fees refunded.
+        Fees are worked out at today's trade fee ({C.TRADE_FEE_PCT} a side).
       </p>
       <div className="stats four">
         <Stat label="Active traders" value={String(active.length)} sub={`${fresh.length} new this week · ${real.length} ever`} />
         <Stat label="Coming back" value={pctOf(returning.length, active.length)} sub={`${returning.length} of ${active.length} active`} />
         <Stat label="Fees paid by real traders" value={`$${fmt(fee(realVol), 0)}`} sub={`on $${fmt(realVol, 0)} traded, all time`} />
-        <Stat label="Volume that is ours" value={pctOf(all - realVol, all)} sub={`first-month wallets: ${pctOf(volume(newWallets), realVol)} of real`} />
+        <Stat label="Volume that is ours" value={pctOf(all - realVol, all)} sub={`wallets under 30 days: ${pctOf(volume(newWallets), realVol)} of real`} />
       </div>
     </>
   );

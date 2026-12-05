@@ -1,7 +1,7 @@
 // Who first funded a wallet: the wallet that sent its first coins. Wallets funded by the same
 // wallet are taken to be one person's for the payouts that only one wallet per person should get
 // (the first month's fee refund, contest prizes). Shared sources (the faucet, which is the test
-// USDC's mint authority; our deploy wallets; the treasury) are not anyone's, so a wallet funded
+// USDC's mint authority; our deploy wallets; the old treasury) are not anyone's, so a wallet funded
 // by one of them counts as its own funder.
 //
 // Answers are kept in deploy/logs/funders-<network>.json: a wallet's first funder never changes.
@@ -11,9 +11,11 @@ import * as C from "../src/chain";
 
 const FILE = `../deploy/logs/funders-${C.X1 ? "x1" : "devnet"}.json`;
 
-/** Wallets that fund everybody (faucet, deploy wallets, treasury), as base58. */
+/** Wallets that fund everybody (faucet, deploy wallets, the old treasury), as base58. The treasury
+ *  was retired 2026-12-05 (no program pays it any more); it stays here because it funded wallets before. */
+const OLD_TREASURY = "B9Ke1KTC8x46ZxAMTa7oU73HXEzPXt17GC7bZujxiiWV";
 export async function sharedFunders(conn: Connection): Promise<Set<string>> {
-  const out = new Set<string>([C.TREASURY.toBase58()]);
+  const out = new Set<string>([OLD_TREASURY]);
   for (const f of [`${process.env.HOME}/.config/solana/percolator-x1/deployer.json`, `${process.env.HOME}/.config/solana/percolator-test/deployer.json`]) {
     try {
       const { Keypair } = await import("@solana/web3.js");

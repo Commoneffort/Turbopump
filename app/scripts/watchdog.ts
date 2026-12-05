@@ -4,8 +4,8 @@
 //
 // Every minute, for NETWORK (x1-testnet | devnet):
 //   - the paying wallet (executor, keeper, bots): a warning at a few hours of fees left, an alarm
-//     near empty. Below TOPUP_BELOW it is refilled from the platform treasury, which always keeps
-//     its RESERVE (for program upgrades) and is never touched below it;
+//     near empty. (It used to be refilled from the platform treasury; the treasury was removed
+//     2026-12-05, so the team sends the chain's coin to it by hand when warned.)
 //   - prices: a market with open positions whose mark is more than 5 minutes old;
 //   - the price services the X1 executor reads (jack0, and our own copy on 127.0.0.1:8091);
 //   - the services and bots are running, and the executor's log is still being written;
@@ -36,14 +36,13 @@ const ENV_FILE = process.env.ALERTS_ENV ?? `${HOME}/.config/percolator/alerts.en
 const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed", disableRetryOnRateLimit: true, fetch: C.politeFetch(C.X1 ? 0 : 300) });
 const read = (p: string) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(p, "utf8"))));
 const payer = read(process.env.KEYPAIR ?? `${HOME}/.config/solana/${C.X1 ? "percolator-x1" : "percolator-test"}/deployer.json`);
-const TREASURY_KEY = process.env.TREASURY_KEY ?? `${HOME}/.config/solana/percolator-treasury.json`;
 const coin = (l: number) => `${(l / LAMPORTS_PER_SOL).toFixed(2)} ${C.COIN}`;
 const say = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 // Thresholds, in the chain's coin. X1's services spend about 11 XNT an hour, devnet's ~0.05 SOL a day.
 const T = C.X1
-  ? { warn: 60, alarm: 15, topupBelow: 80, topupTo: 150, reserve: 20 }
-  : { warn: 1.5, alarm: 0.3, topupBelow: 2, topupTo: 4, reserve: 8 };
+  ? { warn: 60, alarm: 15 }
+  : { warn: 1.5, alarm: 0.3 };
 const SERVICES = C.X1 ? ["price-service", "x1-executor", "x1-keeper", "x1-bots"] : ["devnet-executor", "devnet-keeper", "devnet-bots"];
 const EXEC_LOG = `${LOGS}/${C.X1 ? "x1-executor.log" : "executor.log"}`;
 const BOT_LOG = `${LOGS}/${C.NETWORK}-bots.jsonl`;
@@ -107,26 +106,10 @@ async function witness(): Promise<number> {
 
 async function wallet() {
   let have = await conn.getBalance(payer.publicKey);
-  const tk = fs.existsSync(TREASURY_KEY) ? read(TREASURY_KEY) : null;
-  // Refill from the treasury, keeping its reserve.
-  if (tk && have < T.topupBelow * LAMPORTS_PER_SOL) {
-    const t = await conn.getBalance(tk.publicKey);
-    const spare = t - T.reserve * LAMPORTS_PER_SOL - 5_000_000;
-    const amount = Math.min(spare, T.topupTo * LAMPORTS_PER_SOL - have);
-    if (amount > 0.5 * LAMPORTS_PER_SOL * (C.X1 ? 1 : 0.1)) {
-      try {
-        const tx = new Transaction().add(SystemProgram.transfer({ fromPubkey: tk.publicKey, toPubkey: payer.publicKey, lamports: Math.floor(amount) }));
-        const sig = await conn.sendTransaction(tx, [tk]);
-        await conn.confirmTransaction(sig, "confirmed");
-        have += Math.floor(amount);
-        await send(`refilled the paying wallet with ${coin(amount)} from the treasury (treasury keeps ${coin(t - amount)}; its reserve is ${T.reserve} ${C.COIN})`);
-      } catch (e: any) { say("treasury refill failed:", String(e?.message ?? e).slice(0, 120)); }
-    }
-  }
   if (C.X1) have -= await witness();
   const hours = C.X1 ? have / LAMPORTS_PER_SOL / 11 : have / LAMPORTS_PER_SOL / 0.05 * 24;
   await problem("paying wallet empty", have < T.alarm * LAMPORTS_PER_SOL, `🚨 paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h). Everything stops when it is empty. Send ${C.COIN} to it.`);
-  await problem("paying wallet low", have >= T.alarm * LAMPORTS_PER_SOL && have < T.warn * LAMPORTS_PER_SOL, `paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h), and the treasury has nothing above its reserve to refill it.`);
+  await problem("paying wallet low", have >= T.alarm * LAMPORTS_PER_SOL && have < T.warn * LAMPORTS_PER_SOL, `paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h). Send ${C.COIN} to it.`);
   return have;
 }
 
@@ -256,10 +239,8 @@ async function summary(have: number) {
   const now = new Date(), day = now.toISOString().slice(0, 10);
   if (now.getUTCHours() !== 8 || summaryDay === day) return;
   summaryDay = day;
-  const tk = fs.existsSync(TREASURY_KEY) ? read(TREASURY_KEY) : null;
-  const t = tk ? await conn.getBalance(tk.publicKey) : 0;
   const problems = [...open.keys()];
-  await send(`daily: paying wallet ${coin(have)}, treasury ${coin(t)}. ${problems.length ? `Open problems: ${problems.join(", ")}.` : "No open problems."}`);
+  await send(`daily: paying wallet ${coin(have)}. ${problems.length ? `Open problems: ${problems.join(", ")}.` : "No open problems."}`);
 }
 
 // `chat-id`: after you send any message to the bot, finds your chat and writes it into the file.

@@ -3,7 +3,7 @@ import { CANON_EPOCH_LEN_SLOTS, CARRY, LAYOUT, holdPctHour, ROUTER, ROUTER_BATCH
 
 /** The wait before a trade's price, in words for this network: slots on X1 (slot time), seconds on Solana. */
 const WAIT = SLOT_TIME ? `${ROUTER_DELAY_SLOTS} slots (about a second)` : `${ROUTER_DELAY_SECS} seconds`;
-import { COPY_FEE_TEXT, LEADER_PAID, REBATE } from "./social";
+import { COPY_FEE_TEXT, LEADER_PAID } from "./social";
 
 const ex = (k: string) => (X1 ? `https://explorer.testnet.x1.xyz/address/${k}` : `https://explorer.solana.com/address/${k}?cluster=devnet`);
 const A = ({ k }: { k: string }) => <a className="mono" href={ex(k)} target="_blank" rel="noreferrer">{k}</a>;
@@ -29,13 +29,13 @@ const TOC = [
   ["desk", "The trading desk"],
   ["spot", "Spot swaps on xDEX"],
   ["copy", "Track records and copy trading"],
-  ["community", "Contest, alerts and health"],
+  ["community", "Alerts and health"],
   ["lifecycle", "Market lifecycle"],
   ["rules", "Market rules"],
   ["pricing", "Share pricing"],
   ["funding", "Funding"],
   ["holding", "Holding fee and crowded-side fee"],
-  ["fees", "Fees and rebates"],
+  ["fees", "Fees"],
   ["rails", "Safety rails"],
   ["risks", "Risks"],
   ["security", "Security model"],
@@ -135,12 +135,12 @@ export default function Docs() {
           <li><b>Standing orders</b>: limit, stop loss, take profit, trailing stop and TWAP, signed once and carried out on chain by anyone.</li>
           <li><b>Track records and copy trading</b>: profit, volume and fills booked by the router itself; names, badges, following and copying.</li>
           <li><b>Liquidations and settlement that keep markets open</b>: positions are closed against the vault before the engine has to step in, and epochs settle while the vault holds a position.</li>
-          <li><b>Fees with a purpose</b>: an opener's share, a platform share that small vaults do not pay, volume rebates and first-month refunds for new wallets.</li>
+          <li><b>Fees with a purpose</b>: an opener's share, no platform share: every other fee is burned or stays with the market.</li>
           <li><b>Safety rails</b>: leverage and vault limits set per asset, partial liquidations with room kept for them, smaller fills for the crowded side, a price band and a confidence check, a cash reserve and a margin top-up for the vault, a loss cover for depositors, deposits and bonds that make abandoned orders cost something, places in the queue kept for liquidations.</li>
           <li><b>Spot swaps</b>: real tokens bought and sold on xDEX pools through the router, with the platform's fee taken on chain, and coin turned into trading margin in one step.</li>
           <li><b>A second price source and a second network</b>: reported prices as a fallback for Pyth, and a full deployment on X1, which has no Pyth.</li>
           <li><b>The services</b>: a keeper and an executor that anyone can run, on free price data and public RPC.</li>
-          <li><b>The trading desk</b>: this site, with charts, drawing tools, indicators and several charts side by side, a weekly contest, a Health page and Telegram alerts.</li>
+          <li><b>The trading desk</b>: this site, with charts, drawing tools, indicators and several charts side by side, a Health page and Telegram alerts.</li>
           <li><b>Fixes to Percolator itself</b>, found while building on it and sent upstream.</li>
         </ul>
 
@@ -349,7 +349,7 @@ export default function Docs() {
           Raydium's constant-product pools); Turbopump only routes it and takes its fee. The screen is laid out like the Trade page.
         </p>
         <ul>
-          <li><b>How a swap works.</b> The router's <code>Swap</code> instruction takes the platform's 0.2% of what you pay in and sends it to the treasury, then hands the rest to xDEX's own swap. After the swap it checks what actually reached your wallet. If that is less than the minimum you accepted (your slippage setting: 0.5%, 1% or 3%), the whole transaction is undone and nothing is spent.</li>
+          <li><b>How a swap works.</b> The router's <code>Swap</code> instruction hands everything you pay in to xDEX's own swap; the router takes no fee, only the pool charges its own. After the swap it checks what actually reached your wallet. If that is less than the minimum you accepted (your slippage setting: 0.5%, 1% or 3%), the whole transaction is undone and nothing is spent.</li>
           <li><b>What it costs.</b> The pool's own fee (0.25% to 0.3% on our pools, set by each pool) plus 0.2% to the platform. Example: swapping 100 USDC pays 0.20 USDC to the platform and about 0.30 USDC to the pool, and the rest buys tokens at the pool's price.</li>
           <li><b>Nothing is held.</b> Your wallet signs the swap and the tokens go straight to it. The router holds no tokens and signs nothing on your behalf. It works with plain SPL tokens and Token-2022 tokens; a token with a transfer fee or hook is refused.</li>
           <li><b>Coin to margin in one step.</b> Our own coin/USDC pool is listed first. From it you can swap the chain's coin (XNT or SOL) and put the USDC straight into your trading account in the same transaction.</li>
@@ -362,18 +362,16 @@ export default function Docs() {
           <li><b>Names and badges.</b> A wallet can take a name (unique, 3 to 16 letters, digits or underscores) and a badge. Both live in an account of the router under that wallet. Taking a name costs 1 XNT (0.002 SOL on devnet), paid to the platform, and so does changing it; the badge and its colour are free.</li>
           <li><b>The featured row, 1 XNT a day.</b> A wallet with a name can pay to be shown in a row above the leaderboard for a day, marked as paid; paying again adds a day, up to thirty ahead. It changes where a trader is shown and nothing else: the figures are still the router's.</li>
           <li><b>The leaderboard.</b> Every record on the network, ranked by profit or return over 7 days, 30 days or all time, with profitable days, largest fall, volume and how many copy each trader.</li>
-          <li><b>A badge picture, 10 XNT.</b> A wallet can pay to show a picture of its own instead of a shape (10 XNT on X1, 0.02 SOL on devnet, to the platform's treasury, each time a picture is saved). The page cuts it to a 64 by 64 JPEG and the router stores those bytes under the wallet: at most 2,048, only a JPEG, only that wallet can write them. The page never follows a link for a picture, decodes the bytes as a JPEG and nothing else, shows only a picture of exactly that size, and draws it again itself before it reaches the screen.</li>
+          <li><b>A badge picture, 10 XNT.</b> A wallet can pay to show a picture of its own instead of a shape (10 XNT on X1, 0.02 SOL on devnet, burned each time a picture is saved: nobody receives it). The page cuts it to a 64 by 64 JPEG and the router stores those bytes under the wallet: at most 2,048, only a JPEG, only that wallet can write them. The page never follows a link for a picture, decodes the bytes as a JPEG and nothing else, shows only a picture of exactly that size, and draws it again itself before it reaches the screen.</li>
           <li><b>Following.</b> A list of traders you watch. Their fills on a market are marked on your chart with their badge: under the candle for a buy, over it for a sell.</li>
           <li><b>Copying.</b> You sign once: keep my account at this trader's leverage on every market, times a ratio you choose, and never more than a limit per market. When they open, add, cut or close, anyone (the executors do) can queue the trade that brings you in line. The router computes its size from the two accounts; the caller cannot make it bigger or turn it round. It then fills like any order, at the first oracle price after its target time, so a copy can be front-run no more than a trade can.</li>
           <li><b>What a copy cannot do.</b> It cannot withdraw, and it cannot trade more than the margin rule allows. A trader you copy who loses loses your money too, in proportion: a good record is not a promise. Starting to copy a trader costs {COPY_FEE_TEXT}, once{LEADER_PAID ? ": half to the trader you copy, half to the platform" : ", paid to the platform"}; changing the terms is free. Each copy trade pays the usual {TRADE_FEE_PCT} fee; small differences (under 10% of the target) are left alone so you do not pay it on every tick. While you copy, positions you open yourself are brought back in line. Stop at any time: your positions stay as they are.</li>
         </ul>
 
-        <h2 id="community">Contest, alerts and health</h2>
+        <h2 id="community">Alerts and health</h2>
         <ul>
-          <li><b>Weekly contest.</b> Every week, Monday 00:00 to Sunday 24:00 UTC, accounts are ranked by the dollars they made that week. To enter, an account needs at least 1,000 USDC in it, a track record at least 7 days old, and at least 5 trades in the week. The top five win 500, 250, 100, 50 and 50 USDC, paid by the platform after the week ends, once the winners have been checked. Wallets funded from the same wallet count as one person and win one prize at most. Ranking by dollars rather than percentage return means a prize takes real money at risk: many small accounts betting both ways cannot buy a winner. The standings are on the leaderboard and come from the router's track records, so nobody can fake them. Test bots are left out.</li>
-          <li><b>First month's fees back.</b> A wallet in its first 30 days gets back the fees of trades it held at least 5 minutes, up to 50 USDC a week, paid weekly from a budget the platform sets aside. A trade opened and closed within 5 minutes is not refunded, and only one wallet per funder gets the refund, so it cannot be turned into free volume.</li>
           <li><b>Telegram alerts.</b> The Turbopump bot (<code>@Turbopump_bot</code>, linked on the leaderboard) sends a message when a wallet you watch gets a fill, when its margin is running thin, and when it is liquidated. Send it <code>/watch</code> and a wallet address. It only reads public accounts: it has no keys and cannot trade.</li>
-          <li><b>Health page.</b> Shows where the money is, read live from the chain: what Percolator holds against what it owes, each vault's value and share price over the last 24 hours, its cash reserve, its margin, its loss cover, the platform's treasury, and how fresh each price is. Nothing on it is signed; everyone sees the same figures.</li>
+          <li><b>Health page.</b> Shows where the money is, read live from the chain: what Percolator holds against what it owes, each vault's value and share price over the last 24 hours, its cash reserve, its margin, its loss cover, and how fresh each price is. Nothing on it is signed; everyone sees the same figures.</li>
         </ul>
 
         <h2 id="lifecycle">Market lifecycle</h2>
@@ -383,7 +381,7 @@ export default function Docs() {
           <li><b>Roll.</b> When an epoch ends and the LP portfolio is flat, <code>RollEpoch</code> (anyone) withdraws all capital from Percolator, prices every queued withdrawal and deposit, burns and mints shares, redeploys everything that is not owed, and renews the matcher approval.</li>
           <li><b>Claim.</b> Each depositor's <code>Claim</code> collects their shares or collateral from the settled epoch, pro rata from the epoch record.</li>
           <li><b>Trade.</b> Takers queue requests with the router; executors fill them at the first Pyth price at or after each request's target, with the vault as counterparty (see How trades fill).</li>
-          <li><b>Harvest.</b> <code>HarvestFees</code> (anyone) moves insurance above the floor into the buffer; 5% is set aside for the opener and 10% is paid to the platform's treasury.</li>
+          <li><b>Harvest.</b> <code>HarvestFees</code> (anyone) moves insurance above the floor into the buffer; 5% is set aside for the opener and the rest belongs to the depositors.</li>
           <li><b>Settle without stopping.</b> When an epoch ends, a flat vault is rolled by anyone. A vault holding a position is settled through the router: the settlement is queued and executes at the first Pyth price published after its target time, like a trade, so nobody can pick the price the vault is valued at. Withdrawals are paid from cash; the vault keeps 30% of its value outside Percolator for that (it was 10%, and vaults then went closing-only about once an hour). If the vault's margin inside Percolator falls below 40% of its value, anyone can call <code>TopUpMargin</code> to move cash in until it is back at 60%.</li>
           <li><b>Stay live.</b> If an epoch's withdrawals are larger than that cash, they can only be paid once the vault's position is closed. Anyone can then switch it to closing-only (<code>RequireFlat</code>). Those withdrawals pay a 0.5% exit fee, which stays in the vault for the depositors who remain, since they bear the cost of the market closing; ordinary withdrawals paid from cash pay nothing. If a taker holds a position so the vault can't get flat, <code>Unwind</code> (anyone, six epochs later) makes the vault close its own position through Percolator's unilateral <code>RebalanceReduce</code>. That scales down the positions on the other side, and Percolator then takes no new position on the market until all of them are closed; the vault cannot take the other side of a close there, so the router closes them out (<code>RequestClose</code>, which anyone can queue for any trader and which executes at the first Pyth price after its target, like any request). The market then resets and reopens.</li>
           <li><b>Liquidate early, and only as much as it takes.</b> An account whose equity falls below its positions' liquidation level (3.5% of notional on BTC and ETH, 12% on stocks, 6% on the rest) can be liquidated through the router by anyone: at the first Pyth price after the request's target, if the account is still below that level, part of its position is closed against the vault. Enough is closed to bring the account back to its opening margin plus 0.5%, at least a quarter of the position, and all of it if less than a tenth would be left. If the price keeps falling, anyone can liquidate it again. The executor watches each account's value at the current price, even before the price move is booked to it, and brings an account that has fallen below its level, or close to it, up to date at once, so its liquidation is queued within seconds. Percolator's own liquidation, at least one point lower, stays as the backstop; it would make the market close-only, so the executor gives a router liquidation already queued for the account up to 15 seconds first, as long as the account still has money left.</li>
@@ -490,14 +488,11 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
             look better than they are.</li>
         </ul>
 
-        <h2 id="fees">Fees and rebates</h2>
+        <h2 id="fees">Fees</h2>
         <ul>
           <li>Every trade pays the market's fee ({TRADE_FEE_PCT}) on both sides into the asset's insurance. On a trade against the vault, the vault pays its side too, and gets both back when fees are harvested.</li>
-          <li>Harvested fees above what insurance keeps (see Market rules) are split 85% to depositors (by raising the share price), 5% to the opener and 10% to the platform's treasury, which pays for price updates, re-valuations and liquidations. Half of what is harvested is the vault's own payments coming back, so of what traders paid, depositors keep 70%, the opener gets 10% and the platform 20% (claimable with <code>ClaimOpenerFees</code>).</li>
-          <li>A vault worth less than 5,000 USDC at its last roll pays the platform nothing: its depositors keep that part too, so a new market's first providers earn the most.</li>
-          <li><b>Volume rebates.</b> Paid weekly by the platform. A wallet that traded 100,000 USDC or more in the week gets {Math.round(REBATE.tiers[1].share * 100)}% of its own fees back, 1,000,000 or more {Math.round(REBATE.tiers[0].share * 100)}%, counted on fees that were not refunded already. Together they are never more than what the treasury took in that week, and they cost depositors and openers nothing.</li>
-          <li><b>No referrals.</b> There were referral payments until 2026-10-20. They were removed: anyone could refer a second wallet of their own, and be paid on volume whose fees the first-month refund had already paid back.</li>
-          <li><b>First month free.</b> A new wallet gets back the fees of trades it held at least 5 minutes, for its first 30 days, up to 50 USDC a week, from a separate budget the platform sets aside. One wallet per funder.</li>
+          <li>Harvested fees above what insurance keeps (see Market rules) are split 95% to depositors (by raising the share price) and 5% to the opener. There is no platform share and no treasury: no key receives any part of the fees. Half of what is harvested is the vault's own payments coming back, so of what traders paid, depositors keep 90% and the opener gets 10% (claimable with <code>ClaimOpenerFees</code>).</li>
+          <li><b>No referrals.</b> There were referral payments until 2026-10-20. They were removed: anyone could refer a second wallet of their own, and be paid on someone else's trading.</li>
           <li>The vault is the counterparty to traders, so its result is <b>fees + what traders lose − what traders win</b>. Fees are the compensation for that exposure. Each market's liquidity panel shows what a share was worth at its last rolls.</li>
         </ul>
         <p>Every fee in one place ({X1 ? "X1 testnet figures; Solana devnet in brackets" : "Solana devnet figures; X1 testnet in brackets"}):</p>
@@ -527,14 +522,14 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           <li><b>Limits from what the vault is worth now.</b> The vault's limits are worked out from the lower of its value at the last roll and its value now, so after a loss it takes smaller trades right away instead of at the next roll. The vault panel shows what it can absorb and what it would lose on a 10%, 20% or 30% move against its position.</li>
           <li><b>Only feeds deep enough to quote.</b> Markets can be opened on the program's list of feeds only, and a Pyth price whose publishers disagree by more than 1% is refused.</li>
           <li><b>Cash reserve and margin top-up.</b> The vault keeps 30% of its value as cash outside Percolator, so ordinary withdrawals are paid without closing its position. If its margin inside Percolator runs below 40% of its value, anyone can move cash back in up to 60% (<code>TopUpMargin</code>; the executor checks every 30 seconds).</li>
-          <li><b>Loss cover.</b> Each vault can have a cover fund that the platform's treasury puts money into, so that a market's first depositors do not carry its first losses. After each roll, if a share is worth less than the highest it has been, the cover pays the difference for every share into the vault, as far as the fund goes. It pays once per roll, anyone can trigger it (the executor does right after each roll), and only the treasury can take money back out of it.</li>
+          <li><b>Loss cover.</b> Each vault can have a cover fund that anyone may put money into, so that a market's first depositors do not carry its first losses. After each roll, if a share is worth less than the highest it has been, the cover pays the difference for every share into the vault, as far as the fund goes. It pays once per roll, anyone can trigger it (the executor does right after each roll), and nobody can take money back out of it.</li>
           <li><b>A second price key on X1.</b> On X1 a reported price only moves the mark if the witness key has posted its own price for the market in the last 30 seconds and the two are within 1.5% of each other. One stolen or broken key cannot set a price alone. The two keys read different exchanges: the reporter reads Jack's oracle, then our price service on Coinbase, Kraken, OKX, Bybit and KuCoin; the witness reads a second copy of the service on Bitstamp, Gemini, Bitfinex and MEXC. Both still run on one server today.</li>
           <li><b>Places kept for liquidations.</b> The last four places in each market's queue cannot be taken by trades, and the fill of any request from an account below the liquidation level is a liquidation instead. A trader cannot stay ahead of a liquidation by keeping the queue full. The executor sends liquidations that share a price together, up to six to a transaction, so many liquidations in a crash do not wait one behind the other.</li>
           <li><b>Price band.</b> A new mark may differ from the one before it by at most 2% plus 0.5% for each second between the two prices. A broken feed or a wrong price is refused; a real move that large is accepted once enough time has passed.</li>
           <li><b>Orders that cannot fill do not block the market.</b> A request whose price the mark has held for 30 seconds without a fill can be removed, so the requests behind it, liquidations included, move on.</li>
           <li><b>Deposits freeze before a settlement.</b> Once an epoch's settlement is queued, the vault takes no new deposit or withdrawal for that epoch, because the settlement price is public seconds before it executes.</li>
           <li><b>One fee for every market.</b> The trade fee is a constant of the program ({TRADE_FEE_PCT}); anyone can set a market back to it, and nobody can set anything else.</li>
-          <li><b>Leftovers are swept.</b> Money left behind by expired requests can be sent to the treasury by anyone; it cannot go anywhere else.</li>
+          <li><b>Leftovers are swept.</b> Money left behind by expired requests can be burned by anyone; it cannot go anywhere else.</li>
         </ul>
         <p><b>When a price moves fast, in order.</b> What happens to an account that cannot cover its positions, and who pays when it cannot pay:</p>
         <ol>
@@ -561,7 +556,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           <li><b>Keepers.</b> Anyone can run a keeper or an executor, and each one is paid for its work (see Keepers and executors), but someone has to. If nobody does, epochs don't roll and prices don't update. On X1 only our reporter key can post prices, so X1 trades also wait on it.</li>
           <li><b>Margin stays in while you hold a position.</b> Percolator pays margin out only from an account with no open position on any market, so a trader closes everything before withdrawing. A queued trade must leave enough margin to open at the asset's level; a trade that only reduces a position is always accepted.</li>
           <li><b>Spot swaps go through xDEX.</b> The router checks what reaches your wallet, but the pool's price and its own fee are xDEX's. A thin pool moves a lot on a large swap; the ticket shows the price impact before you sign.</li>
-          <li><b>The loss cover is limited.</b> It pays only as far as the money in it goes, and the treasury can take that money back out. It is a cushion, not a promise.</li>
+          <li><b>The loss cover is limited.</b> It pays only as far as the money in it goes. It is a cushion, not a promise.</li>
           <li><b>Fallback prices are trusted.</b> If Pyth has not served a queued trade 20 seconds after its target, a reporter key may post the price from an exchange-median price service instead, so trades survive an outage of Pyth's API. Nothing on chain can verify that price. Anyone posting the Pyth price within those 20 seconds keeps the fallback out.</li>
           <li><b>Funding follows the vault, not a perp price.</b> There is no separate perp price to compare with the index here (that is what stops front-running), so the rate is set from how one-sided the vault is (see Funding). It is a measure of crowding, bounded and smoothed, and it cannot follow a price spike, because prices do not enter it. While funding is switched off (it is now), the vault carries any imbalance for the fees alone.</li>
           <li><b>An unwind closes the market out.</b> If withdrawals larger than the vault's cash reserve have waited six further epochs and the vault still holds a position, the vault closes it unilaterally. Traders on the other side are scaled down, and the positions left on that market are closed out at the next Pyth price before it reopens. A trader can have a position closed this way without choosing to.</li>
@@ -592,7 +587,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
           <li><b>Risk limits</b>: a liquidation closes only what brings the account back above its opening margin, and the rest at a later fall; ordinary trades stop at 80% of the vault's limit while closes may use all of it; fills that add to a crowded side shrink as the vault fills; each tier's limits; an asset without a recorded tier opens at the strictest level; a feed not on the list cannot be opened; a Pyth price with a confidence interval over 1% is refused; the risk dial halves leverage and the vault's new risk (or more) while prices disagree and around stock market closes.</li>
           <li><b>Reported prices</b>: on the X1 build only the reporter and the witness post, a stale report cannot list a market, a price the witness disagrees with does not move the mark, and a trade fills at the first reported price after its target and nothing else.</li>
           <li><b>Swaps</b>: against copies of real xDEX pools on both builds, the platform's fee is exactly 0.2% rounded up, the wallet receives exactly what the quote says, a swap below the minimum is undone, and only xDEX's own program can be called.</li>
-          <li><b>Loss cover</b>: it pays a fall below the highest share price once per roll, never twice for the same roll, and only the treasury can withdraw from it.</li>
+          <li><b>Loss cover</b>: it pays a fall below the highest share price once per roll, never twice for the same roll, and nobody can withdraw from it.</li>
           <li><b>Property tests</b>: withdrawals never exceed NAV, deposit-then-withdraw never profits, incumbents are never diluted, fills never break the caps.</li>
           <li><b>Layout tests</b>: every account offset and every Percolator instruction encoding is checked against Percolator's own types and decoder.</li>
           <li><b>Flows</b>: open, deposit, trade, roll, withdraw; fee harvest and the opener's share; gains and losses reaching depositors exactly; maintenance fees; market resolution with everyone paid out; one vault per feed; caps scaling with NAV; retiring an idle market and reopening its feed in the freed slot.</li>
@@ -627,7 +622,6 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
             <tr><td>38</td><td>TopUpMargin</td><td>anyone</td><td>Moves the cash reserve into the vault's Percolator margin when that margin is under 40% of its value, up to 60%</td></tr>
             <tr><td>39</td><td>InitCover</td><td>anyone, once per vault</td><td>Creates the vault's loss cover and its fund</td></tr>
             <tr><td>40</td><td>CoverLoss</td><td>anyone</td><td>After a roll, pays a fall of the share price below its high from the cover into the vault, once per roll</td></tr>
-            <tr><td>41</td><td>WithdrawCover</td><td>the treasury</td><td>Takes money back out of a vault's cover</td></tr>
             <tr><td>42</td><td>PushFunding</td><td>router only</td><td>Sets the funding rate of the vault's asset in Percolator (the vault is the asset's oracle authority)</td></tr>
             <tr><td>43</td><td>SetFundingCap</td><td>anyone</td><td>Turns funding on for a governed market: its cap set to the program's constant, nothing else</td></tr>
             <tr><td>44</td><td>OpenMaker</td><td>maker</td><td>Registers a Percolator account as a maker whose signed quotes the router may fill</td></tr>
@@ -657,7 +651,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
             <tr><td>19 / 20</td><td>SetCopy / StopCopy</td><td>follower</td><td>Signs once to mirror one trader's leverage (times a ratio up to 3×, within a limit per market); stopping leaves positions as they are</td></tr>
             <tr><td>21</td><td>TriggerCopy</td><td>anyone, for any follower</td><td>Queues the trade that brings a follower in line with the trader it copies</td></tr>
             <tr><td>22</td><td>ConvertPnl</td><td>anyone</td><td>Turns a trader's released profit into withdrawable margin</td></tr>
-            <tr><td>23</td><td>Sweep</td><td>anyone</td><td>Sends what expired requests left in a queue to the treasury</td></tr>
+            <tr><td>23</td><td>Sweep</td><td>anyone</td><td>Burns what expired requests left in a queue</td></tr>
             <tr><td>24</td><td>SetReferrer</td><td>wallet, once</td><td>Records who invited the wallet. No longer used: referrals were removed and nothing reads it</td></tr>
             <tr><td>25 / 26 / 27</td><td>SetBadgeImage / WriteBadgeImage / RemoveBadgeImage</td><td>wallet</td><td>Pays for, writes and removes the wallet's 64 by 64 JPEG badge picture</td></tr>
             <tr><td>28</td><td>Feature</td><td>wallet with a name</td><td>One more day in the leaderboard's featured row, up to thirty ahead</td></tr>

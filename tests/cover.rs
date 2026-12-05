@@ -83,11 +83,25 @@ fn the_cover_pays_no_more_than_it_holds_and_nothing_on_a_gain() {
 }
 
 #[test]
-fn only_the_treasury_takes_money_out_of_a_cover() {
+fn nobody_takes_money_out_of_a_cover() {
+    // WithdrawCover (tag 41, once the treasury's) is gone: what is in a cover stays for the
+    // vault's providers, whoever signs and whatever accounts they pass.
     let (mut w, alice, k) = covered(5_000_000);
     let thief = Keypair::new();
     w.env.svm.airdrop(&thief.pubkey(), 1_000_000_000).unwrap();
-    let ix = client::withdraw_cover(&k, &thief.pubkey(), &alice.collateral, 5_000_000);
+    let mut data = vec![41u8];
+    data.extend_from_slice(&5_000_000u64.to_le_bytes());
+    let ix = solana_sdk::instruction::Instruction {
+        program_id: k.program,
+        accounts: vec![
+            solana_sdk::instruction::AccountMeta::new_readonly(thief.pubkey(), true),
+            solana_sdk::instruction::AccountMeta::new_readonly(k.vault, false),
+            solana_sdk::instruction::AccountMeta::new(client::cover_tokens_address(&k), false),
+            solana_sdk::instruction::AccountMeta::new(alice.collateral, false),
+            solana_sdk::instruction::AccountMeta::new_readonly(spl_token::ID, false),
+        ],
+        data,
+    };
     assert!(w.send(vec![ix], &[&thief]).is_err());
     assert_eq!(w.tokens(client::cover_tokens_address(&k)), 5_000_000);
     // A second cover for the same vault cannot be made.

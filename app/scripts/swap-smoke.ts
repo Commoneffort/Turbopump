@@ -22,7 +22,6 @@ async function swap(p: S.Pool, from: 0 | 1, amountIn: bigint) {
   const q = S.quote(p, from, amountIn, 100);
   const native = (i: 0 | 1) => p.mints[i].equals(NATIVE_MINT);
   const before = native(to) ? BigInt(await conn.getBalance(me)) : await tokenBalance(p.mints[to], p.programs[to], me);
-  const feeBefore = await tokenBalance(p.mints[from], p.programs[from], C.TREASURY);
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }), ...S.swapInstructions(me, p, from, q));
   const sig = await conn.sendTransaction(tx, [kp]);
   await conn.confirmTransaction(sig, "confirmed");
@@ -31,10 +30,8 @@ async function swap(p: S.Pool, from: 0 | 1, amountIn: bigint) {
   // Received coin is net of the transaction fee and rent changes; the router's log line has the exact amount.
   const line = (t?.meta?.logMessages ?? []).find(l => l.includes("swap: ")) ?? "";
   const out = BigInt(line.match(/, (\d+) out/)?.[1] ?? "-1");
-  const fee = (await tokenBalance(p.mints[from], p.programs[from], C.TREASURY)) - feeBefore;
-  console.log(`${sig}\n  ${line.replace("Program log: ", "")}\n  quote ${q.out}, received ${out} (balance change ${after - before}), platform fee ${fee} (expected ${q.platformFee}), impact ${q.impactBps} bps`);
+  console.log(`${sig}\n  ${line.replace("Program log: ", "")}\n  quote ${q.out}, received ${out} (balance change ${after - before}), no platform fee, impact ${q.impactBps} bps`);
   if (out !== q.out) throw new Error(`received ${out}, quoted ${q.out}`);
-  if (fee !== q.platformFee) throw new Error(`treasury got ${fee}, expected ${q.platformFee}`);
   return out;
 }
 

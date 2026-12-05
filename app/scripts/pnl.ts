@@ -1,5 +1,5 @@
 // Read-only: where the money is on one network. Share price of each vault over its recorded
-// rolls, fees harvested, the treasury, the paying wallet, and collateral that is in no account.
+// rolls, fees harvested, the paying wallet, and collateral that is in no account.
 //   NETWORK=x1-testnet|devnet npx tsx scripts/pnl.ts
 import { Connection, PublicKey } from "@solana/web3.js";
 import * as fs from "fs";
@@ -34,6 +34,5 @@ const u128 = (d: Uint8Array, o: number) => new DataView(d.buffer, d.byteOffset).
     const first = h[0];
     console.log(`${v.feed?.symbol}: value ${usd(nav)} | share now ${now.toFixed(6)} | first recorded roll (epoch ${first?.epoch}) ${first?.price.toFixed(6)} | rolls read ${h.length} | fees harvested in all ${usd((v as any).totalFeesHarvested ?? 0n)} | opener fees ${usd(v.openerFeesTotal)} | position ${Number(v.inventory) / 1e6}`);
   }
-  const t = await conn.getTokenAccountBalance(new PublicKey(manifest.treasury_collateral)).catch(() => null);
-  console.log(`treasury: ${t?.value.uiAmountString ?? "?"} USDC, ${(await conn.getBalance(C.TREASURY)) / 1e9} ${C.COIN} | paying wallet ${(await conn.getBalance(new PublicKey(manifest.admin ?? manifest.deployer))) / 1e9} ${C.COIN}`);
+  console.log(`paying wallet ${(await conn.getBalance(new PublicKey(manifest.admin ?? manifest.deployer))) / 1e9} ${C.COIN}`);
 })();

@@ -121,8 +121,8 @@ pub fn init_vault(k: &VaultKeys, payer: &Pubkey, collateral_mint: &Pubkey, p: &I
             ro(k.program),
             ro(spl_token::ID),
             ro(system_program::ID),
-            // Read by the program only for a market's own vault, which pays the opening fee.
-            w(crate::processor::TREASURY),
+            // Read by the program only for a market's own vault, which burns the opening fee.
+            w(crate::processor::BURN),
         ],
         data: p.encode(),
     }
@@ -247,8 +247,7 @@ pub fn convert_pnl(k: &VaultKeys) -> Instruction {
     }
 }
 
-/// `treasury`: a collateral token account owned by `processor::TREASURY`.
-pub fn harvest_fees(k: &VaultKeys, authority_epoch: u64, max_amount: u64, treasury: &Pubkey) -> Instruction {
+pub fn harvest_fees(k: &VaultKeys, authority_epoch: u64, max_amount: u64) -> Instruction {
     let mut data = with_u64(processor::TAG_HARVEST_FEES, authority_epoch);
     data.extend_from_slice(&max_amount.to_le_bytes());
     Instruction {
@@ -261,7 +260,6 @@ pub fn harvest_fees(k: &VaultKeys, authority_epoch: u64, max_amount: u64, treasu
             ro(k.percolator_vault_authority),
             ro(spl_token::ID),
             ro(perc::PERCOLATOR_PROGRAM_ID),
-            w(*treasury),
         ],
         data,
     }
@@ -421,12 +419,3 @@ pub fn cover_loss(k: &VaultKeys) -> Instruction {
     }
 }
 
-pub fn withdraw_cover(k: &VaultKeys, treasury: &Pubkey, dest: &Pubkey, amount: u64) -> Instruction {
-    let mut data = vec![processor::TAG_WITHDRAW_COVER];
-    data.extend_from_slice(&amount.to_le_bytes());
-    Instruction {
-        program_id: k.program,
-        accounts: vec![AccountMeta::new_readonly(*treasury, true), ro(k.vault), w(cover_tokens_address(k)), w(*dest), ro(spl_token::ID)],
-        data,
-    }
-}

@@ -1,5 +1,5 @@
 // Spot swaps on xDEX (X1's exchange, a copy of Raydium's CP-Swap) through the router's `Swap`,
-// which takes the platform's fee on chain. The quote below is the pool's own arithmetic; the
+// which takes no fee (removed 2026-12-05 with the treasury): only the pool's own fee applies. The quote below is the pool's own arithmetic; the
 // router tests (tests/swap.rs) check that xDEX delivers exactly this amount.
 import { Connection, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import { NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, createAssociatedTokenAccountIdempotentInstruction, createCloseAccountInstruction, createSyncNativeInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -15,9 +15,6 @@ export const XDEX = (() => {
   };
 })();
 
-/** The platform's fee on a swap (router `SWAP_FEE_BPS`), on top of the pool's own. */
-export const SWAP_FEE_BPS = 20n;
-export const swapFee = (amountIn: bigint) => (amountIn * SWAP_FEE_BPS + 9_999n) / 10_000n;
 const TAG_SWAP = 30;
 
 /** Our own pool: the chain's coin against this network's test USDC (scripts/xdex-pool.ts). */
@@ -92,12 +89,11 @@ export async function readPool(conn: Connection, poolKey: PublicKey): Promise<Po
   };
 }
 
-export type Quote = { amountIn: bigint; platformFee: bigint; poolFee: bigint; out: bigint; minOut: bigint; impactBps: number };
+export type Quote = { amountIn: bigint; poolFee: bigint; out: bigint; minOut: bigint; impactBps: number };
 
-/** What `amountIn` of token `from` (0 or 1) buys, after both fees, and the least to accept. */
+/** What `amountIn` of token `from` (0 or 1) buys, after the pool's fee, and the least to accept. */
 export function quote(p: Pool, from: 0 | 1, amountIn: bigint, slippageBps: number): Quote {
-  const platformFee = amountIn > 0n ? swapFee(amountIn) : 0n;
-  const x = amountIn - platformFee;
+  const x = amountIn;
   const poolFee = x > 0n ? (x * p.feeRate + 999_999n) / 1_000_000n : 0n;
   const net = x - poolFee;
   const [rin, rout] = from === 0 ? [p.reserves[0], p.reserves[1]] : [p.reserves[1], p.reserves[0]];
@@ -105,25 +101,22 @@ export function quote(p: Pool, from: 0 | 1, amountIn: bigint, slippageBps: numbe
   // Price impact: the fill price against the pool's price before the swap (fees not counted).
   const impactBps = net > 0n && rout > 0n ? Number(10_000n - (out * rin * 10_000n) / (net * rout)) : 0;
   const minOut = (out * BigInt(10_000 - slippageBps)) / 10_000n;
-  return { amountIn, platformFee, poolFee, out, minOut, impactBps };
+  return { amountIn, poolFee, out, minOut, impactBps };
 }
 
 const rw = (pubkey: PublicKey, isSigner = false) => ({ pubkey, isSigner, isWritable: true });
 const ro = (pubkey: PublicKey) => ({ pubkey, isSigner: false, isWritable: false });
 const ataOf = (owner: PublicKey, mint: PublicKey, program: PublicKey) => getAssociatedTokenAddressSync(mint, owner, true, program);
 
-/** Everything a swap needs, in one transaction: the wallet's and the treasury's token accounts
- *  (created if missing), the coin wrapped when it is paid in, the router's `Swap`, and wrapped
+/** Everything a swap needs, in one transaction: the wallet's token accounts (created if missing), the coin wrapped when it is paid in, the router's `Swap`, and wrapped
  *  coin turned back into coin when it is received. */
 export function swapInstructions(wallet: PublicKey, p: Pool, from: 0 | 1, q: Quote): TransactionInstruction[] {
   const to = (1 - from) as 0 | 1;
   const input = ataOf(wallet, p.mints[from], p.programs[from]);
   const output = ataOf(wallet, p.mints[to], p.programs[to]);
-  const fee = ataOf(C.TREASURY, p.mints[from], p.programs[from]);
   const ixs: TransactionInstruction[] = [
     createAssociatedTokenAccountIdempotentInstruction(wallet, input, wallet, p.mints[from], p.programs[from]),
     createAssociatedTokenAccountIdempotentInstruction(wallet, output, wallet, p.mints[to], p.programs[to]),
-    createAssociatedTokenAccountIdempotentInstruction(wallet, fee, C.TREASURY, p.mints[from], p.programs[from]),
   ];
   if (p.mints[from].equals(NATIVE_MINT)) {
     ixs.push(SystemProgram.transfer({ fromPubkey: wallet, toPubkey: input, lamports: q.amountIn }), createSyncNativeInstruction(input));
@@ -135,7 +128,7 @@ export function swapInstructions(wallet: PublicKey, p: Pool, from: 0 | 1, q: Quo
   ixs.push(new TransactionInstruction({
     programId: C.ROUTER,
     keys: [
-      rw(wallet, true), rw(fee), ro(XDEX.program),
+      rw(wallet, true), ro(XDEX.program),
       rw(wallet, true), ro(XDEX.authority()), ro(p.ammConfig), rw(p.key), rw(input), rw(output),
       rw(p.vaults[from]), rw(p.vaults[to]), ro(p.programs[from]), ro(p.programs[to]), ro(p.mints[from]), ro(p.mints[to]), rw(p.observation),
     ],

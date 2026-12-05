@@ -6,10 +6,9 @@
 use litesvm::LiteSVM;
 use percolator_router::{
     client::{self as rclient, XdexPool},
-    swap::{swap_fee, SWAP_FEE_BPS, TOKEN_2022},
+    swap::TOKEN_2022,
     RouterError,
 };
-use percolator_vault::processor::TREASURY;
 use solana_sdk::{
     account::Account,
     compute_budget::ComputeBudgetInstruction,
@@ -103,14 +102,12 @@ impl Env {
         let user = Keypair::new();
         svm.airdrop(&user.pubkey(), 100_000_000_000).unwrap();
         let mut e = Env { svm, user, pool, pool_fee_rate };
-        // The user's accounts of both tokens and the treasury's, the way the page makes them.
+        // The user's accounts of both tokens, the way the page makes them.
         let u = e.user.pubkey();
         let p = e.pool;
         let ixs = vec![
             create_ata(&u, &u, &p.mint0, &p.program0),
             create_ata(&u, &u, &p.mint1, &p.program1),
-            create_ata(&u, &TREASURY, &p.mint0, &p.program0),
-            create_ata(&u, &TREASURY, &p.mint1, &p.program1),
         ];
         e.send(ixs, &[]).unwrap();
         e
@@ -138,10 +135,6 @@ impl Env {
         let p = self.pool;
         if zero { ata(&self.user.pubkey(), &p.mint0, &p.program0) } else { ata(&self.user.pubkey(), &p.mint1, &p.program1) }
     }
-    fn treasury(&self, zero: bool) -> Pubkey {
-        let p = self.pool;
-        if zero { ata(&TREASURY, &p.mint0, &p.program0) } else { ata(&TREASURY, &p.mint1, &p.program1) }
-    }
 
     /// Wraps `lamports` of the chain's coin into the user's token-0 account (wrapped SOL / XNT).
     fn wrap(&mut self, lamports: u64) {
@@ -153,7 +146,7 @@ impl Env {
         self.send(ixs, &[]).unwrap();
     }
 
-    /// What the pool pays for `amount` after the platform's fee (the page's quote): the pool's
+    /// What the pool pays for `amount` (the page's quote; the router takes no fee): the pool's
     /// constant-product price on its reserves net of the fees it holds for others.
     fn quote(&self, zero_for_one: bool, amount_in: u64) -> u64 {
         let d = self.svm.get_account(&self.pool.pool).unwrap().data;
@@ -161,14 +154,14 @@ impl Env {
         let r0 = self.amount(&self.pool.vault0) as u128 - q(341) - q(357);
         let r1 = self.amount(&self.pool.vault1) as u128 - q(349) - q(365);
         let (rin, rout) = if zero_for_one { (r0, r1) } else { (r1, r0) };
-        let x = (amount_in - swap_fee(amount_in)) as u128;
+        let x = amount_in as u128;
         let pool_fee = (x * self.pool_fee_rate as u128 + 999_999) / 1_000_000;
         let x = x - pool_fee;
         (x * rout / (rin + x)) as u64
     }
 
     fn swap_ix(&self, zero_for_one: bool, amount_in: u64, min_out: u64) -> Instruction {
-        rclient::swap(&self.user.pubkey(), &self.treasury(zero_for_one), &self.pool, zero_for_one, &self.mine(zero_for_one), &self.mine(!zero_for_one), amount_in, min_out)
+        rclient::swap(&self.user.pubkey(), &self.pool, zero_for_one, &self.mine(zero_for_one), &self.mine(!zero_for_one), amount_in, min_out)
     }
 }
 
@@ -177,7 +170,7 @@ fn hex_decode(s: &str) -> Vec<u8> {
 }
 
 #[test]
-fn swap_pays_the_platform_fee_and_delivers_the_quote_both_ways() {
+fn swap_takes_no_fee_and_delivers_the_quote_both_ways() {
     let mut e = Env::new();
     assert_eq!(e.pool.program0, spl_token::ID);
     assert_eq!(e.pool.program1, TOKEN_2022);
@@ -187,23 +180,20 @@ fn swap_pays_the_platform_fee_and_delivers_the_quote_both_ways() {
     let amount = 1_000_000_000;
     let want = e.quote(true, amount);
     assert!(want > 0);
-    let (in0, out0, fee0) = (e.amount(&e.mine(true)), e.amount(&e.mine(false)), e.amount(&e.treasury(true)));
+    let (in0, out0) = (e.amount(&e.mine(true)), e.amount(&e.mine(false)));
     let ix = e.swap_ix(true, amount, want);
     let cu = e.send(vec![ix], &[]).unwrap();
     assert_eq!(e.amount(&e.mine(true)), in0 - amount, "the wallet pays exactly amount_in");
-    assert_eq!(e.amount(&e.treasury(true)) - fee0, swap_fee(amount), "the treasury gets the platform fee");
-    assert_eq!(swap_fee(amount), amount * SWAP_FEE_BPS / 10_000);
     assert_eq!(e.amount(&e.mine(false)) - out0, want, "the wallet gets the page's quote exactly");
     println!("swap 0->1: {cu} CU");
 
-    // And back: a Token-2022 input pays its fee through Token-2022.
+    // And back, with a Token-2022 input.
     let back = (e.amount(&e.mine(false)) - out0) / 2;
     let want = e.quote(false, back);
-    let (in1, out1, fee1) = (e.amount(&e.mine(false)), e.amount(&e.mine(true)), e.amount(&e.treasury(false)));
+    let (in1, out1) = (e.amount(&e.mine(false)), e.amount(&e.mine(true)));
     let ix = e.swap_ix(false, back, want);
     e.send(vec![ix], &[]).unwrap();
     assert_eq!(e.amount(&e.mine(false)), in1 - back);
-    assert_eq!(e.amount(&e.treasury(false)) - fee1, swap_fee(back));
     assert_eq!(e.amount(&e.mine(true)) - out1, want);
 }
 
@@ -213,39 +203,12 @@ fn a_swap_that_would_deliver_less_than_min_out_fails_and_charges_nothing() {
     e.wrap(1_000_000_000);
     let amount = 500_000_000;
     let want = e.quote(true, amount);
-    let (in0, fee0) = (e.amount(&e.mine(true)), e.amount(&e.treasury(true)));
+    let in0 = e.amount(&e.mine(true));
     let ix = e.swap_ix(true, amount, want + 1);
     let r = e.send(vec![ix], &[]).unwrap_err();
     // xDEX refuses first (its own ExceededSlippage, 6005 = 0x1775), before the router's check.
     assert!(r.contains("custom program error: 0x1775"), "{r}");
     assert_eq!(e.amount(&e.mine(true)), in0);
-    assert_eq!(e.amount(&e.treasury(true)), fee0);
-}
-
-#[test]
-fn the_fee_must_go_to_the_treasury_in_the_input_token() {
-    let mut e = Env::new();
-    e.wrap(1_000_000_000);
-    let amount = 100_000_000;
-    // A fee account the swapper owns.
-    let u = e.user.pubkey();
-    let mut ix = e.swap_ix(true, amount, 0);
-    ix.accounts[1].pubkey = e.mine(true);
-    let r = e.send(vec![ix], &[]).unwrap_err();
-    assert!(r.contains(&code(RouterError::BadAccount)), "{r}");
-    // The treasury's account of the other token.
-    let mut ix = e.swap_ix(true, amount, 0);
-    ix.accounts[1].pubkey = e.treasury(false);
-    let r = e.send(vec![ix], &[]).unwrap_err();
-    assert!(r.contains(&code(RouterError::BadAccount)), "{r}");
-    // Someone else's account of the input token.
-    let other = Keypair::new();
-    let ixs = vec![create_ata(&u, &other.pubkey(), &e.pool.mint0, &e.pool.program0)];
-    e.send(ixs, &[]).unwrap();
-    let mut ix = e.swap_ix(true, amount, 0);
-    ix.accounts[1].pubkey = ata(&other.pubkey(), &e.pool.mint0, &e.pool.program0);
-    let r = e.send(vec![ix], &[]).unwrap_err();
-    assert!(r.contains(&code(RouterError::BadAccount)), "{r}");
 }
 
 #[test]
@@ -254,18 +217,18 @@ fn only_xdex_and_only_for_the_signing_wallet() {
     e.wrap(1_000_000_000);
     // Another program in xDEX's place (here: the token program).
     let mut ix = e.swap_ix(true, 100_000_000, 0);
-    ix.accounts[2].pubkey = spl_token::ID;
+    ix.accounts[1].pubkey = spl_token::ID;
     let r = e.send(vec![ix], &[]).unwrap_err();
     assert!(r.contains(&code(RouterError::BadAccount)), "{r}");
     // xDEX's payer is not the wallet that signed the router instruction.
     let other = Keypair::new();
     e.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
     let mut ix = e.swap_ix(true, 100_000_000, 0);
-    ix.accounts[3] = AccountMeta::new(other.pubkey(), true);
+    ix.accounts[2] = AccountMeta::new(other.pubkey(), true);
     let r = e.send(vec![ix], &[&other]).unwrap_err();
     assert!(r.contains(&code(RouterError::BadAccount)), "{r}");
-    // Nothing to swap after the fee.
-    let ix = e.swap_ix(true, 1, 0);
+    // Nothing to swap.
+    let ix = e.swap_ix(true, 0, 0);
     let r = e.send(vec![ix], &[]).unwrap_err();
     assert!(r.contains(&code(RouterError::InvalidInstruction)), "{r}");
 }

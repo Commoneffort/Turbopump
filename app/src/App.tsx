@@ -204,7 +204,7 @@ export default function App() {
           <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>
           <a className={tab(page === "portfolio")} href="#/portfolio">Portfolio</a>
           <a className={tab(page === "strategies")} href="#/strategies">Strategies</a>
-          <a className={tab(page === "traders" || page === "trader" || page === "leaderboard")} href="#/leaderboard">Leaderboard<em className="tab-prize" title="Weekly trading contest">🏆 ${S.CONTEST.prizes.reduce((a, b) => a + b, 0)}</em></a>
+          <a className={tab(page === "traders" || page === "trader" || page === "leaderboard")} href="#/leaderboard">Leaderboard</a>
         </nav>
         <div className="top-right">
           <div className="net-switch" title="Which deployment this page shows">

@@ -7,7 +7,7 @@
 #   deploy/new-market.sh x1|devnet [seed USDC per vault, default 10000]
 #
 # Steps: stop the network's bots and services; keep the old manifest; create the market (same test
-# USDC and treasury account) and hand it to the governor; set the 10 bps trade fee; write the app's
+# USDC) and hand it to the governor; set the 10 bps trade fee; write the app's
 # manifest; start the services (the X1 executor posts the prices a listing needs); open SOL, BTC,
 # ETH with their tiers and seed liquidity; wait for the first epoch to roll; start the bots and the
 # copy traders. Needs the router build with tiers deployed first (deploy/upgrade-program.sh router).
@@ -26,12 +26,12 @@ say "== $N: old market $OLD"
 deploy/bots.sh $NET stop || true
 $SVC stop || true
 
-say "== keep the old manifest, start a new one (same test USDC and treasury account)"
+say "== keep the old manifest, start a new one (same test USDC)"
 cp $MAN deploy/$N.market-${OLD:0:8}.json
 python3 - "$MAN" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
-keep = {k: m[k] for k in ["network", "percolator_program", "vault_program", "collateral_mint", "admin", "treasury_collateral"] if k in m}
+keep = {k: m[k] for k in ["network", "percolator_program", "vault_program", "collateral_mint", "admin"] if k in m}
 json.dump(keep, open(sys.argv[1], "w"), indent=2)
 PY
 

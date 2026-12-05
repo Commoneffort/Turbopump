@@ -197,7 +197,6 @@ fn a_provider_who_leaves_is_paid_its_part_of_uncollected_fees() {
     let pyth = w.env.set_pyth_price(&FEED, 100_000_000, -8, 0, 1_000);
     w.list_asset(&lister, pyth).unwrap();
     let asset = w.vault_state().asset_index as usize;
-    // (5,000 each: a vault worth less than 5,000 pays the platform nothing.)
     let (alice, bob) = (w.new_user(10_000_000_000), w.new_user(10_000_000_000));
     w.deposit(&alice, 5_000_000_000).unwrap();
     w.deposit(&bob, 5_000_000_000).unwrap();
@@ -218,7 +217,7 @@ fn a_provider_who_leaves_is_paid_its_part_of_uncollected_fees() {
         (rd(perc::current_engine_offset(perc::ENGINE_INS_BUDGET_LONG)) + rd(perc::current_engine_offset(perc::ENGINE_INS_BUDGET_SHORT)) - rd(perc::current_engine_offset(perc::ENGINE_INS_SPENT_LONG)) - rd(perc::current_engine_offset(perc::ENGINE_INS_SPENT_SHORT))) as u64 - 10_000
     };
     println!("uncollected {uncollected}");
-    let providers_part = uncollected - uncollected / 20 - uncollected / 10; // the opener's twentieth and the platform's tenth are not theirs
+    let providers_part = uncollected - uncollected / 20; // only the opener's twentieth is not theirs (no platform share)
 
     // Alice leaves with nothing collected: half the vault, and half the providers' fees.
     // (The vault paid its own side of the trade fees, so it is worth a little under 100.)
@@ -246,10 +245,10 @@ fn a_provider_who_leaves_is_paid_its_part_of_uncollected_fees() {
     assert!(paid <= left && paid + 200 >= left, "paid {paid} of {left}");
 }
 
-/// A vault worth less than `PLATFORM_FREE_NAV` at its last roll keeps the platform's part: its
-/// providers get everything but the opener's twentieth.
+/// There is no platform share: a vault's providers get every harvested fee but the opener's
+/// twentieth.
 #[test]
-fn a_small_vault_pays_the_platform_nothing() {
+fn a_vault_pays_the_platform_nothing() {
     let mut w = World::new();
     w.env.set_clock(5, 1_000);
     w.env.update_market_init_fee_policy(LISTING_FEE as u128).unwrap();
@@ -265,7 +264,6 @@ fn a_small_vault_pays_the_platform_nothing() {
     w.advance_oracle(pyth, EPOCH_LEN, &mut ts, 100_000_000);
     w.roll().unwrap();
     w.claim(&alice, 0).unwrap();
-    assert!({ w.vault_state().last_nav } < percolator_vault::processor::PLATFORM_FREE_NAV);
     let unit = UNIT as i128;
     for i in 0..6 {
         w.advance_oracle(pyth, 2, &mut ts, 100_000_000);
@@ -275,9 +273,7 @@ fn a_small_vault_pays_the_platform_nothing() {
     let before = w.tokens(w.buffer);
     w.harvest(u64::MAX).unwrap();
     let harvested = w.tokens(w.buffer) - before;
-    let treasury = w.treasury();
     assert!(harvested > 0);
-    assert_eq!(w.tokens(treasury), 0, "nothing for the platform");
     assert_eq!({ w.vault_state().total_fees_harvested }, harvested);
     assert_eq!({ w.vault_state().opener_fees_owed }, harvested / 20);
 }
@@ -344,22 +340,20 @@ fn e2e_operate_mode_lists_asset_and_harvests_fees() {
     let (_, g) = w.env.primary_market_state();
     println!("neg_pnl_accounts={} loss_stale={} stress={}", g.negative_pnl_account_count, g.loss_stale_active, g.threshold_stress_active);
     let buffer_before = w.tokens(w.buffer);
-    // The platform's share is only paid into an account of the treasury key.
+    // An extra account where the treasury's used to be is ignored: nothing leaves the vault.
     {
         let v = w.vault_state();
         let epoch = w.env.primary_control_sequences(v.asset_index as usize).authority_epoch;
-        let ix = client::harvest_fees(&w.keys.unwrap(), epoch, u64::MAX, &alice.collateral);
-        assert!(w.send(vec![ix], &[]).is_err(), "not the treasury's account");
-        assert_eq!(w.tokens(w.buffer), buffer_before);
+        let mut ix = client::harvest_fees(&w.keys.unwrap(), epoch, u64::MAX);
+        ix.accounts.push(solana_sdk::instruction::AccountMeta::new(alice.collateral, false));
+        let alice_before = w.tokens(alice.collateral);
+        w.send(vec![ix], &[]).unwrap();
+        assert_eq!(w.tokens(alice.collateral), alice_before, "nothing paid out to the extra account");
     }
-    w.harvest(u64::MAX).unwrap();
-    // The platform's tenth (a fifth of what traders paid) went straight to the treasury's account.
-    let treasury = w.treasury();
-    let platform = w.tokens(treasury);
-    let harvested = w.tokens(w.buffer) - buffer_before + platform;
-    println!("harvested {harvested}, of which the platform's {platform}");
+    // Every harvested fee stayed in the vault's buffer: there is no platform share.
+    let harvested = w.tokens(w.buffer) - buffer_before;
+    println!("harvested {harvested}, all of it the vault's");
     assert_eq!(harvested as u128, insurance - 10_000);
-    assert_eq!(platform, harvested / 10);
     assert_eq!({ w.vault_state().total_fees_harvested }, harvested);
     assert!(w.harvest(u64::MAX).unwrap_err().contains("0x5615"), "nothing left above the floor");
 
@@ -835,11 +829,11 @@ fn canonical_vaults_are_unique_per_feed_and_scale_with_nav() {
     w.env.update_market_init_fee_policy(LISTING_FEE as u128).unwrap();
     // A creator asks for absurd limits; the canonical template replaces them.
     let greedy = InitParams { max_inventory_abs: 1, max_fill_abs: 1, epoch_len_slots: 999, ..operate_params(7) };
-    // Opening a market costs its fee once, paid to the platform's treasury.
-    let treasury = |w: &World| w.env.svm.get_balance(&processor::TREASURY).unwrap_or(0);
-    let before = treasury(&w);
+    // Opening a market costs its fee once, burned (sent to the incinerator; nobody receives it).
+    let burned = |w: &World| w.env.svm.get_balance(&processor::BURN).unwrap_or(0);
+    let before = burned(&w);
     w.create_vault(greedy).unwrap();
-    assert_eq!(treasury(&w) - before, processor::OPEN_MARKET_FEE_LAMPORTS);
+    assert_eq!(burned(&w) - before, processor::OPEN_MARKET_FEE_LAMPORTS);
     let v = w.vault_state();
     assert_eq!({ v.vault_kind }, state::KIND_CANONICAL);
     assert_eq!({ v.epoch_len_slots }, processor::CANON_EPOCH_LEN_SLOTS);
@@ -851,7 +845,7 @@ fn canonical_vaults_are_unique_per_feed_and_scale_with_nav() {
     let first_creator = std::mem::replace(&mut w.creator, other);
     assert!(w.create_vault(operate_params(8)).is_err(), "second vault for the same feed");
     w.creator = first_creator;
-    assert_eq!(treasury(&w) - before, processor::OPEN_MARKET_FEE_LAMPORTS, "a refused opening pays nothing");
+    assert_eq!(burned(&w) - before, processor::OPEN_MARKET_FEE_LAMPORTS, "a refused opening pays nothing");
 
     // A stranger can finish the listing, so a created-but-unlisted vault can't squat the feed.
     let stranger = w.new_user(10_000_000);

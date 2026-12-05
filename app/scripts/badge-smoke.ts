@@ -1,5 +1,5 @@
 // Puts a badge picture on a test wallet the way the page does (pay and first part, then the
-// rest), reads it back, and shows what the treasury received.
+// rest), reads it back, and shows what the wallet paid (the fee is burned).
 //   NETWORK=x1-testnet|devnet npx tsx scripts/badge-smoke.ts <wallet key file> <64x64 jpeg> [remove]
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
 import * as fs from "fs";
@@ -26,12 +26,12 @@ async function send(label: string, kp: Keypair, ixs: TransactionInstruction[]) {
   if (bytes.length > S.BADGE_TARGET_BYTES) throw new Error(`the picture is ${bytes.length} bytes: the page stores at most ${S.BADGE_TARGET_BYTES}`);
   const need = S.SOCIAL_FEE + BigInt(0.03 * LAMPORTS_PER_SOL);
   if (BigInt(await conn.getBalance(me)) < need) await send("fee and rent for the wallet", deployer, [SystemProgram.transfer({ fromPubkey: deployer.publicKey, toPubkey: me, lamports: Number(need) })]);
-  const before = await conn.getBalance(C.TREASURY);
+  const before = await conn.getBalance(me);
   await send(`start the picture (${bytes.length} bytes) and pay ${S.SOCIAL_FEE_TEXT}`, kp, [S.setBadgeImage(me, bytes.length, bytes.slice(0, S.BADGE_CHUNK))]);
   for (let at = S.BADGE_CHUNK; at < bytes.length; at += S.BADGE_CHUNK) await send(`bytes from ${at}`, kp, [S.writeBadgeImage(me, at, bytes.slice(at, at + S.BADGE_CHUNK))]);
   const a = await conn.getAccountInfo(S.badgeAddress(me));
   const b = a && S.decodeBadgeImage(new Uint8Array(a.data));
-  console.log(`stored: ${b?.written} of ${b?.len} bytes, same as the file: ${!!b && Buffer.from(b.bytes).equals(Buffer.from(bytes))}; treasury received ${(await conn.getBalance(C.TREASURY) - before) / LAMPORTS_PER_SOL} ${C.COIN}`);
+  console.log(`stored: ${b?.written} of ${b?.len} bytes, same as the file: ${!!b && Buffer.from(b.bytes).equals(Buffer.from(bytes))}; the wallet paid ${(before - await conn.getBalance(me)) / LAMPORTS_PER_SOL} ${C.COIN} (fee burned, plus rent and transaction fees)`);
   const board = await S.loadBoard(conn);
   console.log(`the board lists a picture for this wallet: ${board.pictures.has(me.toBase58())} (${board.pictures.size} in all)`);
 })().catch(e => { console.error(String(e?.message ?? e), e?.logs?.slice(-3) ?? ""); process.exit(1); });

@@ -233,7 +233,7 @@ function SpotBar({ pair, list, day, go }: { pair: Pair; list?: S.ListedPool[]; d
         <Cell label="24h low" value={day ? fmt(Math.min(day.low, price), dp) : "—"} />
         <Cell label="24h volume" value={listed ? inQuote(listed.a.mint === pool.mints[quote].toBase58() ? listed.a.volume : listed.b.volume, quoteName) : "—"} sub={listed ? `${listed.txns} swaps` : undefined} />
         <Cell label="Pool holds" value={`${amt(res(base))} ${baseName}`} sub={`${amt(res(quote))} ${quoteName}`} />
-        <Cell label="Fee" value={`${Number(S.SWAP_FEE_BPS) / 100}% + ${fmt(Number(pool.feeRate) / 10_000, 2)}%`} sub="platform + pool" />
+        <Cell label="Fee" value={`${fmt(Number(pool.feeRate) / 10_000, 2)}%`} sub="pool only; no platform fee" />
         <Cell label="Venue" value="xDEX" sub={pool.status === 0 ? "open" : "paused"} />
       </div>
     </header>
@@ -362,7 +362,6 @@ function SpotTicket({ pair, wallet, send, busy }: { pair: Pair; wallet?: ReturnT
         <div><span>You receive (estimated)</span><b className="mono">{q ? `${show(q.out, pool.decimals[to])} ${toName}` : "—"}</b></div>
         <div><span>Average price</span><b className="mono">{avg ? `${fmt(avg, priceDp(avg))} ${quoteName}` : "—"}</b></div>
         <div><span>Price impact</span><b className={`mono ${q && q.impactBps > 500 ? "down" : ""}`}>{q ? `${fmt(q.impactBps / 100, 2)}%` : "—"}</b></div>
-        <div><span>Platform fee ({Number(S.SWAP_FEE_BPS) / 100}%)</span><b className="mono">{q ? `${show(q.platformFee, pool.decimals[from])} ${fromName}` : "—"}</b></div>
         <div><span>Pool fee ({fmt(Number(pool.feeRate) / 10_000, 2)}%)</span><b className="mono">{q ? `${show(q.poolFee, pool.decimals[from])} ${fromName}` : "—"}</b></div>
         <div><span>Least you receive</span><b className="mono">{q ? `${show(q.minOut, pool.decimals[to])} ${toName}` : "—"}</b></div>
         <div><span>Slippage limit</span>
@@ -384,7 +383,7 @@ function SpotTicket({ pair, wallet, send, busy }: { pair: Pair; wallet?: ReturnT
       {q && q.impactBps > 500 && <div className="why">This swap moves the pool's price by {fmt(q.impactBps / 100, 1)}%: the pool is small for this amount.</div>}
       <p className="fine">
         Real tokens, in your wallet: spot has no leverage and no liquidation. The swap goes through Turbopump's router to xDEX, X1's
-        exchange; the router takes a {Number(S.SWAP_FEE_BPS) / 100}% platform fee from what you pay in, and the pool charges its own fee on top.
+        exchange. The router takes no fee; only the pool charges its own.
       </p>
     </div>
   );
@@ -477,7 +476,7 @@ function SpotBottom({ pair, list, mine, go }: { pair: Pair; list?: S.ListedPool[
           <div className="mkt">
             <div className="kv">
               <div><span>Venue</span><b><a href="https://xdex.xyz" target="_blank" rel="noreferrer">xDEX</a>, through Turbopump's router</b></div>
-              <div><span>Platform fee</span><b>{Number(S.SWAP_FEE_BPS) / 100}% of what you pay in</b></div>
+              <div><span>Platform fee</span><b>none</b></div>
               <div><span>Pool fee</span><b>{fmt(Number(pool.feeRate) / 10_000, 2)}%, kept by the pool's liquidity</b></div>
               <div><span>Price</span><b>the pool's own: its two balances</b></div>
               <div><span>Leverage</span><b>none: real tokens</b></div>

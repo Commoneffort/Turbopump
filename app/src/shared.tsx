@@ -495,7 +495,7 @@ function PastResults({ state }: { state: C.State }) {
         <div className="row" key={i}><span>Last {x.hours < 48 ? `${fmt(x.hours, 1)} hours` : `${fmt(x.hours / 24, 1)} days`}</span><b className={x.pct >= 0 ? "up" : "down"}>{x.pct >= 0 ? "+" : ""}{fmt(x.pct, 2)}%</b></div>
       ))}
       <div className="row"><span>Worst single epoch</span><b className={worst >= 0 ? "" : "down"}>{fmt(worst, 2)}%</b></div>
-      <p className="muted small">The share price at each of the last {rows.length} rolls. It moves with the fees the vault earned and with what its traders won or lost: the vault is the other side of every trade, so this can fall as well as rise.{v.lastNav < C.PLATFORM_FREE_NAV ? " This vault is under $5,000, so the platform takes no share of its fees." : ""}</p>
+      <p className="muted small">The share price at each of the last {rows.length} rolls. It moves with the fees the vault earned and with what its traders won or lost: the vault is the other side of every trade, so this can fall as well as rise.</p>
     </section>
   );
 }

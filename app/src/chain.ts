@@ -456,8 +456,8 @@ class W {
 const ro = (pubkey: PublicKey, isSigner = false): AccountMeta => ({ pubkey, isSigner, isWritable: false });
 const rw = (pubkey: PublicKey, isSigner = false): AccountMeta => ({ pubkey, isSigner, isWritable: true });
 
-/** What opening a market costs, once, paid to the platform's treasury by whoever creates its
- *  vault (vault program `OPEN_MARKET_FEE_LAMPORTS`): 10 XNT on X1, 0.02 SOL on devnet. */
+/** What opening a market costs, once, burned (sent to the incinerator, nobody receives it) by
+ *  whoever creates its vault (vault program `OPEN_MARKET_FEE_LAMPORTS`): 10 XNT on X1, 0.02 SOL on devnet. */
 export const OPEN_MARKET_FEE = NETWORK === "x1-testnet" ? 10_000_000_000n : 20_000_000n;
 export const OPEN_MARKET_FEE_TEXT = NETWORK === "x1-testnet" ? "10 XNT" : "0.02 SOL";
 /** InitVault in operate mode. The program replaces every parameter with its canonical template;
@@ -484,7 +484,7 @@ export function initVault(payer: PublicKey, feedHex: string, frontier: bigint, m
         rw(payer, true), ro(payer, true), rw(vault), rw(market), ro(MINT),
         rw(childAddress("shares", vault)), rw(childAddress("buffer", vault)), rw(childAddress("escrow", vault)),
         rw(portfolio), ro(matcherDelegate(portfolio, vault, market)), ro(PERCOLATOR), ro(VAULT_PROGRAM), ro(TOKEN_PROGRAM_ID), ro(SystemProgram.programId),
-        rw(TREASURY), // the opening fee (`OPEN_MARKET_FEE`)
+        rw(BURN), // the opening fee (`OPEN_MARKET_FEE`), burned
       ],
       data,
     }),
@@ -1684,8 +1684,9 @@ export const topUpMargin = (v: Vault) => new TransactionInstruction({
 /** Whether `TopUpMargin` would be accepted now. */
 export const marginThin = (s: State) => s.lp.position !== 0n && (s.lp.capital + s.lp.pnl) * 10_000n < s.vault.lastNav * TOPUP_BELOW_BPS && s.buffer - s.vault.reserved - s.vault.pendingDeposit > 0n;
 
-/** A vault's loss cover: treasury money that pays back a fall of the share price below its
- *  highest, once after each roll (vault program InitCover 39 / CoverLoss 40 / WithdrawCover 41). */
+/** A vault's loss cover: money anyone may put in (it can never be taken back out) that pays back a
+ *  fall of the share price below its highest, once after each roll (vault program InitCover 39 /
+ *  CoverLoss 40; WithdrawCover 41 was removed 2026-12-05). */
 export const coverAddress = (vault: PublicKey) => childAddress("cover", vault);
 export const coverTokensAddress = (vault: PublicKey) => childAddress("cover_tokens", vault);
 export type Cover = { highPrice: bigint; coveredEpoch: bigint; totalCovered: bigint };
@@ -1700,11 +1701,6 @@ export const coverLoss = (v: Vault) => new TransactionInstruction({
   programId: VAULT_PROGRAM,
   keys: [ro(v.key), rw(coverAddress(v.key)), rw(coverTokensAddress(v.key)), rw(v.buffer), ro(v.shareMint), ro(TOKEN_PROGRAM_ID)],
   data: new W().u8(40).done(),
-});
-export const withdrawCover = (v: Vault, treasury: PublicKey, dest: PublicKey, amount: bigint) => new TransactionInstruction({
-  programId: VAULT_PROGRAM,
-  keys: [ro(treasury, true), ro(v.key), rw(coverTokensAddress(v.key)), rw(dest), ro(TOKEN_PROGRAM_ID)],
-  data: new W().u8(41).u64(amount).done(),
 });
 
 /** Sets a vault's tracked position to what its portfolio holds (after Percolator changed it
@@ -1785,8 +1781,6 @@ export const fillRequest = (executor: PublicKey, v: Vault, r: RouterRequest, laz
   ],
   data: new W().u8(6).done(),
 });
-/** A vault worth less than this at its last roll pays the platform nothing (the program's PLATFORM_FREE_NAV). */
-export const PLATFORM_FREE_NAV = 5_000_000_000n;
 
 /** What one share was worth at each of the vault's last `n` rolls, oldest first. A roll's record
  *  holds the vault's value and the shares outstanding at that moment. */
@@ -1804,12 +1798,14 @@ export async function vaultHistory(conn: Connection, v: Vault, n = 96): Promise<
   return out.reverse();
 }
 
-/** The platform's treasury: its share of harvested fees, and what expired requests leave behind. */
-export const TREASURY = new PublicKey("B9Ke1KTC8x46ZxAMTa7oU73HXEzPXt17GC7bZujxiiWV");
-/** Sends what expired requests left in a vault's book to the treasury (anyone may). */
+/** The incinerator (vault program `BURN`): the runtime destroys its lamports every block. Every
+ *  fee that is not owed to a market's own providers is burned here; there is no treasury
+ *  (removed 2026-12-05) and no key receives anything from the programs. */
+export const BURN = new PublicKey("1nc1nerator11111111111111111111111111111111");
+/** Burns what expired requests left in a vault's book (anyone may). */
 export const sweepBook = (vault: PublicKey) => new TransactionInstruction({
   programId: ROUTER,
-  keys: [rw(bookAddress(vault)), rw(TREASURY)],
+  keys: [rw(bookAddress(vault)), rw(BURN)],
   data: new W().u8(23).done(),
 });
 export const expireRequest = (caller: PublicKey, r: RouterRequest) => new TransactionInstruction({

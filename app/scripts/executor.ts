@@ -1950,13 +1950,13 @@ setInterval(() => {
       if (C.X1) busy = (await Promise.all(order.map(service))).some(Boolean) || busy;
       else for (const i of order) busy = (await service(i)) || busy;
       const books = new Map(vaults.flatMap((v, i) => (accs[2 + 2 * i] ? [[v.key.toBase58(), C.decodeBook(new Uint8Array(accs[2 + 2 * i]!.data))] as [string, C.Book]] : [])));
-      // Once an hour: what expired requests left in the books goes to the treasury.
+      // Once an hour: what expired requests left in the books is burned (to the incinerator).
       if (maintOn && Date.now() - sweptAt > 3_600_000) {
         sweptAt = Date.now();
         bookRent ||= await conn.getMinimumBalanceForRentExemption(accs[2]?.data.length ?? 0);
         for (const [i, v] of vaults.entries()) {
           const spare = (accs[2 + 2 * i]?.lamports ?? 0) - bookRent;
-          if (accs[2 + 2 * i] && spare >= SWEEP_MIN) await send(`sweep ${(spare / 1e9).toFixed(3)} ${C.X1 ? "XNT" : "SOL"} left by expired requests on ${v.feed?.symbol} to the treasury`, [C.sweepBook(v.key)]);
+          if (accs[2 + 2 * i] && spare >= SWEEP_MIN) await send(`sweep ${(spare / 1e9).toFixed(3)} ${C.X1 ? "XNT" : "SOL"} left by expired requests on ${v.feed?.symbol} (burned)`, [C.sweepBook(v.key)]);
         }
       }
       // Every 30 s, with nothing queued: pay out a vault's loss cover after its roll, and move its

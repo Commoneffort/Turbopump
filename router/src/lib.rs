@@ -573,18 +573,18 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
     }
 }
 
-/// Moves what expired requests left in a book (forfeited bonds and expiry deposits) to the
-/// platform's treasury. Anyone may call it: the destination is fixed, and the book keeps the
-/// rent it needs. The money never goes to whoever fills or expires requests, so nobody earns by
-/// letting one lapse.
+/// Burns what expired requests left in a book (forfeited bonds and expiry deposits): it goes to the
+/// incinerator, whose lamports the runtime destroys. Anyone may call it: the destination is fixed,
+/// and the book keeps the rent it needs. The money never goes to whoever fills or expires
+/// requests, or to anyone else, so nobody earns by letting one lapse.
 ///
-/// Accounts: 0 book [w], 1 treasury [w] (`percolator_vault::processor::TREASURY`).
+/// Accounts: 0 book [w], 1 incinerator [w] (`percolator_vault::processor::BURN`).
 fn sweep(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let book_ai = acc(accounts, 0)?;
-    let treasury = acc(accounts, 1)?;
+    let burn = acc(accounts, 1)?;
     writable(book_ai)?;
-    writable(treasury)?;
-    key_is(treasury, &percolator_vault::processor::TREASURY)?;
+    writable(burn)?;
+    key_is(burn, &percolator_vault::processor::BURN)?;
     let _: Book = load_book(book_ai, program_id)?;
     let keep = Rent::get()?.minimum_balance(book_ai.data_len());
     let spare = book_ai.lamports().saturating_sub(keep);
@@ -592,7 +592,7 @@ fn sweep(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(RouterError::InvalidInstruction.into());
     }
     **book_ai.try_borrow_mut_lamports()? -= spare;
-    **treasury.try_borrow_mut_lamports()? = treasury.lamports().checked_add(spare).ok_or(RouterError::Overflow)?;
+    **burn.try_borrow_mut_lamports()? = burn.lamports().checked_add(spare).ok_or(RouterError::Overflow)?;
     Ok(())
 }
 

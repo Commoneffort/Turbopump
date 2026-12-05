@@ -11,10 +11,10 @@
 //
 // Checked, and written to deploy/logs/<network>-swap-bots.jsonl (a failed check prints CHECK FAILED):
 //   - a swap pays exactly its amount in, and delivers at least the least it accepted;
-//   - the router's fee is exactly SWAP_FEE_BPS of the amount in, rounded up;
+//   - the router takes no fee (the log shows the whole amount in going to xDEX);
 //   - the amount received equals the quote when nobody else traded the pool in between (recorded);
 //   - a swap into margin raises the account's capital by exactly what was deposited;
-//   - asking for more than the pool gives, or paying the fee anywhere but the treasury, is refused
+//   - asking for more than the pool gives, or swapping through a program that is not xDEX, is refused
 //     (simulated only, so it costs nothing).
 // Run: NETWORK=x1-testnet|devnet npx tsx scripts/swap-bots.ts run
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
@@ -152,11 +152,10 @@ async function swap(bot: string, kp: Keypair, p: S.Pool, from: 0 | 1, amountIn: 
   if (!r.sig) { note({ type: "swap", bot, pool: p.key.toBase58(), from, amountIn, ok: false, err: r.err }); return undefined; }
   const t = await conn.getTransaction(r.sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }).catch(() => null);
   const line = (t?.meta?.logMessages ?? []).find(l => l.includes("swap: ")) ?? "";
-  const m = line.match(/swap: (\d+) in, fee (\d+), (\d+) out/);
+  const m = line.match(/swap: (\d+) in, (\d+) out/);
   if (!m) { note({ type: "swap", bot, sig: r.sig, ok: true, unread: true }); return undefined; }
-  const [paid, fee, out] = [BigInt(m[1]), BigInt(m[2]), BigInt(m[3])];
+  const [paid, out] = [BigInt(m[1]), BigInt(m[2])];
   check(paid === amountIn, "a swap pays exactly its amount in", { bot, sig: r.sig, paid, amountIn });
-  check(fee === S.swapFee(amountIn), "the platform fee is SWAP_FEE_BPS of the amount in", { bot, sig: r.sig, fee, want: S.swapFee(amountIn) });
   check(out >= q.minOut, "a swap delivers at least the least it accepted", { bot, sig: r.sig, out, minOut: q.minOut });
   if (!fromNative) {
     const inAfter = await balanceOf(kp.publicKey, p.mints[from], p.programs[from]);
@@ -260,11 +259,11 @@ async function refusals(p: S.Pool) {
   const greedy = S.swapInstructions(me, p, c, { ...q, minOut: q.out + q.out / 100n + 1n });
   const code = await simulateCode(RANDOM, greedy);
   if (code !== "rpc") check(code === "0x1775" || code === "0x571b", "a swap asking for more than the pool gives is refused", { code });
-  const wrongFee = S.swapInstructions(me, p, c, q);
-  const ix = wrongFee[wrongFee.length - 2]; // the router's Swap (the last one closes wrapped coin)
-  ix.keys[1] = { ...ix.keys[1], pubkey: getAssociatedTokenAddressSync(p.mints[c], me, true, p.programs[c]) };
-  const code2 = await simulateCode(RANDOM, wrongFee);
-  if (code2 !== "rpc") check(code2 === "0x5701", "a swap paying its fee anywhere but the treasury is refused", { code: code2 });
+  const wrongVenue = S.swapInstructions(me, p, c, q);
+  const ix = wrongVenue[wrongVenue.length - 2]; // the router's Swap (the last one closes wrapped coin)
+  ix.keys[1] = { ...ix.keys[1], pubkey: TOKEN_PROGRAM_ID }; // another program where xDEX goes
+  const code2 = await simulateCode(RANDOM, wrongVenue);
+  if (code2 !== "rpc") check(code2 === "0x5701", "a swap through a program that is not xDEX is refused", { code: code2 });
 }
 
 async function run() {

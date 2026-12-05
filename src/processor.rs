@@ -90,38 +90,18 @@ pub const UNCAPPED: u128 = (i128::MAX as u128) / 4;
 /// style). It carries no powers: the opener can only claim what has accrued.
 pub const OPENER_FEE_BPS: u64 = 500;
 
-/// Share of a canonical market's harvested fees paid to the platform's treasury: a fifth of what
-/// traders pay (the other half of a harvest is the vault's own fees coming back). It pays for
-/// what no trade pays for: price updates, re-valuations, liquidations, the service itself.
-pub const PROTOCOL_FEE_BPS: u64 = 1_000;
-/// A vault worth less than this (collateral units: 5,000 with six decimals) pays the platform
-/// nothing, so a new market's first providers keep everything it earns.
-pub const PLATFORM_FREE_NAV: u64 = 5_000_000_000;
-
-/// Where the platform's share goes: any token account of the collateral mint this key owns.
-/// Harvesting is open to anyone and pays it on the spot, so the key signs nothing here.
-pub const TREASURY: Pubkey = solana_program::pubkey!("B9Ke1KTC8x46ZxAMTa7oU73HXEzPXt17GC7bZujxiiWV");
-/// What opening a market costs, once, in the chain's coin, paid to `TREASURY` by whoever
-/// creates its vault: 10 XNT on X1, 0.02 SOL elsewhere (test wallets hold little). A market
-/// that was retired and is opened again is a new opening.
+/// Where every fee that is not owed to the market's own providers goes: the incinerator, whose
+/// lamports the runtime destroys at the end of each block. There is no treasury and no platform
+/// share (removed 2026-12-05): no key receives anything from this program.
+pub const BURN: Pubkey = solana_program::pubkey!("1nc1nerator11111111111111111111111111111111");
+/// What opening a market costs, once, in the chain's coin, burned (sent to `BURN`) by whoever
+/// creates its vault: 10 XNT on X1, 0.02 SOL elsewhere (test wallets hold little). It only makes
+/// opening markets cost something; nobody receives it. A market that was retired and is opened
+/// again is a new opening.
 #[cfg(not(feature = "x1"))]
 pub const OPEN_MARKET_FEE_LAMPORTS: u64 = 20_000_000;
 #[cfg(feature = "x1")]
 pub const OPEN_MARKET_FEE_LAMPORTS: u64 = 10_000_000_000;
-
-/// The platform's cut of `amount` of harvested fees for vault `v`.
-///
-/// Nothing while the vault is small: its providers keep the platform's part until the vault was
-/// worth `PLATFORM_FREE_NAV` at its last roll. (The roll prices deposits with the value of the
-/// roll before, and a harvest pays with the value of the last roll; across the one roll where a
-/// vault passes the line, the two can differ by this cut of one epoch's fees.)
-pub fn protocol_cut(v: &VaultState, amount: u64) -> u64 {
-    if v.vault_kind == KIND_CANONICAL && v.last_nav >= PLATFORM_FREE_NAV {
-        ((amount as u128 * PROTOCOL_FEE_BPS as u128) / 10_000) as u64
-    } else {
-        0
-    }
-}
 
 /// The opener's cut of `amount` of harvested fees for vault `v`.
 pub fn opener_cut(v: &VaultState, amount: u64) -> u64 {
@@ -193,7 +173,8 @@ pub const TAG_SET_TRADE_FEE: u8 = 37;
 pub const TAG_TOP_UP_MARGIN: u8 = 38;
 pub const TAG_INIT_COVER: u8 = 39;
 pub const TAG_COVER_LOSS: u8 = 40;
-pub const TAG_WITHDRAW_COVER: u8 = 41;
+// Tag 41 (WithdrawCover: the treasury taking money back out of a cover) was removed 2026-12-05:
+// what is put in a cover now stays there for the vault's providers.
 pub const TAG_PUSH_FUNDING: u8 = 42;
 pub const TAG_SET_FUNDING_CAP: u8 = 43;
 /// Makers (`maker`): register a portfolio as a maker; the router arms one signed quote.
@@ -655,7 +636,6 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             no_args(rest)?;
             cover_loss(program_id, accounts)
         }
-        TAG_WITHDRAW_COVER => withdraw_cover(program_id, accounts, arg_u64(rest)?),
         TAG_PUSH_FUNDING => {
             if rest.len() != 8 {
                 return Err(VaultError::InvalidInstruction.into());
@@ -680,8 +660,8 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
 /// Accounts: 0 payer [s,w], 1 creator [s], 2 vault [w], 3 market [w], 4 collateral mint,
 /// 5 share mint [w], 6 buffer [w], 7 share escrow [w], 8 LP portfolio [w], 9 matcher delegate,
 /// 10 Percolator program, 11 this program, 12 token program, 13 system program, and for a
-/// market's own vault (operate mode) 14 the platform treasury [w]: the payer pays it
-/// `OPEN_MARKET_FEE_LAMPORTS`.
+/// market's own vault (operate mode) 14 the incinerator `BURN` [w]: the payer burns
+/// `OPEN_MARKET_FEE_LAMPORTS` into it.
 fn init_vault(program_id: &Pubkey, accounts: &[AccountInfo], p: InitParams) -> ProgramResult {
     // Operate mode is canonical: one vault per (market, feed), on the fixed template. The caller
     // only chooses the feed (and how much listing fee it will pay).
@@ -735,12 +715,12 @@ fn init_vault(program_id: &Pubkey, accounts: &[AccountInfo], p: InitParams) -> P
 
     let kind = if p.mode == MODE_OPERATE { KIND_CANONICAL } else { KIND_LEGACY };
     if kind == KIND_CANONICAL {
-        let treasury = acc(accounts, 14)?;
-        writable(treasury)?;
-        key_is(treasury, &TREASURY)?;
+        let burn = acc(accounts, 14)?;
+        writable(burn)?;
+        key_is(burn, &BURN)?;
         invoke(
-            &system_instruction::transfer(payer.key, treasury.key, OPEN_MARKET_FEE_LAMPORTS),
-            &[payer.clone(), treasury.clone(), system.clone()],
+            &system_instruction::transfer(payer.key, burn.key, OPEN_MARKET_FEE_LAMPORTS),
+            &[payer.clone(), burn.clone(), system.clone()],
         )?;
     }
     let (vault_key, vault_bump) = if kind == KIND_CANONICAL {
@@ -1226,7 +1206,7 @@ fn roll_epoch(program_id: &Pubkey, accounts: &[AccountInfo], frontier: u64) -> P
     // belong to the pool.
     let pending_fees = if v.mode == MODE_OPERATE {
         let excess = insurance_excess(market, &v)?;
-        excess - opener_cut(&v, excess) - protocol_cut(&v, excess)
+        excess - opener_cut(&v, excess)
     } else {
         0
     };
@@ -2332,8 +2312,8 @@ fn retire_market(
 /// empty) the floor no longer applies: nothing is left for it to protect.
 ///
 /// Accounts: 0 vault [w], 1 market [w], 2 buffer [w], 3 Percolator collateral vault [w],
-/// 4 Percolator vault authority, 5 token program, 6 Percolator program, 7 a collateral token
-/// account owned by `TREASURY` [w] (canonical vaults: the platform's share is paid into it).
+/// 4 Percolator vault authority, 5 token program, 6 Percolator program. (An 8th account, once
+/// the treasury's, is ignored if passed: every harvested fee stays with the vault.)
 /// Data: the asset's authority epoch (checked by Percolator), the most to move.
 fn harvest_fees(
     program_id: &Pubkey,
@@ -2407,23 +2387,7 @@ fn harvest_fees(
     v.opener_fees_owed = add(v.opener_fees_owed, cut)?;
     v.opener_fees_total = v.opener_fees_total.saturating_add(cut);
     v.reserved_assets = add(v.reserved_assets, cut)?;
-    state::store_vault(vault_ai, &v)?;
-    // The platform's cut leaves at once, to an account only the treasury key controls.
-    let platform = protocol_cut(&v, received);
-    if platform == 0 {
-        return Ok(());
-    }
-    let treasury = acc(accounts, 7)?;
-    writable(treasury)?;
-    let t = token_account(treasury)?;
-    if t.owner != TREASURY || t.mint != v.collateral_mint || t.state != AccountState::Initialized {
-        return Err(VaultError::BadAccount.into());
-    }
-    invoke_signed(
-        &spl_token::instruction::transfer(&spl_token::ID, buffer.key, treasury.key, vault_ai.key, &[], platform)?,
-        &[buffer.clone(), treasury.clone(), vault_ai.clone(), token.clone()],
-        &[vault_seeds!(v, bump)],
-    )
+    state::store_vault(vault_ai, &v)
 }
 
 /// First slot at which `Unwind` is accepted for a vault that has to get flat: `UNWIND_GRACE_EPOCHS`
@@ -2586,9 +2550,9 @@ fn share_price(v: &VaultState, supply: u64) -> u128 {
 }
 
 /// Creates a vault's loss cover: an account recording the highest share price seen, and a token
-/// account the vault owns that anyone may fund with collateral (a plain token transfer). The
-/// platform's treasury puts money there so that the first providers of a market do not bear its
-/// first losses. Anyone can create it, once per vault.
+/// account the vault owns that anyone may fund with collateral (a plain token transfer), so that
+/// the first providers of a market do not bear its first losses. What goes in never comes back
+/// out except to the vault's providers. Anyone can create it, once per vault.
 ///
 /// Accounts: 0 payer [s, w], 1 vault, 2 cover [w], 3 cover tokens [w], 4 collateral mint,
 /// 5 share mint, 6 token program, 7 system program.
@@ -2690,30 +2654,3 @@ fn cover_loss(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
-/// The treasury takes money back out of a vault's cover.
-/// Accounts: 0 treasury [s], 1 vault, 2 cover tokens [w], 3 destination [w], 4 token program.
-/// Data: amount.
-fn withdraw_cover(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> ProgramResult {
-    let treasury = acc(accounts, 0)?;
-    let vault_ai = acc(accounts, 1)?;
-    let tokens = acc(accounts, 2)?;
-    let dest = acc(accounts, 3)?;
-    let token = acc(accounts, 4)?;
-    signer(treasury)?;
-    key_is(treasury, &TREASURY)?;
-    writable(tokens)?;
-    writable(dest)?;
-    key_is(token, &spl_token::ID)?;
-    let v = state::load_vault(vault_ai, program_id)?;
-    let vault_key = *vault_ai.key;
-    check_vault_token_account(tokens, &child_address(program_id, SEED_COVER_TOKENS, &vault_key).0, &v.collateral_mint, &vault_key)?;
-    if amount == 0 {
-        return Err(VaultError::ZeroAmount.into());
-    }
-    let bump = v.vault_bump;
-    invoke_signed(
-        &spl_token::instruction::transfer(&spl_token::ID, tokens.key, dest.key, &vault_key, &[], amount)?,
-        &[tokens.clone(), dest.clone(), vault_ai.clone(), token.clone()],
-        &[vault_seeds!(v, bump)],
-    )
-}

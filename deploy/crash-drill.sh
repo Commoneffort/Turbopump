@@ -80,14 +80,6 @@ echo '{}' > "$D/manifest.json"
 say "== market"
 deploy/x1-tool setup-market
 deploy/x1-tool accept-governance
-MINT=$(python3 -c "import json;print(json.load(open('$D/manifest.json'))['collateral_mint'])")
-spl-token create-account "$MINT" --owner B9Ke1KTC8x46ZxAMTa7oU73HXEzPXt17GC7bZujxiiWV --fee-payer "$KEY" -u $RPC >/dev/null
-ACC=$(spl-token address --token "$MINT" --owner B9Ke1KTC8x46ZxAMTa7oU73HXEzPXt17GC7bZujxiiWV --verbose -u $RPC | awk '/Associated token address/ {print $NF}')
-python3 - "$D/manifest.json" "$ACC" <<'PY'
-import json, sys
-m = json.load(open(sys.argv[1])); m["treasury_collateral"] = sys.argv[2]
-json.dump(m, open(sys.argv[1], "w"), indent=2)
-PY
 export MANIFEST_JSON="$(cat "$D/manifest.json")"
 
 say "== price service (fake: primary :18090, backup :18091), executor, keeper"
