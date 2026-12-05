@@ -10,6 +10,7 @@
 pub mod client;
 pub mod error;
 pub mod feeds;
+pub mod lean;
 pub mod maker;
 pub mod math;
 pub mod matcher;

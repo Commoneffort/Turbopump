@@ -1,0 +1,23 @@
+[package]
+name = "lean-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# End-to-end tests against the real percolator-lean v2 binary (sBPF v3), which needs a newer SVM
+# than the main crate's Solana 1.18 test stack. Run: cargo +1.97.1 test (see tests/common.rs).
+[dependencies]
+
+[dev-dependencies]
+solana_program = { package = "lean-solana-shim", path = "shim" }
+litesvm = "0.18.2"
+solana-account = "4"
+solana-address = "~2.7.0"
+solana-clock = "3"
+solana-instruction = "3"
+solana-keypair = "3"
+solana-message = "4"
+solana-signer = "3"
+solana-transaction = "4"
+
+[workspace]
