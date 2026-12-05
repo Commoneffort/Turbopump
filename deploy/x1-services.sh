@@ -34,11 +34,24 @@ case "$1" in
     if [ -z "$NO_WITNESS" ] && ! running price-witness-source; then
       (cd app && PORT=8092 EXCHANGES=bitstamp,gemini,bitfinex,mexc SYMBOLS=${PRICE_SYMBOLS:-BTC,ETH,SOL} setsid sh -c 'echo $$ > ../deploy/logs/price-witness-source.pid; while :; do npx tsx scripts/price-service.ts; echo "$(date -u +%T) restart: price-witness-source exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/price-witness-source.log 2>&1 < /dev/null &)
     fi
-    # The second price reporter (scripts/reporter-node.ts, reporter slot 1): its own key and price
-    # source; the router's median needs it for a quorum. Better run on another machine (set
-    # NO_WITNESS=1 here then).
+    # Three more price sources for reporter seats 2-4 (the 2026-12-05 five-reporter test): each a
+    # different mix of exchanges (only nine are supported, so they overlap with 8091/8092).
+    if [ -z "$NO_WITNESS" ]; then
+      for P in "8093 coinbase,bitstamp,okx" "8094 kraken,gemini,bybit" "8095 kucoin,bitfinex,mexc"; do
+        SP=${P%% *}; SX=${P#* }
+        if ! running price-src-$SP; then
+          (cd app && PORT=$SP EXCHANGES=$SX SYMBOLS=${PRICE_SYMBOLS:-BTC,ETH,SOL} setsid sh -c "echo \$\$ > ../deploy/logs/price-src-$SP.pid; while :; do npx tsx scripts/price-service.ts; echo \"\$(date -u +%T) restart: price-src-$SP exited, starting it again in 5 s\"; sleep 5; done" >> ../deploy/logs/price-src-$SP.log 2>&1 < /dev/null &)
+        fi
+      done
+    fi
+    # Price reporters for seats 1-4 (scripts/reporter-node.ts), each key with its own price source,
+    # in one process: from one server the public RPC's send limit cannot carry one process per key
+    # posting every slot. Seat 0 is the executor. Outside operators run their own node elsewhere.
     if [ -z "$NO_WITNESS" ] && ! running x1-witness; then
-      (cd app && NETWORK=x1-testnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/x1-witness.pid; while :; do npx tsx scripts/reporter-node.ts; echo "$(date -u +%T) restart: x1-witness exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-witness.log 2>&1 < /dev/null &)
+      (cd app && NETWORK=x1-testnet RPC=$RPC REPORTER_SYMBOLS=${PRICE_SYMBOLS:-BTC,ETH,SOL} REPORTER_EVERY_MS=${REPORTER_EVERY_MS:-800} \
+        REPORTER_KEYS=../keys/witness-keypair.json,../keys/reporter-seat2.json,../keys/reporter-seat3.json,../keys/reporter-seat4.json \
+        REPORTER_PRICES=http://127.0.0.1:8092,http://127.0.0.1:8093,http://127.0.0.1:8094,http://127.0.0.1:8095 \
+        setsid sh -c 'echo $$ > ../deploy/logs/x1-witness.pid; while :; do npx tsx scripts/reporter-node.ts; echo "$(date -u +%T) restart: x1-witness exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-witness.log 2>&1 < /dev/null &)
     fi
     # Telegram alerts for traders (scripts/alerts-bot.ts: /watch <wallet>; reads only, no keys).
     if ! running x1-alerts; then
@@ -103,13 +116,13 @@ case "$1" in
     "$0" status
     ;;
   stop)
-    for s in x1-rpc-relay price-service price-witness-source x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
+    for s in x1-rpc-relay price-service price-witness-source price-src-8093 price-src-8094 price-src-8095 x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
       if running $s; then kill -- "-$(cat deploy/logs/$s.pid)"; echo "$s stopped"; fi
       rm -f deploy/logs/$s.pid
     done
     ;;
   status)
-    for s in x1-rpc-relay price-service price-witness-source x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
+    for s in x1-rpc-relay price-service price-witness-source price-src-8093 price-src-8094 price-src-8095 x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
       if running $s; then echo "$s running (process group $(cat deploy/logs/$s.pid))"; else echo "$s not running"; fi
     done
     ;;

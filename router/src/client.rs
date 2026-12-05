@@ -221,6 +221,8 @@ pub fn aggregate_price(payer: &Pubkey, feed: &[u8; 32], seats: &[u8]) -> Instruc
     for &i in seats {
         accounts.push(ro(percolator_vault::reporter::submission_address(feed, i).0));
     }
+    // The tally: credits the agreeing reporters for pay.
+    accounts.push(w(percolator_vault::reporter::tally_address(feed).0));
     Instruction { program_id: crate::id(), accounts, data }
 }
 

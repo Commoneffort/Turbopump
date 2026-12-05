@@ -406,7 +406,8 @@ fn a_price_needs_a_quorum_of_fresh_agreeing_reporters() {
     let payer = w.reporter_kp(0);
     let seats = w.reporter_set().seats();
     let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED, &seats);
-    ix.accounts.pop();
+    // (The last account is the optional tally; the one before it, the last reporter's price.)
+    ix.accounts.remove(ix.accounts.len() - 2);
     assert!(w.send(vec![ix], &[&payer]).is_err(), "a reporter left out");
     let seats = w.reporter_set().seats();
     let mut ix = rclient::aggregate_price(&payer.pubkey(), &FEED, &seats);

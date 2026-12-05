@@ -94,7 +94,7 @@ Remaining human-key control points (the decentralization targets), worst first:
 
    | Was paid to the treasury | Now |
    |---|---|
-   | 10% of harvested fees (`protocol_cut`, vault) | stays in the vault: depositors 95%, opener 5% |
+   | 10% of harvested fees (`protocol_cut`, vault) | no key: up to 10% to the market's work pool (reporters, keepers; self-capped at 200 USDC), the rest to depositors; opener 5% |
    | 10 XNT market-opening fee (vault `InitVault`) | burned (incinerator) |
    | name 1 / copy 10 / badge picture 10 / featured 1 XNT (router social) | burned |
    | forfeited request bonds (router `Sweep`) | burned |
@@ -293,8 +293,9 @@ Deploy step (both networks): after the router upgrade, run
 ## 8. Fee and treasury decisions (2026-12-05)
 
 - **The treasury is eliminated.** No key receives any fee (commit `d1610343`):
-  - The 10% platform share of vault fees **stays in the vault**: depositors get 95%, the market
-    opener 5%. Nothing is "harvested" to anyone else.
+  - The 10% platform share of vault fees **stays in the market**: it now fills the market's work
+    pool (section 9), which pays reporters and keepers and caps itself; depositors get the rest
+    (85-95%), the opener 5%. No key receives any of it.
   - Market-opening fee, name / copy / badge / featured fees, and forfeited request bonds are
     **burned** (sent to the incinerator, emptied by X1 every block).
   - The 0.2% swap fee is removed.
@@ -303,3 +304,46 @@ Deploy step (both networks): after the router upgrade, run
   first-month fee refund, with their payout scripts.
 - **Gas sponsoring stays.** It is not a control point: the sponsor pays fees for others, and on
   mainnet that is ledger debt repaid at withdrawal (see the mainnet-drain rule).
+
+## 9. The work pool (built 2026-12-05)
+
+Decided by the user: up to 10% of fees pays the people who keep a market running, and the share
+adjusts itself (nobody, team included, sets it). Built in `src/processor/workpool.rs` (vault) and
+the router's tally (`credit_tally`):
+
+- **Funding:** each `HarvestFees` puts up to 10% into the vault's pool (`OpenWorkPool`, tag 47,
+  anyone opens it), but only until the pool holds 200 USDC. Beyond that the depositors keep it.
+  Example: a quiet market harvesting 50 USDC gives 5 USDC (10%); a busy one harvesting 100,000 USDC
+  tops the pool up by at most 200 USDC (0.2%). The pool's money stays in the vault's buffer, set
+  aside like the opener's cut (outside the vault's value), and leaves only as pay.
+- **Reporters:** `AggregatePrice` credits each reporter whose price agreed with the median in the
+  feed's tally (`["tally", feed]`), at most once per 150 slots (about a minute), so calling it more
+  often earns nothing. `PayReporters` (tag 48, anyone; the keeper sends it hourly) pays 0.002 USDC
+  per credit to each seat holder's collateral account, pro rata if the pool is short; what a short
+  pool cannot pay is not owed later. A new seat holder starts from 0. Each market on a feed pays from
+  its own pool.
+- **Keepers:** `ClaimKeeperPay` (tag 49), in the same transaction right after the work, pays 0.02 USDC
+  for the roll of a flat vault (once per epoch), a margin top-up or a cover payment; at most 8 an
+  epoch. Fills, liquidations, trigger orders, expiries and settlements with a position are already
+  paid by the trader's bond (unchanged).
+- The rates and cap are constants (testnet starting values): changing them is a program upgrade,
+  so they freeze at the key burn. Revisit them from real testnet costs before mainnet.
+
+## 10. Five-reporter test on X1 testnet (prepared 2026-12-05, waiting for funds)
+
+- X1 deployment build starts the reporter set with 5 seats, quorum 3: seat 0 the executor
+  (`9Khh…`), seat 1 `DQA2…` (old witness), seats 2-4 new keys `keys/reporter-seat{2,3,4}.json`
+  (`ARa4…`, `5TCb…`, `Quuq…`). Each reads its own price source: executor jack0 + 8091, seat 1 8092,
+  seats 2-4 ports 8093/8094/8095 (coinbase+bitstamp+okx, kraken+gemini+bybit,
+  kucoin+bitfinex+mexc: only nine exchanges are supported, so they overlap partly).
+- **One-server limit:** the public RPC allows ~40 sends per 5 s per IP for the whole server. Seats
+  1-4 therefore run in one process (`reporter-node.ts` with `REPORTER_KEYS`), two keys per
+  transaction, every 0.8 s (~2.5 tx/s). This tests the median, quorum, tally and pay; it does not
+  test independent operators (each would have its own machine and RPC, where this limit does not
+  bind). Watch whether quorum misses delay fills (FRESH_SLOTS = 2 is tight at 0.8 s).
+- Deploy order: fund deployer (`AGrJS23h…`, ~3 XNT for the upgrade buffer + running costs) and seat
+  keys (rent for their price accounts, ~0.05 XNT each); upgrade vault + router (devnet,x1 build;
+  router grew to ~548 KB, extend the program account if needed); `scripts/reporters.ts init`;
+  restart services (`deploy/x1-services.sh stop && start`); `OpenWorkPool` per vault happens in the
+  keeper before its first harvest.
+- Mainnet starts from its own list with outside operators, not these five team keys.

@@ -6,6 +6,7 @@ import { Ed25519Program, AddressLookupTableAccount, Transaction,
   ComputeBudgetProgram,
   Connection,
   PublicKey,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
   SystemProgram,
   TransactionInstruction,
   TransactionMessage,
@@ -1636,10 +1637,12 @@ export const REPORT_FALLBACK_SECS = R.fallback_secs;
 export const reporterSetAddress = () => rpda(Buffer.from("reporter_set"));
 export type ReporterSet = { keys: PublicKey[]; quorum: number; version: bigint; seated: bigint[]; onChain: boolean };
 const START_SET: ReporterSet = {
-  keys: ["9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk", "DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ"]
-    .map(k => new PublicKey(k)).concat(Array(6).fill(PublicKey.default)),
-  quorum: X1 ? 2 : 1, version: 0n, seated: Array(8).fill(0n), onChain: false,
+  keys: ["9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk", "DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ",
+    ...(X1 ? ["ARa4WwYdVf5QZwqji4A3NV1jruYL8aaLYsrNWt2T6YfY", "5TCbhBPcANKJ87UXMJ3Em5MGG3t3xHxQeRr4F9tLVqpx", "QuuQtnf7qjZawq8voLgX2UQArxaTU2pLF9qNQ7iyKsa"] : [])]
+    .map(k => new PublicKey(k)),
+  quorum: X1 ? 3 : 1, version: 0n, seated: Array(8).fill(0n), onChain: false,
 };
+while (START_SET.keys.length < 8) START_SET.keys.push(PublicKey.default);
 let reporterSetNow: ReporterSet = START_SET;
 let reporterSetAt = 0;
 /** ReporterSet account: magic 8, keys 8x32, seated 8xu64, version u64, quorum u8, bump u8. */
@@ -1679,10 +1682,21 @@ export const postPrice = (reporter: PublicKey, feedHex: string, priceE6: bigint,
     data: Buffer.concat([new W().u8(11).done(), Buffer.from(feedHex, "hex"), new W().u64(priceE6).u64(BigInt(publish)).u64(BigInt(prev)).done()]),
   });
 };
+/** A feed's tally (router): how often each seat's price was in an accepted median, at most once a minute. */
+export const tallyAddress = (feedHex: string) => rpda(Buffer.from("tally"), Buffer.from(feedHex, "hex"));
+/** Tally: magic 8, feed 32, last credit slot 8, keys 8x32 (from 48), counts 8xu64 (from 304). */
+export function decodeTally(d: Uint8Array) {
+  return {
+    lastCreditSlot: Number(u64(d, 40)),
+    keys: Array.from({ length: 8 }, (_, i) => new PublicKey(d.slice(48 + 32 * i, 80 + 32 * i))),
+    counts: Array.from({ length: 8 }, (_, i) => u64(d, 304 + 8 * i)),
+  };
+}
 /** Sets a feed's report to the median of its reporters' fresh prices (router `AggregatePrice`). */
 export const aggregatePrice = (payer: PublicKey, feedHex: string) => new TransactionInstruction({
   programId: ROUTER,
-  keys: [rw(payer, true), rw(reportAddress(feedHex)), ro(SystemProgram.programId), ro(reporterSetAddress()), ...reporterSlots().map(i => ro(submissionAddress(feedHex, i)))],
+  // (Last, the feed's tally: credits the agreeing reporters for pay from the vaults' work pools.)
+  keys: [rw(payer, true), rw(reportAddress(feedHex)), ro(SystemProgram.programId), ro(reporterSetAddress()), ...reporterSlots().map(i => ro(submissionAddress(feedHex, i))), rw(tallyAddress(feedHex))],
   data: Buffer.concat([new W().u8(45).done(), Buffer.from(feedHex, "hex")]),
 });
 /** Reporter-set governance (router tags 46-51). Kinds: 1 seat a key, 2 remove a seat, 3 set the quorum. */
@@ -1775,6 +1789,17 @@ export const initCover = (v: Vault, payer: PublicKey) => new TransactionInstruct
   programId: VAULT_PROGRAM,
   keys: [rw(payer, true), ro(v.key), rw(coverAddress(v.key)), rw(coverTokensAddress(v.key)), ro(MINT), ro(v.shareMint), ro(TOKEN_PROGRAM_ID), ro(SystemProgram.programId)],
   data: new W().u8(39).done(),
+});
+/** A vault's work pool (vault program `workpool`): up to 10% of its harvested fees, until it holds
+ *  200 USDC, paying its reporters (per tally credit) and keepers (per roll, top-up or cover). */
+export const workPoolAddress = (vault: PublicKey) => childAddress("work_pool", vault);
+/** WorkPool: magic 8, vault 32, balance u64 (at 40), total in, total paid, ... */
+export const decodePoolBalance = (d: Uint8Array) => u64(d, 40);
+/** Keeper pay for the vault work just before it in the same transaction (vault ClaimKeeperPay 49). */
+export const claimKeeperPay = (v: Vault, dest: PublicKey) => new TransactionInstruction({
+  programId: VAULT_PROGRAM,
+  keys: [rw(v.key), rw(workPoolAddress(v.key)), rw(v.buffer), rw(dest), ro(TOKEN_PROGRAM_ID), ro(SYSVAR_INSTRUCTIONS_PUBKEY)],
+  data: new W().u8(49).done(),
 });
 export const coverLoss = (v: Vault) => new TransactionInstruction({
   programId: VAULT_PROGRAM,

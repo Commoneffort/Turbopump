@@ -183,6 +183,10 @@ pub const TAG_ARM_QUOTE: u8 = 45;
 /// One-shot: a governed market moves to Percolator's current account layout (see
 /// `migrate_market_layout`).
 pub const TAG_MIGRATE_MARKET_LAYOUT: u8 = 46;
+/// The work pool (`workpool`): open it (anyone), pay the reporters (anyone), claim keeper pay.
+pub const TAG_OPEN_WORK_POOL: u8 = 47;
+pub const TAG_PAY_REPORTERS: u8 = 48;
+pub const TAG_CLAIM_KEEPER_PAY: u8 = 49;
 
 /// The bound on every funding rate of a governed market (e9 per slot); 0 on a market means no
 /// funding at all, and `SetFundingCap` sets a governed market's cap to this.
@@ -646,6 +650,9 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             no_args(rest)?;
             set_funding_cap(program_id, accounts)
         }
+        TAG_OPEN_WORK_POOL => workpool::open_pool(program_id, accounts),
+        TAG_PAY_REPORTERS => workpool::pay_reporters(program_id, accounts),
+        TAG_CLAIM_KEEPER_PAY => workpool::claim_keeper_pay(program_id, accounts),
         TAG_MIGRATE_MARKET_LAYOUT => {
             no_args(rest)?;
             migrate_market_layout(program_id, accounts)
@@ -2312,8 +2319,9 @@ fn retire_market(
 /// empty) the floor no longer applies: nothing is left for it to protect.
 ///
 /// Accounts: 0 vault [w], 1 market [w], 2 buffer [w], 3 Percolator collateral vault [w],
-/// 4 Percolator vault authority, 5 token program, 6 Percolator program. (An 8th account, once
-/// the treasury's, is ignored if passed: every harvested fee stays with the vault.)
+/// 4 Percolator vault authority, 5 token program, 6 Percolator program, 7 the vault's work pool [w]
+/// (`workpool`: takes up to 10% of what is harvested, until it is full; the rest stays with the
+/// depositors, less the opener's cut).
 /// Data: the asset's authority epoch (checked by Percolator), the most to move.
 fn harvest_fees(
     program_id: &Pubkey,
@@ -2387,6 +2395,8 @@ fn harvest_fees(
     v.opener_fees_owed = add(v.opener_fees_owed, cut)?;
     v.opener_fees_total = v.opener_fees_total.saturating_add(cut);
     v.reserved_assets = add(v.reserved_assets, cut)?;
+    // The work pool's part (up to 10%, until the pool is full): set aside the same way.
+    workpool::credit_harvest(program_id, acc(accounts, 7)?, vault_ai.key, &mut v, received)?;
     state::store_vault(vault_ai, &v)
 }
 
@@ -2654,3 +2664,6 @@ fn cover_loss(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
+
+#[path = "processor/workpool.rs"]
+pub mod workpool;

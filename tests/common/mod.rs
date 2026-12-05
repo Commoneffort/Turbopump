@@ -148,10 +148,39 @@ impl World {
                 AccountMeta::new_readonly(self.env.vault_authority, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(perc::PERCOLATOR_PROGRAM_ID, false),
+                AccountMeta::new(self.work_pool(), false),
             ],
             data,
         };
         self.send(vec![ix], &[])
+    }
+
+    /// The vault's work pool, opened on first use.
+    pub fn work_pool(&mut self) -> Pubkey {
+        let key = processor::workpool::pool_address(&pid(), &self.vault).0;
+        if self.env.svm.get_account(&key).map_or(true, |a| a.data.is_empty()) {
+            let payer = Keypair::new();
+            self.env.svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+            let ix = Instruction {
+                program_id: pid(),
+                accounts: vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new_readonly(self.vault, false),
+                    AccountMeta::new(key, false),
+                    AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                    AccountMeta::new_readonly(percolator_vault::reporter::tally_address(&FEED).0, false),
+                ],
+                data: vec![processor::TAG_OPEN_WORK_POOL],
+            };
+            self.send(vec![ix], &[&payer]).expect("open work pool");
+        }
+        key
+    }
+
+    /// The work pool's state.
+    pub fn pool_state(&self) -> processor::workpool::WorkPool {
+        let key = processor::workpool::pool_address(&pid(), &self.vault).0;
+        bytemuck::pod_read_unaligned(&self.env.svm.get_account(&key).unwrap().data)
     }
 }
 

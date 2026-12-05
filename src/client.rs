@@ -260,8 +260,54 @@ pub fn harvest_fees(k: &VaultKeys, authority_epoch: u64, max_amount: u64) -> Ins
             ro(k.percolator_vault_authority),
             ro(spl_token::ID),
             ro(perc::PERCOLATOR_PROGRAM_ID),
+            w(processor::workpool::pool_address(&k.program, &k.vault).0),
         ],
         data,
+    }
+}
+
+/// Opens the vault's work pool (anyone, once). `feed`: the vault's feed (its tally is read).
+pub fn open_work_pool(k: &VaultKeys, payer: &Pubkey, feed: &[u8; 32]) -> Instruction {
+    Instruction {
+        program_id: k.program,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            ro(k.vault),
+            w(processor::workpool::pool_address(&k.program, &k.vault).0),
+            ro(solana_program::system_program::ID),
+            ro(crate::reporter::tally_address(feed).0),
+        ],
+        data: vec![processor::TAG_OPEN_WORK_POOL],
+    }
+}
+
+/// Pays the reporters what the tally says they earned since the last payment (anyone).
+/// `dests`: a collateral token account of each seat holder in the tally, in seat order.
+pub fn pay_reporters(k: &VaultKeys, feed: &[u8; 32], dests: &[Pubkey]) -> Instruction {
+    let mut accounts = vec![
+        w(k.vault),
+        w(processor::workpool::pool_address(&k.program, &k.vault).0),
+        w(k.buffer),
+        ro(spl_token::ID),
+        ro(crate::reporter::tally_address(feed).0),
+    ];
+    accounts.extend(dests.iter().map(|d| w(*d)));
+    Instruction { program_id: k.program, accounts, data: vec![processor::TAG_PAY_REPORTERS] }
+}
+
+/// Keeper pay for the work in the instruction just before it (same transaction).
+pub fn claim_keeper_pay(k: &VaultKeys, dest: &Pubkey) -> Instruction {
+    Instruction {
+        program_id: k.program,
+        accounts: vec![
+            w(k.vault),
+            w(processor::workpool::pool_address(&k.program, &k.vault).0),
+            w(k.buffer),
+            w(*dest),
+            ro(spl_token::ID),
+            ro(solana_program::sysvar::instructions::ID),
+        ],
+        data: vec![processor::TAG_CLAIM_KEEPER_PAY],
     }
 }
 

@@ -62,7 +62,7 @@ function Diagram() {
       <g className="d-box strong"><rect x="330" y="30" width="240" height="84" rx="10" /><text x="450" y="62">Percolator program</text><text x="450" y="82" className="d-sub">risk engine: margin, PnL, funding,</text><text x="450" y="98" className="d-sub">liquidation, insurance</text></g>
       <g className="d-box"><rect x="710" y="40" width="170" height="64" rx="10" /><text x="795" y="68">Pyth</text><text x="795" y="88" className="d-sub">price feed account</text></g>
       <g className="d-box accent"><rect x="330" y="200" width="240" height="84" rx="10" /><text x="450" y="232">Vault program</text><text x="450" y="252" className="d-sub">matcher + pool + market owner</text><text x="450" y="268" className="d-sub">no admin instruction</text></g>
-      <g className="d-box"><rect x="20" y="210" width="170" height="64" rx="10" /><text x="105" y="238">Liquidity providers</text><text x="105" y="258" className="d-sub">deposit, share 85% of fees</text></g>
+      <g className="d-box"><rect x="20" y="210" width="170" height="64" rx="10" /><text x="105" y="238">Liquidity providers</text><text x="105" y="258" className="d-sub">deposit, share 85-95% of fees</text></g>
       <g className="d-box"><rect x="710" y="210" width="170" height="64" rx="10" /><text x="795" y="238">Market opener</text><text x="795" y="258" className="d-sub">earns 5% of fees</text></g>
       <g className="d-box"><rect x="330" y="340" width="240" height="64" rx="10" /><text x="450" y="368">Keeper and executor (anyone)</text><text x="450" y="388" className="d-sub">marks, fills, rolls, harvests</text></g>
       <path className="d-line" d="M190,72 L330,72" markerEnd="url(#arr)" /><text x="260" y="62" className="d-label">request → router</text>
@@ -125,7 +125,7 @@ export default function Docs() {
             <tr><td>Market keys</td><td>Whoever lists a market holds its admin, insurance and oracle keys</td><td>The vault's own address holds them, and the program has no instruction that uses them</td></tr>
             <tr><td>Price a trade gets</td><td>The market's mark, whatever it is at that moment</td><td>Queued: the market's price at the first oracle price published {WAIT} after the request, unknown to everyone when the trade is sent.{X1 ? " Quoted: the maker's signed price, at once." : ""}</td></tr>
             <tr><td>Order types</td><td>An immediate trade between two accounts</td><td>Market, limit, stop loss, take profit, trailing stop and TWAP</td></tr>
-            <tr><td>Who earns the fees</td><td>The asset's insurance operator</td><td>Depositors 85%, the market's opener 5%, the platform 10%</td></tr>
+            <tr><td>Who earns the fees</td><td>The asset's insurance operator</td><td>Depositors 85-95%, the market's opener 5%, its price reporters and keepers up to 10%; no platform share</td></tr>
           </tbody>
         </table>
         <p>What Turbopump adds, in the order this page describes it:</p>
@@ -175,7 +175,7 @@ export default function Docs() {
             <tr><td>1. Empty markets</td><td>Every market has a shared vault that takes the other side of every queued trade, so a new market can trade as soon as anyone deposits{X1 ? "; on X1 makers take trades too" : ""}.</td><td>A vault with no deposits takes nothing.</td></tr>
             <tr><td>2. The lister's keys</td><td>The vault program's governor address holds the market's authority and only uses it to retire idle markets; the vault holds each asset's admin, insurance and oracle keys and never uses them otherwise{X1 ? " (checked on chain for all five X1 markets)" : ""}.</td><td>We still hold the programs' upgrade keys (to be burned before mainnet){X1 ? ", and on X1 our reporter and witness keys post the prices" : ""}.</td></tr>
             <tr><td>3. Fragmented liquidity</td><td>One vault per feed on a market: a second SOL vault on the same market cannot exist.</td><td>{X1 ? "None today: X1 trades on one market. (From 6 to 7 November 2026 it ran five, for more room per block, which split each asset's liquidity five ways; the four extra markets are closed.)" : "None on devnet (one market)."}</td></tr>
-            <tr><td>4. No spread to earn</td><td>The vault earns fees and what traders lose instead, and depositors get 85% of what is harvested.</td><td>{X1 ? "Solved for makers on X1: a maker's quote is the price paid (our engine fork settles its difference from Percolator's price between the two accounts), so a maker earns its spread." : "Still true on devnet: trades settle at the mark."}</td></tr>
+            <tr><td>4. No spread to earn</td><td>The vault earns fees and what traders lose instead, and depositors get 85-95% of what is harvested.</td><td>{X1 ? "Solved for makers on X1: a maker's quote is the price paid (our engine fork settles its difference from Percolator's price between the two accounts), so a maker earns its spread." : "Still true on devnet: trades settle at the mark."}</td></tr>
             <tr><td>5. Front-running</td><td>Queued trades fill at a price posted after they land, so nobody can trade against the vault at a price they know.</td><td>{X1 ? "A quoted trade fills at once at the maker's price, which the maker set from the exchanges: nobody can trade it at a price they already know better than the maker did, except within the quote's two seconds, which is the maker's own risk and why quotes are short and size-limited." : "None for queued trades."}</td></tr>
           </tbody>
         </table>
@@ -492,7 +492,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
         <h2 id="fees">Fees</h2>
         <ul>
           <li>Every trade pays the market's fee ({TRADE_FEE_PCT}) on both sides into the asset's insurance. On a trade against the vault, the vault pays its side too, and gets both back when fees are harvested.</li>
-          <li>Harvested fees above what insurance keeps (see Market rules) are split 95% to depositors (by raising the share price) and 5% to the opener. There is no platform share and no treasury: no key receives any part of the fees. Half of what is harvested is the vault's own payments coming back, so of what traders paid, depositors keep 90% and the opener gets 10% (claimable with <code>ClaimOpenerFees</code>).</li>
+          <li>Harvested fees above what insurance keeps (see Market rules): 5% to the opener (claimable with <code>ClaimOpenerFees</code>); up to 10% to the market's work pool, which pays the price reporters for each accepted median and the keepers for rolls, margin top-ups and cover payments, but only until it holds 200 USDC, after which the depositors keep that part too; the rest to depositors, by raising the share price. Nobody sets the pool's share: the busier the market, the smaller it is. There is no platform share and no treasury: no key receives any part of the fees.</li>
           <li><b>No referrals.</b> There were referral payments until 2026-10-20. They were removed: anyone could refer a second wallet of their own, and be paid on someone else's trading.</li>
           <li>The vault is the counterparty to traders, so its result is <b>fees + what traders lose − what traders win</b>. Fees are the compensation for that exposure. Each market's liquidity panel shows what a share was worth at its last rolls.</li>
         </ul>
@@ -607,6 +607,9 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
             <tr><td>20</td><td>Claim</td><td>depositor</td><td>Collects shares or collateral from a settled epoch</td></tr>
             <tr><td>27</td><td>HarvestFees</td><td>anyone</td><td>Moves insurance above the floor into the vault</td></tr>
             <tr><td>29</td><td>ClaimOpenerFees</td><td>opener</td><td>Collects the opener's accrued 5%</td></tr>
+            <tr><td>47</td><td>OpenWorkPool</td><td>anyone</td><td>Opens the market's work pool</td></tr>
+            <tr><td>48</td><td>PayReporters</td><td>anyone</td><td>Pays the price reporters for accepted medians, from the work pool</td></tr>
+            <tr><td>49</td><td>ClaimKeeperPay</td><td>keeper</td><td>Pays a roll, margin top-up or cover payment done just before it, from the work pool</td></tr>
             <tr><td>22</td><td>ConvertPnl</td><td>anyone</td><td>Turns released profit into withdrawable capital</td></tr>
             <tr><td>21</td><td>RefreshMatcher</td><td>anyone</td><td>Renews the time-limited matcher approval</td></tr>
             <tr><td>28</td><td>Unwind</td><td>anyone</td><td>Liveness backstop once <code>RequireFlat</code> has applied for six epochs: the vault closes its own position</td></tr>

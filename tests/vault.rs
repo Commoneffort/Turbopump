@@ -340,21 +340,20 @@ fn e2e_operate_mode_lists_asset_and_harvests_fees() {
     let (_, g) = w.env.primary_market_state();
     println!("neg_pnl_accounts={} loss_stale={} stress={}", g.negative_pnl_account_count, g.loss_stale_active, g.threshold_stress_active);
     let buffer_before = w.tokens(w.buffer);
-    // An extra account where the treasury's used to be is ignored: nothing leaves the vault.
+    // The harvest goes into the vault's buffer; the work pool's part (10%, its cap is far off)
+    // stays there too, set aside for reporters and keepers.
+    w.work_pool();
     {
         let v = w.vault_state();
         let epoch = w.env.primary_control_sequences(v.asset_index as usize).authority_epoch;
-        let mut ix = client::harvest_fees(&w.keys.unwrap(), epoch, u64::MAX);
-        ix.accounts.push(solana_sdk::instruction::AccountMeta::new(alice.collateral, false));
-        let alice_before = w.tokens(alice.collateral);
+        let ix = client::harvest_fees(&w.keys.unwrap(), epoch, u64::MAX);
         w.send(vec![ix], &[]).unwrap();
-        assert_eq!(w.tokens(alice.collateral), alice_before, "nothing paid out to the extra account");
     }
-    // Every harvested fee stayed in the vault's buffer: there is no platform share.
     let harvested = w.tokens(w.buffer) - buffer_before;
-    println!("harvested {harvested}, all of it the vault's");
+    println!("harvested {harvested}; work pool {}", { w.pool_state().balance });
     assert_eq!(harvested as u128, insurance - 10_000);
     assert_eq!({ w.vault_state().total_fees_harvested }, harvested);
+    assert_eq!({ w.pool_state().balance }, harvested / 10);
     assert!(w.harvest(u64::MAX).unwrap_err().contains("0x5615"), "nothing left above the floor");
 
     // Alice exits after the vault is flat and gets her principal plus the fee income.
@@ -381,7 +380,8 @@ fn e2e_operate_mode_lists_asset_and_harvests_fees() {
     w.send(vec![ix], &[&creator_kp]).unwrap();
     assert_eq!(w.tokens(opener_dest), harvested / 20);
     assert_eq!({ w.vault_state().opener_fees_owed }, 0);
-    assert_eq!(w.tokens(w.buffer), { w.vault_state().reserved_assets }, "buffer holds exactly what is owed");
+    assert_eq!(w.tokens(w.buffer), { w.vault_state().reserved_assets }, "buffer holds exactly what is owed (the work pool included)");
+    assert_eq!({ w.vault_state().reserved_assets }, { w.pool_state().balance });
     let ix = client::claim_opener_fees(&k, &creator, &opener_dest);
     assert!(w.send(vec![ix], &[&creator_kp]).is_err(), "nothing left to claim");
 }

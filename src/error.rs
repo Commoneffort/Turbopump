@@ -49,6 +49,11 @@ pub enum VaultError {
     FeedNotListable,
     /// A maker's quote id already used, or below its window (`maker::use_quote`).
     QuoteUsed,
+    /// `ClaimKeeperPay` not right after paid work for this vault in the same transaction (or a
+    /// roll already paid this epoch).
+    NotKeeperWork,
+    /// This epoch's keeper pays are used up (`workpool::KEEPER_PAYS_PER_EPOCH`).
+    KeeperCapReached,
 }
 
 impl From<VaultError> for ProgramError {

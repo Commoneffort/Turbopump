@@ -1515,11 +1515,17 @@ let tookOver = false;
 async function serviceCovers(vaults: C.Vault[]) {
   enter("serviceCovers");
   const covers = await conn.getMultipleAccountsInfo(vaults.map(v => C.coverAddress(v.key)));
+  const pools = await conn.getMultipleAccountsInfo(vaults.map(v => C.workPoolAddress(v.key)));
+  // Keeper pay from the vault's work pool, right after the work (only while the pool has money:
+  // a claim that fails would take the work down with it; if it fails anyway, the work goes alone).
+  const withPay = async (label: string, work: TransactionInstruction, v: C.Vault, pool: { data: Buffer } | null) =>
+    (pool && C.decodePoolBalance(new Uint8Array(pool.data)) > 0n && (await send(`${label} (with keeper pay)`, [work, C.claimKeeperPay(v, C.ata(payer.publicKey, C.MINT))])))
+    || (await send(label, [work]));
   for (const [i, v] of vaults.entries()) {
     const c = covers[i];
     const s = await C.fetchVault(conn, v.key);
-    if (c && C.decodeCover(new Uint8Array(c.data)).coveredEpoch < s.vault.epoch) await send(`apply the loss cover of ${v.feed?.symbol} for epoch ${s.vault.epoch}`, [C.coverLoss(s.vault)]);
-    if (C.marginThin(s)) await send(`top up ${v.feed?.symbol}'s margin from its cash reserve`, [C.topUpMargin(s.vault)]);
+    if (c && C.decodeCover(new Uint8Array(c.data)).coveredEpoch < s.vault.epoch) await withPay(`apply the loss cover of ${v.feed?.symbol} for epoch ${s.vault.epoch}`, C.coverLoss(s.vault), s.vault, pools[i]);
+    if (C.marginThin(s)) await withPay(`top up ${v.feed?.symbol}'s margin from its cash reserve`, C.topUpMargin(s.vault), s.vault, pools[i]);
   }
 }
 

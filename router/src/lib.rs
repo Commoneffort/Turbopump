@@ -1942,7 +1942,8 @@ fn write_price<'a>(
 ///
 /// Accounts: 0 payer [s, w] (pays the report account's rent the first time), 1 the feed's report
 /// account [w], 2 system program, 3 the reporter set, then the submission account for the feed of
-/// every seated reporter, in seat order. Data: feed id [32].
+/// every seated reporter, in seat order, then optionally the feed's tally [w] (credits the agreeing
+/// reporters for pay; see `credit_tally`). Data: feed id [32].
 #[inline(never)]
 fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let payer = acc(accounts, 0)?;
@@ -1968,8 +1969,9 @@ fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -
         let d = ai.try_borrow_data()?;
         let u = reporter::decode(&d).map_err(|_| RouterError::BadOracle)?;
         let (slot, _) = reporter::posted_slots(&d);
-        subs.push(reporter::Submission { price: u.price as u64, publish_time: u.publish_time, slot });
+        subs.push(reporter::Submission { price: u.price as u64, publish_time: u.publish_time, slot, seat: index });
     }
+    let n_seats = set.seats().len();
     let a = reporter::aggregate(&subs, clock.slot, set.quorum as usize).ok_or(RouterError::WitnessDisagrees)?;
     // The publish time never goes back, whichever reporters made the quorum this time.
     let mut publish = a.publish_time;
@@ -1988,7 +1990,54 @@ fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -
     d[reporter::REPORT_INDEX_OFF] = 0;
     d[reporter::REPORT_SPREAD_OFF..reporter::REPORT_SPREAD_OFF + 2].copy_from_slice(&(a.spread_bps.min(u16::MAX as u64) as u16).to_le_bytes());
     d[reporter::REPORT_COUNT_OFF] = a.count as u8;
+    drop(d);
+    // Optional, after the submissions: the feed's tally, which credits the agreeing reporters
+    // (at most once per `CREDIT_EVERY_SLOTS`); vaults pay them from it (vault `workpool`).
+    if let Some(tally_ai) = accounts.get(4 + n_seats) {
+        credit_tally(program_id, payer, tally_ai, system, &feed, &set, a.agreeing, clock.slot)?;
+    }
     Ok(())
+}
+
+fn credit_tally<'a>(
+    program_id: &Pubkey,
+    payer: &AccountInfo<'a>,
+    tally_ai: &AccountInfo<'a>,
+    system: &AccountInfo<'a>,
+    feed: &[u8; 32],
+    set: &reporters::ReporterSet,
+    agreeing: u8,
+    slot: u64,
+) -> ProgramResult {
+    writable(tally_ai)?;
+    let (key, bump) = reporter::tally_address(feed);
+    key_is(tally_ai, &key)?;
+    let mut t = if tally_ai.owner == program_id {
+        load::<reporter::Tally>(tally_ai, program_id, reporter::TALLY_MAGIC)?
+    } else {
+        create_pda(payer, tally_ai, system, program_id, reporter::TALLY_LEN, 0, &[reporter::SEED_TALLY, feed, &[bump]])?;
+        let mut t = reporter::Tally::zeroed();
+        t.magic = reporter::TALLY_MAGIC;
+        t.feed = *feed;
+        t.bump = bump;
+        t
+    };
+    if t.last_credit_slot != 0 && slot < t.last_credit_slot.saturating_add(reporter::CREDIT_EVERY_SLOTS) {
+        return Ok(()); // credited recently: nothing to add
+    }
+    t.last_credit_slot = slot;
+    for seat in 0..reporter::TALLY_SEATS {
+        if agreeing & (1 << seat) == 0 {
+            continue;
+        }
+        let holder = set.keys[seat];
+        if t.keys[seat] != holder {
+            t.keys[seat] = holder;
+            t.counts[seat] = 0;
+        }
+        t.counts[seat] += 1;
+    }
+    store(tally_ai, &t)
 }
 
 /// Moves the vault's mark to a verified Pyth price (or, where allowed, a reported one). The update must be newer than the current

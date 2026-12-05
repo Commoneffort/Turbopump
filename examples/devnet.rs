@@ -249,6 +249,32 @@ fn setup_market(rpc: &RpcClient, admin: &Keypair) {
     println!("market ready; manifest in {}", manifest());
 }
 
+/// What a vault's work pool holds (0 if it is not open).
+fn pool_balance(rpc: &RpcClient, k: &client::VaultKeys) -> u64 {
+    let pool = percolator_vault::processor::workpool::pool_address(&k.program, &k.vault).0;
+    rpc.get_account(&pool).ok().filter(|a| a.data.len() == percolator_vault::processor::workpool::POOL_LEN).map_or(0, |a| u64::from_le_bytes(a.data[40..48].try_into().unwrap()))
+}
+
+/// Pays a vault's reporters what its feed's tally credits them (their collateral accounts are
+/// created first if missing). Quietly does nothing when nothing is owed.
+fn pay_reporters(rpc: &RpcClient, payer: &Keypair, k: &client::VaultKeys, feed: &[u8; 32], mint: &Pubkey) {
+    use percolator_vault::reporter;
+    let Ok(a) = rpc.get_account(&reporter::tally_address(feed).0) else { return };
+    if a.data.len() != reporter::TALLY_LEN || pool_balance(rpc, k) == 0 {
+        return;
+    }
+    let t: reporter::Tally = bytemuck::pod_read_unaligned(&a.data);
+    let holders: Vec<Pubkey> = t.keys.iter().copied().filter(|h| *h != Pubkey::default()).collect();
+    let mut ixs: Vec<Instruction> = holders.iter().map(|h| create_ata_idempotent(&payer.pubkey(), h, mint)).collect();
+    let dests: Vec<Pubkey> = holders.iter().map(|h| client::associated_token_address(h, mint)).collect();
+    ixs.push(client::pay_reporters(k, feed, &dests));
+    match send(rpc, payer, ixs, &[]) {
+        Ok(s) => println!("{} paid its reporters ({s})", k.vault),
+        Err(e) if e.contains("0x5615") => {}
+        Err(e) => eprintln!("{} pay reporters: {}", k.vault, e.lines().next().unwrap_or("")),
+    }
+}
+
 fn create_ata_idempotent(payer: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> Instruction {
     Instruction {
         program_id: client::ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -616,6 +642,10 @@ fn keeper(rpc: &RpcClient, payer: &Keypair) {
                     eprintln!("{} refresh matcher: {}", k.vault, e.lines().next().unwrap_or(""));
                 }
             }
+            // Hourly: pay the reporters from the vault's work pool.
+            if tick % 240 == 3 {
+                pay_reporters(rpc, payer, &k, &v.oracle_feeds[0], &v.collateral_mint);
+            }
             if tick % 15 == 0 {
                 match maybe_retire(rpc, payer, &k, &v, now) {
                     Ok(s) => {
@@ -648,7 +678,11 @@ fn keeper(rpc: &RpcClient, payer: &Keypair) {
             let remaining = (rd(515) + rd(531)).saturating_sub(rd(547) + rd(563));
             if remaining > v.insurance_floor as u128 + USDC as u128 {
                 let seq = pstate::read_asset_control_sequences(&data, v.asset_index as usize).unwrap();
-                // Every harvested fee stays with the vault (there is no platform share or treasury).
+                // Fees stay with the vault; up to 10% go to its work pool (opened first if needed).
+                let pool = percolator_vault::processor::workpool::pool_address(&k.program, &k.vault).0;
+                if rpc.get_account(&pool).is_err() {
+                    let _ = send(rpc, payer, vec![client::open_work_pool(&k, &payer.pubkey(), &v.oracle_feeds[0])], &[]);
+                }
                 match send(rpc, payer, vec![client::harvest_fees(&k, seq.authority_epoch, u64::MAX)], &[]) {
                     Ok(s) => println!("{} harvested fees ({s})", k.vault),
                     Err(e) => eprintln!("{} harvest: {}", k.vault, e.lines().next().unwrap_or("")),
@@ -656,7 +690,11 @@ fn keeper(rpc: &RpcClient, payer: &Keypair) {
             }
             if epoch_over {
                 let _ = send(rpc, payer, vec![client::convert_pnl(&k)], &[]);
-                match send(rpc, payer, vec![client::roll_epoch(&k, &payer.pubkey(), v.epoch, g.next_market_id)], &[]) {
+                // Keeper pay from the vault's work pool, in the same transaction as the roll.
+                let roll = client::roll_epoch(&k, &payer.pubkey(), v.epoch, g.next_market_id);
+                let paid = pool_balance(rpc, &k) > 0
+                    && send(rpc, payer, vec![roll.clone(), client::claim_keeper_pay(&k, &client::associated_token_address(&payer.pubkey(), &v.collateral_mint))], &[]).is_ok();
+                match if paid { Ok("with keeper pay".to_string()) } else { send(rpc, payer, vec![roll], &[]) } {
                     Ok(s) => println!("{} rolled epoch {} ({s})", k.vault, { v.epoch }),
                     Err(e) => {
                         eprintln!("{} roll: {}", k.vault, e.lines().next().unwrap_or(""));

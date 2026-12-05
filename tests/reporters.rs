@@ -186,3 +186,18 @@ fn account_layouts_match_the_app() {
     assert_eq!(std::mem::offset_of!(reporters::Proposal, kind), 104);
     assert_eq!(std::mem::offset_of!(reporters::Proposal, votes), 107);
 }
+
+#[test]
+fn a_post_fits_the_reporter_node_budget() {
+    // app/scripts/reporter-node.ts asks for 20,000 compute units per post (X1 charges for what a
+    // transaction asks for); the first post creates the account, later ones only write it.
+    let mut w = world();
+    w.reporter_set();
+    let kp = w.reporter_kp(1);
+    let t = w.clock_ts();
+    let first = w.send(vec![rclient::post_price(&kp.pubkey(), 1, &FEED, 1_000_000, t, t - 1)], &[&kp]).unwrap();
+    w.env.set_clock(w.env.current_slot() + 1, t + 1);
+    let later = w.send(vec![rclient::post_price(&kp.pubkey(), 1, &FEED, 1_000_000, t + 1, t)], &[&kp]).unwrap();
+    println!("post: first {first} CU, later {later} CU");
+    assert!(first < 20_000 && later < 20_000);
+}

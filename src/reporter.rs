@@ -19,11 +19,22 @@ use solana_program::{account_info::AccountInfo, pubkey::Pubkey};
 
 use crate::{error::VaultError, pyth::PriceUpdate, ROUTER_PROGRAM_ID};
 
-/// The reporter slots. A slot holding the default key (the system program's id, which nobody can
-/// sign for) is empty. Deployments (the `devnet` feature; an X1 deployment is `devnet,x1`): slot 0
-/// is the team's original reporter key, slot 1 the team's original witness key, slots 2 to 4 are
-/// for outside operators. Test builds use the ed25519 keys of seeds `[42; 32]` to `[46; 32]`.
-#[cfg(feature = "devnet")]
+/// The starting reporter seats (copied once into the router's reporter set, `InitReporterSet`; after
+/// that the reporters govern the set themselves). A seat holding the default key is empty.
+/// X1 deployments (`devnet,x1`), the 2026-12-05 test setup on one server: seat 0 the team's
+/// reporter (the executor), seat 1 the team's second key (the old witness), seats 2 to 4 three
+/// more team keys (keys/reporter-seat{2,3,4}.json), each reading its own price source. A mainnet
+/// deployment starts from its own list, with outside operators. Solana deployments (`devnet`
+/// only): the two team keys. Test builds use the keys of seeds `[42; 32]` to `[46; 32]`.
+#[cfg(all(feature = "devnet", feature = "x1"))]
+pub const REPORTERS: [Pubkey; 5] = [
+    solana_program::pubkey!("9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk"),
+    solana_program::pubkey!("DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ"),
+    solana_program::pubkey!("ARa4WwYdVf5QZwqji4A3NV1jruYL8aaLYsrNWt2T6YfY"),
+    solana_program::pubkey!("5TCbhBPcANKJ87UXMJ3Em5MGG3t3xHxQeRr4F9tLVqpx"),
+    solana_program::pubkey!("QuuQtnf7qjZawq8voLgX2UQArxaTU2pLF9qNQ7iyKsa"),
+];
+#[cfg(all(feature = "devnet", not(feature = "x1")))]
 pub const REPORTERS: [Pubkey; 5] = [
     solana_program::pubkey!("9KhhASTNPmDGy1M2TeLRhEEbFUzy8wgTz9g4cijViXuk"),
     solana_program::pubkey!("DQA2FE6ZSPHCRxLVgi4G4fb5X61D9s2phbF589TDdvvZ"),
@@ -39,13 +50,10 @@ pub const REPORTERS: [Pubkey; 5] = [
     solana_program::pubkey!("CLgkj2ReAC27sKejYBrF63qVv1664RotByq5nnedp7bk"),
     solana_program::pubkey!("7AGsCnKtecC7daLzc949oViBw2Ypvb3LFeBRfZurXkLq"),
 ];
-/// How many reporters must agree. X1 deployments: 2 while only the team's two keys exist (the same
-/// trust as the reporter plus witness before); raise to 3 when outside operators hold slots 2 to 4.
-/// Test builds use 3 of 5, the intended setting.
+/// How many reporters must agree at the start (the reporter set's quorum, which the reporters may
+/// change within its limits). X1 deployments: 3 of the 5 seats. Test builds: 3 of 5.
 #[cfg(all(feature = "devnet", feature = "x1"))]
-pub const QUORUM: usize = 2;
-/// (A Solana deployment, where reported prices only rescue requests Pyth has not served, keeps the
-/// single reporter it had.)
+pub const QUORUM: usize = 3;
 #[cfg(all(feature = "devnet", not(feature = "x1")))]
 pub const QUORUM: usize = 1;
 #[cfg(not(feature = "devnet"))]
@@ -74,12 +82,13 @@ pub fn submission_address(feed: &[u8; 32], index: u8) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[SEED_SUBMISSION, feed, &[index]], &ROUTER_PROGRAM_ID)
 }
 
-/// One reporter's latest price: price (e6), publish time, the slot it was posted in.
+/// One reporter's latest price: price (e6), publish time, the slot it was posted in, its seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Submission {
     pub price: u64,
     pub publish_time: i64,
     pub slot: u64,
+    pub seat: u8,
 }
 
 /// The aggregate of fresh submissions: the median price, the oldest publish time among the
@@ -90,6 +99,8 @@ pub struct Aggregate {
     pub publish_time: i64,
     pub spread_bps: u64,
     pub count: usize,
+    /// One bit per seat whose price agreed (what the tally credits).
+    pub agreeing: u8,
 }
 
 /// The median of `prices` (sorted in place); for an even count, the mean of the middle two.
@@ -127,7 +138,45 @@ pub fn aggregate(subs: &[Submission], now: u64, quorum: usize) -> Option<Aggrega
         publish_time: agreeing.iter().map(|s| s.publish_time).min().unwrap(),
         spread_bps: agreeing.iter().map(|s| gap(s.price)).max().unwrap(),
         count: agreeing.len(),
+        agreeing: agreeing.iter().fold(0u8, |m, s| m | (1u8 << (s.seat & 7))),
     })
+}
+
+/// The tally of a feed (router-owned, `["tally", feed]`): how many times each seat's price was in
+/// an accepted median, counted at most once per `CREDIT_EVERY_SLOTS` (so calling `AggregatePrice`
+/// more often earns nothing), and who held the seat then. Vaults pay reporters from it (`workpool`).
+pub const TALLY_MAGIC: u64 = u64::from_le_bytes(*b"PRTALLY1");
+pub const SEED_TALLY: &[u8] = b"tally";
+/// About once a minute at X1's 0.4 s slots.
+pub const CREDIT_EVERY_SLOTS: u64 = 150;
+pub const TALLY_SEATS: usize = 8;
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Debug)]
+#[repr(C, packed)]
+pub struct Tally {
+    pub magic: u64,
+    pub feed: [u8; 32],
+    pub last_credit_slot: u64,
+    /// Who held each seat when it was last credited; a new holder starts from 0.
+    pub keys: [Pubkey; TALLY_SEATS],
+    pub counts: [u64; TALLY_SEATS],
+    pub bump: u8,
+    pub _pad: [u8; 7],
+}
+pub const TALLY_LEN: usize = core::mem::size_of::<Tally>();
+pub fn tally_address(feed: &[u8; 32]) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[SEED_TALLY, feed], &ROUTER_PROGRAM_ID)
+}
+/// Reads a feed's tally (router-owned, at its address).
+pub fn read_tally(ai: &AccountInfo, feed: &[u8; 32]) -> Result<Tally, VaultError> {
+    if *ai.owner != ROUTER_PROGRAM_ID || *ai.key != tally_address(feed).0 || ai.data_len() != TALLY_LEN {
+        return Err(VaultError::BadOracle);
+    }
+    let d = ai.try_borrow_data().map_err(|_| VaultError::BadOracle)?;
+    let t: Tally = bytemuck::pod_read_unaligned(&d);
+    if t.magic != TALLY_MAGIC {
+        return Err(VaultError::BadOracle);
+    }
+    Ok(t)
 }
 
 /// How long a queued request's target must have passed without a Pyth price before a reported
@@ -214,7 +263,7 @@ mod tests {
     use super::*;
 
     fn sub(price: u64, slot: u64) -> Submission {
-        Submission { price, publish_time: slot as i64, slot }
+        Submission { price, publish_time: slot as i64, slot, seat: (price % 7) as u8 }
     }
 
     #[test]
@@ -247,9 +296,16 @@ mod tests {
         let s = [sub(100_000_000, 100), sub(103_000_000, 100), sub(97_000_000, 100)];
         assert_eq!(aggregate(&s, 100, 3), None);
         // Three fresh and close: a price, from the oldest agreeing publish time.
-        let s = [Submission { price: 100_000_000, publish_time: 7, slot: 99 }, sub(100_100_000, 100), sub(99_900_000, 100 - FRESH_SLOTS)];
+        let s = [
+            Submission { price: 100_000_000, publish_time: 7, slot: 99, seat: 0 },
+            Submission { price: 100_100_000, publish_time: 100, slot: 100, seat: 2 },
+            Submission { price: 99_900_000, publish_time: 98, slot: 100 - FRESH_SLOTS, seat: 4 },
+            Submission { price: 120_000_000, publish_time: 100, slot: 100, seat: 5 },
+        ];
         let a = aggregate(&s, 100, 3).unwrap();
-        assert_eq!((a.price, a.publish_time, a.spread_bps, a.count), (100_000_000, 7, 10, 3));
+        assert_eq!((a.price, a.publish_time, a.spread_bps, a.count), (100_050_000, 7, 14, 3));
+        // The tally credits the agreeing seats only (not seat 5, 20% off).
+        assert_eq!(a.agreeing, 0b1_0101);
         // A submission from a later slot than now (cannot happen on chain) does not count.
         let s = [sub(100_000_000, 100), sub(100_000_000, 100), sub(100_000_000, 101)];
         assert_eq!(aggregate(&s, 100, 3), None);
