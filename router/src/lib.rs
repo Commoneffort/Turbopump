@@ -1516,16 +1516,24 @@ fn place_order(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
 
     let owner = load::<TraderState>(trader_ai, program_id, TRADER_MAGIC)?.wallet;
     let t = load_trader(program_id, trader_ai, &owner)?;
-    let v = load_vault(vault_ai)?;
+    // A lean vault: `market` is its lean market and the trader an account on its dex.
+    let lean_held = lean_core::order_accounts(vault_ai, market, &t, portfolio)?;
+    let v = lean_core::load_any_vault(vault_ai)?;
     let b: Book = load_book(book_ai, program_id)?;
-    key_is(market, &v.market)?;
-    key_is(market, &t.market)?;
-    key_is(portfolio, &t.portfolio)?;
+    if lean_held.is_none() {
+        key_is(market, &v.market)?;
+        key_is(market, &t.market)?;
+        key_is(portfolio, &t.portfolio)?;
+        perc::expect_market(market)?;
+    }
     if b.vault != *vault_ai.key {
         return Err(RouterError::BadAccount.into());
     }
-    perc::expect_market(market)?;
     let now = Clock::get()?.unix_timestamp;
+    // Orders on liquidations or on another asset read v16 data: not on a lean market.
+    if lean_held.is_some() && matches!(kind, ORDER_LIQ | ORDER_CROSS | ORDER_RATIO) {
+        return Err(RouterError::BadOrder.into());
+    }
     if index >= MAX_ORDERS || reduce_only > 1 || size == i128::MIN || (expiry != 0 && expiry <= now) {
         return Err(RouterError::BadOrder.into());
     }
@@ -1546,7 +1554,7 @@ fn place_order(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
     match kind {
         ORDER_STOP | ORDER_TAKE | ORDER_TRAIL => {
             // Tied to the position held now: without one there is nothing to protect.
-            let held = position_on(market, portfolio, v.asset_index)?;
+            let held = match lean_held { Some(h) => h, None => position_on(market, portfolio, v.asset_index)? };
             if held == 0 || size < 0 || trigger == 0 {
                 return Err(RouterError::BadOrder.into());
             }
@@ -1606,10 +1614,11 @@ fn place_order(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         }
         _ => return Err(RouterError::BadOrder.into()),
     }
-    session::authorize(program_id, accounts, wallet, &owner, market.key, session::notional(size, b.mark_price), o.reduce_only == 1)?;
+    // (A trading key is approved for the account's market: v16's market, a lean account's dex.)
+    session::authorize(program_id, accounts, wallet, &owner, &t.market, session::notional(size, b.mark_price), o.reduce_only == 1)?;
     // An order a trading key places expires with the key's approval (a grid level, for one,
     // would otherwise go on trading after it).
-    if let Some(until) = session::key_expiry(program_id, accounts, wallet.key, &owner, market.key) {
+    if let Some(until) = session::key_expiry(program_id, accounts, wallet.key, &owner, &t.market) {
         o.expiry = if o.expiry == 0 { until } else { o.expiry.min(until) };
     }
     create_pda(wallet, order_ai, system, program_id, ORDER_LEN, budget, &[SEED_ORDER, vault_ai.key.as_ref(), at.as_ref(), &[index], &[bump]])?;
@@ -1639,7 +1648,7 @@ fn cancel_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     key_is(wallet, &o.wallet)?;
     key_is(vault_ai, &o.vault)?;
     writable(wallet)?;
-    let v = load_vault(vault_ai)?;
+    let v = lean_core::load_any_vault(vault_ai)?;
     session::authorize(program_id, accounts, actor, &o.wallet, &v.market, 0, true)?;
     close(order_ai, 0, wallet, wallet)
 }
@@ -1684,20 +1693,25 @@ fn trigger_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     let mut t = load_trader(program_id, trader_ai, wallet.key)?;
     // The order belongs to this trading account (a wallet may have isolated ones too).
     key_is(order_ai, &order_address(program_id, vault_ai.key, &t.owner(trader_ai.key), o.index).0)?;
-    let v = load_vault(vault_ai)?;
+    // A lean vault: `market` is its lean market; accounts from 10 on are the markets of the
+    // account's other legs (for the margin check).
+    let lean_held = lean_core::order_accounts(vault_ai, market, &t, portfolio)?;
+    let v = lean_core::load_any_vault(vault_ai)?;
     let mut b: Book = load_book(book_ai, program_id)?;
-    key_is(market, &v.market)?;
-    key_is(market, &t.market)?;
-    key_is(portfolio, &t.portfolio)?;
+    if lean_held.is_none() {
+        key_is(market, &v.market)?;
+        key_is(market, &t.market)?;
+        key_is(portfolio, &t.portfolio)?;
+        perc::expect_market(market)?;
+    }
     if b.vault != *vault_ai.key {
         return Err(RouterError::BadAccount.into());
     }
     if o.queued_id != 0 {
         return Err(RouterError::RequestPending.into());
     }
-    perc::expect_market(market)?;
     let now = Clock::get()?.unix_timestamp;
-    let held = position_on(market, portfolio, v.asset_index)?;
+    let held = match lean_held { Some(h) => h, None => position_on(market, portfolio, v.asset_index)? };
     let protective = matches!(o.kind, ORDER_STOP | ORDER_TAKE | ORDER_TRAIL);
     if (o.expiry != 0 && now > o.expiry) || (protective && (held == 0 || (held > 0) != (o.side > 0))) {
         return remove_order(order_ai, payer, wallet);
@@ -1779,14 +1793,18 @@ fn trigger_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     if b.len as usize >= MAX_PENDING - RESERVED_PENDING {
         return Err(RouterError::BookFull.into());
     }
-    if perc::asset_close_only(&market.try_borrow_data()?, v.asset_index)? {
-        return Err(RouterError::CloseOnly.into());
-    }
-    if !protective && o.reduce_only == 0 && holds_other_asset(&t, &market.try_borrow_data()?, &portfolio.try_borrow_data()?, v.asset_index)? {
-        return Err(RouterError::Isolated.into());
-    }
-    if !margin_covers(&market.try_borrow_data()?, &portfolio.try_borrow_data()?, &v, size, tiers_in(program_id, accounts, market.key).as_ref())? {
-        return Err(RouterError::InsufficientMargin.into());
+    if lean_held.is_some() {
+        lean_core::may_queue(vault_ai, &b, &t, market, portfolio, accounts.get(10..).unwrap_or(&[]), size)?;
+    } else {
+        if perc::asset_close_only(&market.try_borrow_data()?, v.asset_index)? {
+            return Err(RouterError::CloseOnly.into());
+        }
+        if !protective && o.reduce_only == 0 && holds_other_asset(&t, &market.try_borrow_data()?, &portfolio.try_borrow_data()?, v.asset_index)? {
+            return Err(RouterError::Isolated.into());
+        }
+        if !margin_covers(&market.try_borrow_data()?, &portfolio.try_borrow_data()?, &v, size, tiers_in(program_id, accounts, market.key).as_ref())? {
+            return Err(RouterError::InsufficientMargin.into());
+        }
     }
     o.queued_id = b.next_id.checked_add(1).ok_or(RouterError::Overflow)?;
     store(order_ai, &o)?;

@@ -21,6 +21,8 @@ import { ComputeBudgetProgram, Connection, Keypair, PublicKey, Transaction, Tran
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "../src/chain";
 import * as L from "../src/lean";
+import bs58lib from "bs58";
+const bs58 = (b: Uint8Array) => bs58lib.encode(b);
 
 const NETWORK = process.env.NETWORK ?? "x1-testnet";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -106,10 +108,12 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
       if (L.markAtTarget(book, e.target)) {
         if (r.kind === 1) {
           await send(`settle ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.settle(payer.publicKey, r.wallet, k, mint, v.epoch)]);
-        } else if (r.kind === 0) {
+        } else if (r.kind === 0 || r.kind === 2 || r.kind === 3) {
+          // A trader's own request, a standing order's (with the order), or a copy's.
           const [pa] = await read([L.traderPortfolio(dex, r.wallet)]);
           const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
-          await send(`fill ${r.id} size ${r.size}`, [L.fill(payer.publicKey, k, r.wallet, others)]);
+          const order = r.kind === 2 ? L.orderAddress(k.vault, r.wallet, r.orderIndex) : undefined;
+          await send(`fill ${r.id} size ${r.size}${order ? ` (order ${r.orderIndex})` : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order)]);
         }
       } else if (slot > BigInt(e.target) + GRACE_SLOTS) {
         const trader = r.kind === 1 ? k.book : L.traderAddress(dex, r.wallet);
@@ -138,6 +142,79 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   if (m.rewardAccrued >= HARVEST_MIN) await send(`harvest ${m.rewardAccrued}`, [L.harvest(k, mint)]);
 }
 
+/** Sends only what simulates cleanly (an order whose condition does not hold fails its simulation
+ *  and costs nothing; nothing is logged for it). */
+async function sendIfOk(label: string, ixs: TransactionInstruction[]) {
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
+  tx.feePayer = payer.publicKey;
+  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+  const sim = await conn.simulateTransaction(tx);
+  if (sim.value.err) return null;
+  return send(label, ixs);
+}
+
+/** Standing orders on the lean vaults: each one not waiting on a request it queued is triggered
+ *  when its condition holds (stop, take-profit, trail, limit, grid, TWAP slice), or removed when
+ *  it can do nothing more. The router checks the condition; the keeper is paid from the order's
+ *  budget when it has one. */
+let lastOrders = 0;
+const ORDER_SCAN_MS = Number(process.env.ORDER_SCAN_MS ?? 2_000);
+async function scanOrders() {
+  if (Date.now() - lastOrders < ORDER_SCAN_MS) return;
+  lastOrders = Date.now();
+  for (const k of keys) {
+    const accts = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
+      { memcmp: { offset: 0, bytes: bs58(L.ORDER_MAGIC) } }, { memcmp: { offset: 8, bytes: k.vault.toBase58() } }] });
+    for (const a of accts) {
+      const o = L.decodeOrder(a.account.data);
+      if (o.queuedId !== 0n) continue;
+      const [pa] = await read([L.traderPortfolio(dex, o.wallet)]);
+      const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
+      await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others)]);
+    }
+  }
+}
+
+/** Copies on the lean dex: each follower brought in line with its leader on every lean vault
+ *  (sent only when the router finds the follower out of line: simulation first). */
+let lastCopies = 0;
+async function scanCopies() {
+  if (Date.now() - lastCopies < ORDER_SCAN_MS) return;
+  lastCopies = Date.now();
+  const copies = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
+    { memcmp: { offset: 0, bytes: bs58(L.COPY_MAGIC) } }, { memcmp: { offset: 8, bytes: dex.toBase58() } }] });
+  for (const a of copies) {
+    const c = L.decodeCopy(a.account.data);
+    const [fp, lp] = await read([L.traderPortfolio(dex, c.follower), L.traderPortfolio(dex, c.leader)]);
+    const legs = [fp, lp].flatMap(p => (p ? L.decodePortfolio(p.data).legs.map(l => l.market.toBase58()) : []));
+    for (const k of keys) {
+      const others = [...new Set(legs)].filter(m => m !== k.market.toBase58()).map(m => new PublicKey(m));
+      await sendIfOk(`copy ${c.leader.toBase58().slice(0, 6)} -> ${c.follower.toBase58().slice(0, 6)}`, [L.triggerCopy(payer.publicKey, k, c.follower, c.leader, others)]);
+    }
+  }
+}
+
+/** Shields on the lean dex: each one asked to add a step when its account is near the
+ *  maintenance floor (the router decides; sent only when the simulation passes). The approved
+ *  token account is taken to be the wallet's associated one (what the page approves). Runs before
+ *  the liquidation scan so a shielded account gets its margin first. */
+let lastShields = 0;
+async function scanShields() {
+  if (Date.now() - lastShields < ORDER_SCAN_MS) return;
+  lastShields = Date.now();
+  const shields = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
+    { memcmp: { offset: 0, bytes: bs58(L.SHIELD_MAGIC) } }, { memcmp: { offset: 8, bytes: dex.toBase58() } }] });
+  for (const a of shields) {
+    const sh = L.decodeShield(a.account.data);
+    if (sh.used >= sh.maxTotal) continue;
+    const [pa] = await read([L.traderPortfolio(dex, sh.wallet)]);
+    if (!pa) continue;
+    const legs = L.decodePortfolio(pa.data).legs.map(l => l.market);
+    if (!legs.length) continue;
+    await sendIfOk(`shield ${sh.wallet.toBase58().slice(0, 6)}`, [L.triggerShield(payer.publicKey, dex, mint, sh.wallet, getAssociatedTokenAddressSync(mint, sh.wallet), legs)]);
+  }
+}
+
 let lastScan = 0;
 async function scanLiquidations() {
   if (Date.now() - lastScan < LIQ_SCAN_MS) return;
@@ -163,6 +240,9 @@ async function main() {
     try {
       const slot = BigInt(await conn.getSlot("confirmed"));
       for (const k of keys) await tickVault(k, slot);
+      await scanOrders();
+      await scanCopies();
+      await scanShields();
       await scanLiquidations();
     } catch (e: any) {
       log("tick error", String(e?.message ?? e).slice(0, 200));

@@ -171,7 +171,7 @@ export const markAtTarget = (book: ReturnType<typeof decodeBook>, target: bigint
 export function decodeRequest(d: Uint8Array) {
   const b = Buffer.from(d.buffer, d.byteOffset, d.byteLength);
   const lo = b.readBigUInt64LE(80), hi = b.readBigInt64LE(88);
-  return { vault: key(d, 8), wallet: key(d, 40), id: b.readBigUInt64LE(72), size: (hi << 64n) | lo, target: b.readBigInt64LE(96), kind: d[113], reduceOnly: d[116] };
+  return { vault: key(d, 8), wallet: key(d, 40), id: b.readBigUInt64LE(72), size: (hi << 64n) | lo, target: b.readBigInt64LE(96), kind: d[113], orderIndex: d[114], reduceOnly: d[116] };
 }
 
 // ---- instructions ----
@@ -231,10 +231,12 @@ export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduc
 export const advance = (k: LeanVaultKeys) =>
   rix([r(routerAuthority()), r(k.vault), w(k.book), w(k.market), r(k.report), r(VAULT_PROGRAM), r(LEAN_PROGRAM), r(k.oracle)],
     Buffer.concat([Buffer.from([R_ADVANCE]), Buffer.alloc(16)]));
-/** LeanFill of `wallet`'s request; `others` = the markets of its other legs. */
-export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[]) =>
+/** LeanFill of `wallet`'s request; `others` = the markets of its other legs; `order` = the
+ *  standing order that queued it (a request of kind 2). */
+export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], order?: PublicKey) =>
   rix([s(executor), w(requestAddress(k.vault, wallet, false)), w(traderAddress(k.dex, wallet)), w(wallet), w(k.book), w(k.vault), w(k.dex), w(k.market),
-    w(traderPortfolio(k.dex, wallet)), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM), ...others.map(w)],
+    w(traderPortfolio(k.dex, wallet)), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM),
+    ...(order ? [w(order)] : []), ...others.map(w)],
     Buffer.from([R_LEAN_FILL]));
 export const requestSettle = (payer: PublicKey, k: LeanVaultKeys) =>
   rix([s(payer), w(k.vault), w(k.book), w(requestAddress(k.vault, payer, true)), r(SystemProgram.programId), r(routerAuthority()), r(VAULT_PROGRAM)],
@@ -247,3 +249,96 @@ export function settle(executor: PublicKey, payer: PublicKey, k: LeanVaultKeys, 
 }
 export const expire = (caller: PublicKey, request: PublicKey, trader: PublicKey, wallet: PublicKey, book: PublicKey) =>
   rix([s(caller), w(request), w(trader), w(wallet), w(book)], Buffer.from([R_EXPIRE]));
+
+// ---- standing orders (router place / cancel / trigger, tags 12-14) ----
+export const R_PLACE_ORDER = 12, R_CANCEL_ORDER = 13, R_TRIGGER_ORDER = 14;
+/** Order kinds on a lean vault (cross, ratio and liquidation orders are v16-only). */
+export const ORDER_STOP = 0, ORDER_TAKE = 1, ORDER_TRAIL = 2, ORDER_LIMIT = 3, ORDER_TWAP = 4, ORDER_GRID = 5;
+export const ORDER_MAGIC = Buffer.from("PRORDER1");
+export const orderAddress = (vault: PublicKey, wallet: PublicKey, index: number) =>
+  pda([Buffer.from("order"), vault.toBuffer(), wallet.toBuffer(), Buffer.from([index])], ROUTER_PROGRAM);
+export function decodeOrder(d: Uint8Array) {
+  const b = Buffer.from(d.buffer, d.byteOffset, d.byteLength);
+  const lo = b.readBigUInt64LE(80), hi = b.readBigInt64LE(88);
+  return {
+    vault: key(d, 8), wallet: key(d, 40), index: d[72], kind: d[73], reduceOnly: d[74], side: b.readInt8(76), size: (hi << 64n) | lo,
+    trigger: b.readBigUInt64LE(96), peak: b.readBigUInt64LE(104), expiry: Number(b.readBigInt64LE(136)), queuedId: b.readBigUInt64LE(144),
+  };
+}
+/** PlaceOrder. Stop / take-profit / trail: size 0 = the whole position (trail: trigger = distance
+ *  in bps). Limit: size and limit price. TWAP: size, `interval` seconds, `slices`. Grid: size,
+ *  first level, `interval` = step, `slices` = turns (0 = until expiry). `budget`: lamports the order
+ *  keeps to pay whoever triggers it. */
+export function placeOrder(wallet: PublicKey, k: LeanVaultKeys, index: number, kind: number, size: bigint, trigger: bigint,
+  o: { reduceOnly?: boolean; interval?: bigint; slices?: number; expiry?: bigint; budget?: bigint } = {}) {
+  const d = Buffer.alloc(o.budget ? 56 : 48);
+  d.writeUInt8(R_PLACE_ORDER, 0);
+  d.writeUInt8(index, 1);
+  d.writeUInt8(kind, 2);
+  d.writeUInt8(o.reduceOnly ? 1 : 0, 3);
+  i128le(size).copy(d, 4);
+  d.writeBigUInt64LE(trigger, 20);
+  d.writeBigInt64LE(o.interval ?? 0n, 28);
+  d.writeUInt32LE(o.slices ?? 0, 36);
+  d.writeBigInt64LE(o.expiry ?? 0n, 40);
+  if (o.budget) d.writeBigUInt64LE(o.budget, 48);
+  return rix([s(wallet), w(traderAddress(k.dex, wallet)), r(k.vault), r(k.book), w(orderAddress(k.vault, wallet, index)), r(k.market),
+    r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId)], d);
+}
+export const cancelOrder = (wallet: PublicKey, order: PublicKey) => rix([s(wallet), w(order)], Buffer.from([R_CANCEL_ORDER]));
+/** TriggerOrder (anyone): `others` = the markets of the account's other legs. */
+export const triggerOrder = (payer: PublicKey, k: LeanVaultKeys, wallet: PublicKey, index: number, others: PublicKey[] = []) =>
+  rix([s(payer), w(orderAddress(k.vault, wallet, index)), w(traderAddress(k.dex, wallet)), w(wallet), r(k.vault), w(k.book),
+    w(requestAddress(k.vault, wallet, false)), r(k.market), r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId), ...others.map(r)],
+    Buffer.from([R_TRIGGER_ORDER]));
+
+// ---- copy trading (router SetCopy 19, StopCopy 20, TriggerCopy 21) ----
+export const R_SET_COPY = 19, R_STOP_COPY = 20, R_TRIGGER_COPY = 21;
+export const COPY_MAGIC = Buffer.from("PRCOPY01");
+/** A follower's copy on a lean dex (keyed by the dex, as a v16 copy is by its market). */
+export const copyAddress = (dex: PublicKey, follower: PublicKey) => pda([Buffer.from("copy"), dex.toBuffer(), follower.toBuffer()], ROUTER_PROGRAM);
+export const decodeCopy = (d: Uint8Array) => ({ market: key(d, 8), follower: key(d, 40), leader: key(d, 72), ratioBps: Buffer.from(d).readUInt32LE(104) });
+/** SetCopy: follow `leader` at `ratioBps` of its leverage (10 XNT burned + 10 XNT to the leader on
+ *  X1 when the leader changes); `maxNotional` 0 = no limit. */
+export function setCopy(follower: PublicKey, dex: PublicKey, leader: PublicKey, ratioBps: number, maxNotional = 0n) {
+  const d = Buffer.alloc(13);
+  d.writeUInt8(R_SET_COPY, 0);
+  d.writeUInt32LE(ratioBps, 1);
+  d.writeBigUInt64LE(maxNotional, 5);
+  return rix([s(follower), w(copyAddress(dex, follower)), w(traderAddress(dex, follower)), w(leader), r(traderAddress(dex, leader)),
+    r(SystemProgram.programId), w(BURN)], d);
+}
+export const stopCopy = (follower: PublicKey, dex: PublicKey) => rix([s(follower), w(copyAddress(dex, follower))], Buffer.from([R_STOP_COPY]));
+/** TriggerCopy (anyone) on one lean vault; `others` = the markets of either account's other legs. */
+export const triggerCopy = (payer: PublicKey, k: LeanVaultKeys, follower: PublicKey, leader: PublicKey, others: PublicKey[] = [], size = 0n) =>
+  rix([s(payer), w(copyAddress(k.dex, follower)), w(traderAddress(k.dex, follower)), r(follower), r(k.vault), w(k.book),
+    w(requestAddress(k.vault, follower, false)), r(k.market), r(traderPortfolio(k.dex, follower)), r(traderAddress(k.dex, leader)),
+    r(traderPortfolio(k.dex, leader)), r(SystemProgram.programId), ...others.map(r)],
+    Buffer.concat([Buffer.from([R_TRIGGER_COPY]), i128le(size)]));
+
+// ---- liquidation shield (router SetShield 41, TriggerShield 42, RemoveShield 43) ----
+export const R_SET_SHIELD = 41, R_TRIGGER_SHIELD = 42, R_REMOVE_SHIELD = 43;
+export const SHIELD_MAGIC = Buffer.from("PRSHIELD");
+/** A wallet's shield on a lean dex. The wallet approves this address as delegate of its USDC
+ *  account (an SPL approval, for at most the total) in the same transaction as `setShield`. */
+export const shieldAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("shield"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
+export const decodeShield = (d: Uint8Array) => {
+  const b = Buffer.from(d.buffer, d.byteOffset, d.byteLength);
+  return { market: key(d, 8), wallet: key(d, 40), step: b.readBigUInt64LE(72), maxTotal: b.readBigUInt64LE(80), used: b.readBigUInt64LE(88), triggerBps: b.readUInt16LE(96) };
+};
+/** SetShield: steps of `step`, at most `maxTotal`, acting within `triggerBps` (50-5,000) of the
+ *  maintenance floor. */
+export function setShield(wallet: PublicKey, dex: PublicKey, step: bigint, maxTotal: bigint, triggerBps: number) {
+  const d = Buffer.alloc(19);
+  d.writeUInt8(R_SET_SHIELD, 0);
+  d.writeBigUInt64LE(step, 1);
+  d.writeBigUInt64LE(maxTotal, 9);
+  d.writeUInt16LE(triggerBps, 17);
+  return rix([s(wallet), w(shieldAddress(dex, wallet)), r(dex), r(SystemProgram.programId)], d);
+}
+export const removeShield = (wallet: PublicKey, dex: PublicKey) => rix([s(wallet), w(shieldAddress(dex, wallet))], Buffer.from([R_REMOVE_SHIELD]));
+/** TriggerShield on a lean dex (anyone): `source` = the wallet's approved token account,
+ *  `legMarkets` = the market of every leg of its account. */
+export const triggerShield = (payer: PublicKey, dex: PublicKey, mint: PublicKey, wallet: PublicKey, source: PublicKey, legMarkets: PublicKey[]) =>
+  rix([s(payer), w(shieldAddress(dex, wallet)), r(traderAddress(dex, wallet)), w(source), w(dex), w(traderPortfolio(dex, wallet)), r(mint),
+    w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM), ...legMarkets.map(r)], Buffer.from([R_TRIGGER_SHIELD]));

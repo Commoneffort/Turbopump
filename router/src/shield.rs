@@ -61,7 +61,10 @@ pub fn set_shield(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     writable(wallet)?;
     writable(shield_ai)?;
     key_is(system, &system_program::ID)?;
-    perc::expect_market(market)?;
+    // A v16 market, or a lean dex (a lean account's margin is on its dex).
+    if !crate::lean_core::is_lean_dex(market) {
+        perc::expect_market(market)?;
+    }
     let step = u64::from_le_bytes(data[..8].try_into().unwrap());
     let max_total = u64::from_le_bytes(data[8..16].try_into().unwrap());
     let trigger_bps = u16::from_le_bytes(data[16..18].try_into().unwrap());
@@ -122,6 +125,9 @@ fn near_liquidation(market: &[u8], portfolio: &[u8], tiers: Option<&state::Tiers
 /// kept for the layout: the router authority), 9 token program, 10 Percolator program; then optionally the trader's fee ledger, the market's tiers and
 /// the wallet's track record [w] (a deposit is booked in it).
 pub fn trigger_shield(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    if crate::lean_core::is_lean_dex(acc(accounts, 4)?) {
+        return trigger_lean(program_id, accounts);
+    }
     let (payer, shield_ai, trader_ai, source, collateral) = (acc(accounts, 0)?, acc(accounts, 1)?, acc(accounts, 2)?, acc(accounts, 3)?, acc(accounts, 4)?);
     let (portfolio, market, perc_vault, authority, token, percolator) = (acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?, acc(accounts, 9)?, acc(accounts, 10)?);
     signer(payer)?;
@@ -177,4 +183,59 @@ pub fn trigger_shield(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
     // put in is not profit, so a shield cannot make a record look better than it is.
     let sk = stats_address(program_id, &t.market, &t.wallet).0;
     social::book_flow_of(program_id, &t, accounts, accounts.iter().skip(11).find(|a| *a.key == sk).ok_or(RouterError::BadAccount), amount, 0)
+}
+
+/// TriggerShield on a lean dex: one step of margin from the wallet's token account straight into
+/// its main lean portfolio (the engine's deposit, the shield's address signing as the token
+/// account's delegate), when the account's equity (every leg at its market's mark) is under the
+/// engine's maintenance floor (every leg's maintenance margin, at least its market's dust floor)
+/// plus `trigger_bps` of it.
+///
+/// Accounts: 0 payer [s], 1 shield [w], 2 trader, 3 wallet's token account [w], 4 dex [w],
+/// 5 portfolio [w], 6 mint, 7 dex vault [w], 8 token program, 9 lean engine, then the market of
+/// every leg of the account.
+#[inline(never)]
+fn trigger_lean(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    use percolator_vault::lean;
+    let (payer, shield_ai, trader_ai, source, dex) = (acc(accounts, 0)?, acc(accounts, 1)?, acc(accounts, 2)?, acc(accounts, 3)?, acc(accounts, 4)?);
+    let (portfolio, mint, dex_vault, token, engine) = (acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?, acc(accounts, 9)?);
+    signer(payer)?;
+    for w in [shield_ai, source, dex, portfolio, dex_vault] {
+        writable(w)?;
+    }
+    key_is(token, &spl_token::ID)?;
+    key_is(engine, &lean::LEAN_PROGRAM_ID)?;
+    let mut s: Shield = load(shield_ai, program_id, SHIELD_MAGIC)?;
+    let (sk, sbump) = shield_address(program_id, &s.market, &s.wallet);
+    key_is(shield_ai, &sk)?;
+    let t = load_trader(program_id, trader_ai, &s.wallet)?;
+    if t.sub != 0 || t.market != s.market {
+        return Err(RouterError::BadAccount.into());
+    }
+    key_is(dex, &s.market)?;
+    key_is(portfolio, &t.portfolio)?;
+    let src = spl_token::state::Account::unpack(&source.try_borrow_data()?)?;
+    if src.owner != s.wallet {
+        return Err(RouterError::BadAccount.into());
+    }
+    if src.delegate != solana_program::program_option::COption::Some(sk) {
+        return Err(RouterError::ShieldSpent.into());
+    }
+    if !crate::lean_core::near_maintenance(portfolio, accounts.get(10..).unwrap_or(&[]), s.trigger_bps)? {
+        return Err(RouterError::ShieldNotNeeded.into());
+    }
+    let amount = s.step.min(s.max_total.saturating_sub(s.used)).min(src.delegated_amount).min(src.amount);
+    if amount == 0 {
+        return Err(RouterError::ShieldSpent.into());
+    }
+    invoke_signed(
+        &lean::deposit(dex.key, mint.key, portfolio.key, &sk, source.key, amount),
+        &[dex.clone(), portfolio.clone(), shield_ai.clone(), source.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()],
+        &[&[SEED_SHIELD, s.market.as_ref(), s.wallet.as_ref(), &[sbump]]],
+    )?;
+    s.used = s.used.saturating_add(amount);
+    s.last = Clock::get()?.unix_timestamp;
+    store(shield_ai, &s)?;
+    msg!("shield {} {}", s.wallet, amount);
+    Ok(())
 }

@@ -568,6 +568,9 @@ pub fn copy_due(held: i128, target: i128, price: u64) -> bool {
 /// that asset is the one followed). Data: size (i128, 0 = the whole difference).
 #[inline(never)]
 pub(crate) fn trigger_copy(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    if crate::lean_core::is_lean_vault(acc(accounts, 4)?) {
+        return crate::lean_core::trigger_copy(program_id, accounts, data);
+    }
     let payer = acc(accounts, 0)?;
     let copy_ai = acc(accounts, 1)?;
     let trader_ai = acc(accounts, 2)?;

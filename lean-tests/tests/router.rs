@@ -373,3 +373,316 @@ fn one_account_cross_margined_across_two_markets() {
     v.e.send(&[ix], &[&t.wallet]).expect("LeanWithdraw with two legs");
     assert_eq!(v.e.token_balance(&to), 600 * S);
 }
+
+const R_PLACE_ORDER: u8 = 12;
+const R_TRIGGER_ORDER: u8 = 14;
+const ORDER_STOP: u8 = 0;
+const ORDER_TAKE: u8 = 1;
+const ORDER_LIMIT: u8 = 3;
+const ORDER_CROSS: u8 = 6;
+
+fn order_addr(v: &V, t: &T, index: u8) -> Address {
+    pda(&[b"order", v.vault.as_ref(), t.wallet.pubkey().as_ref(), &[index]], &ROUTER_ID)
+}
+fn place_order(v: &mut V, t: &T, index: u8, kind: u8, reduce_only: bool, size: i128, trigger: u64, interval: i64, slices: u32) -> Result<u64, String> {
+    let mut d = vec![R_PLACE_ORDER, index, kind, reduce_only as u8];
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&trigger.to_le_bytes());
+    d.extend_from_slice(&interval.to_le_bytes());
+    d.extend_from_slice(&slices.to_le_bytes());
+    d.extend_from_slice(&0i64.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&t.wallet.pubkey()),
+            w(&t.trader),
+            r(&v.vault),
+            r(&book(v)),
+            w(&order_addr(v, t, index)),
+            r(&v.market),
+            r(&t.portfolio),
+            r(&SYSTEM),
+        ],
+        data: d,
+    };
+    v.e.send(&[ix], &[&t.wallet])
+}
+fn trigger_order(v: &mut V, t: &T, index: u8, keeper: &Keypair) -> Result<u64, String> {
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&keeper.pubkey()),
+            w(&order_addr(v, t, index)),
+            w(&t.trader),
+            w(&t.wallet.pubkey()),
+            r(&v.vault),
+            w(&book(v)),
+            w(&request_addr(v, &t.wallet.pubkey(), false)),
+            r(&v.market),
+            r(&t.portfolio),
+            r(&SYSTEM),
+        ],
+        data: vec![R_TRIGGER_ORDER],
+    };
+    v.e.send(&[ix], &[keeper])
+}
+/// Fills the order's queued request at `price` (the order account at 15).
+fn fill_order(v: &mut V, t: &T, index: u8, price: u64, executor: &Keypair) {
+    let s0 = v.e.slot() + 8;
+    v.e.set_slot(s0);
+    advance(v, price).expect("Advance");
+    for _ in 0..50 {
+        v.e.next_slot();
+        let mut ix = Instruction {
+            program_id: ROUTER_ID,
+            accounts: vec![
+                s(&executor.pubkey()),
+                w(&request_addr(v, &t.wallet.pubkey(), false)),
+                w(&t.trader),
+                w(&t.wallet.pubkey()),
+                w(&book(v)),
+                w(&v.vault),
+                w(&v.e.dex),
+                w(&v.market),
+                w(&t.portfolio),
+                w(&v.lp),
+                r(&v.lp_owner),
+                r(&v.oracle),
+                r(&v.router_auth),
+                r(&VAULT_ID),
+                r(&lean::LEAN_PROGRAM_ID),
+            ],
+            data: vec![R_LEAN_FILL],
+        };
+        ix.accounts.push(w(&order_addr(v, t, index)));
+        match v.e.send(&[ix], &[executor]) {
+            Ok(cu) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => {
+                println!("LeanFill (order): {cu} CU");
+                return;
+            }
+            Ok(_) => {}
+            Err(e) if e.contains("Custom(") => continue,
+            Err(e) => panic!("fill: {e}"),
+        }
+    }
+    panic!("order fill never converged");
+}
+/// The mark taken to `price` with nothing queued (the book takes any newer median).
+fn move_mark(v: &mut V, price: u64) {
+    let s0 = v.e.slot() + 200;
+    v.e.set_slot(s0);
+    advance(v, price).expect("Advance with an empty book");
+}
+
+#[test]
+fn standing_orders_on_a_lean_vault() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    trade(&mut v, &t, 10 * S as i128, 101 * S, &exec);
+    assert_eq!(position(&v, &t.portfolio), 10 * S as i128);
+
+    // Orders on another asset or on liquidations read v16 data: refused on a lean market.
+    assert!(place_order(&mut v, &t, 5, ORDER_CROSS, false, S as i128, 50 * S, 1, 1).is_err(), "cross order on lean");
+    // Take-profit at 105 and stop at 95 on the long.
+    place_order(&mut v, &t, 0, ORDER_TAKE, true, 0, 105 * S, 0, 0).expect("take-profit");
+    place_order(&mut v, &t, 1, ORDER_STOP, true, 0, 95 * S, 0, 0).expect("stop");
+    assert!(trigger_order(&mut v, &t, 0, &exec).is_err(), "take-profit not reached at 101");
+
+    move_mark(&mut v, 106 * S);
+    assert!(trigger_order(&mut v, &t, 1, &exec).is_err(), "stop not reached at 106");
+    trigger_order(&mut v, &t, 0, &exec).expect("take-profit triggers at 106");
+    fill_order(&mut v, &t, 0, 106 * S, &exec);
+    assert_eq!(position(&v, &t.portfolio), 0, "take-profit closed the long");
+    assert!(gone(&v, &order_addr(&v, &t, 0)), "a filled take-profit is removed");
+    // The stop has nothing left to protect: triggering it removes it.
+    trigger_order(&mut v, &t, 1, &exec).expect("stop cleanup");
+    assert!(gone(&v, &order_addr(&v, &t, 1)), "stop removed");
+
+    // A limit buy of 5 at 100: not at 106, filled at 99.
+    place_order(&mut v, &t, 2, ORDER_LIMIT, false, 5 * S as i128, 100 * S, 0, 0).expect("limit");
+    assert!(trigger_order(&mut v, &t, 2, &exec).is_err(), "limit not reached at 106");
+    move_mark(&mut v, 99 * S);
+    trigger_order(&mut v, &t, 2, &exec).expect("limit triggers at 99");
+    fill_order(&mut v, &t, 2, 99 * S, &exec);
+    assert_eq!(position(&v, &t.portfolio), 5 * S as i128, "limit bought 5");
+    assert!(gone(&v, &order_addr(&v, &t, 2)), "a fully filled limit is removed");
+    assert_eq!(v.e.market(&v.market).mark, 99 * S);
+}
+
+const R_SET_COPY: u8 = 19;
+const R_TRIGGER_COPY: u8 = 21;
+
+fn copy_addr(v: &V, follower: &T) -> Address {
+    pda(&[b"copy", v.e.dex.as_ref(), follower.wallet.pubkey().as_ref()], &ROUTER_ID)
+}
+fn trigger_copy(v: &mut V, follower: &T, leader: &T, keeper: &Keypair) -> Result<u64, String> {
+    let mut d = vec![R_TRIGGER_COPY];
+    d.extend_from_slice(&0i128.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&keeper.pubkey()),
+            w(&copy_addr(v, follower)),
+            w(&follower.trader),
+            r(&follower.wallet.pubkey()),
+            r(&v.vault),
+            w(&book(v)),
+            w(&request_addr(v, &follower.wallet.pubkey(), false)),
+            r(&v.market),
+            r(&follower.portfolio),
+            r(&leader.trader),
+            r(&leader.portfolio),
+            r(&SYSTEM),
+        ],
+        data: d,
+    };
+    v.e.send(&[ix], &[keeper])
+}
+
+#[test]
+fn copy_trading_on_a_lean_vault() {
+    let (mut v, _, _, _) = setup();
+    let leader = open_trader(&mut v, 1_000 * S);
+    let follower = open_trader(&mut v, 1_000 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    v.e.svm.airdrop(&follower.wallet.pubkey(), 30_000_000_000).unwrap();
+
+    // Copy at 100% of the leader's leverage (fees: one burned, one to the leader).
+    let mut d = vec![R_SET_COPY];
+    d.extend_from_slice(&10_000u32.to_le_bytes());
+    d.extend_from_slice(&0u64.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&follower.wallet.pubkey()),
+            w(&copy_addr(&v, &follower)),
+            w(&follower.trader),
+            w(&leader.wallet.pubkey()),
+            r(&leader.trader),
+            r(&SYSTEM),
+            w(&BURN),
+        ],
+        data: d,
+    };
+    v.e.send(&[ix], &[&follower.wallet]).expect("SetCopy");
+    assert!(trigger_copy(&mut v, &follower, &leader, &exec).is_err(), "leader flat: nothing to copy");
+
+    trade(&mut v, &leader, 10 * S as i128, 101 * S, &exec);
+    trigger_copy(&mut v, &follower, &leader, &exec).expect("TriggerCopy");
+    trade_queued(&mut v, &follower, 101 * S, &exec);
+    let got = position(&v, &follower.portfolio);
+    println!("follower holds {got} after the leader's {}", position(&v, &leader.portfolio));
+    // The leader's leverage on the follower's equity: a little over 10, as the leader paid the
+    // trade's spread and fee out of its equity and the follower had not yet.
+    assert!((10 * S as i128..=10 * S as i128 + S as i128 / 20).contains(&got), "copied size {got}");
+    assert!(trigger_copy(&mut v, &follower, &leader, &exec).is_err(), "in line: nothing more");
+
+    // The leader closes: the follower follows out.
+    trade(&mut v, &leader, -(10 * S as i128), 102 * S, &exec);
+    trigger_copy(&mut v, &follower, &leader, &exec).expect("TriggerCopy out");
+    trade_queued(&mut v, &follower, 102 * S, &exec);
+    assert_eq!(position(&v, &follower.portfolio), 0, "follower out with the leader");
+}
+
+/// Fills an already-queued request of `t` (a copy's) at `price`.
+fn trade_queued(v: &mut V, t: &T, price: u64, executor: &Keypair) {
+    let s0 = v.e.slot() + 8;
+    v.e.set_slot(s0);
+    advance(v, price).expect("Advance");
+    for _ in 0..50 {
+        v.e.next_slot();
+        match fill(v, t, executor) {
+            Ok(_) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => return,
+            Ok(_) => {}
+            Err(e) if e.contains("Custom(") => continue,
+            Err(e) => panic!("fill: {e}"),
+        }
+    }
+    panic!("queued fill never converged");
+}
+
+const R_SET_SHIELD: u8 = 41;
+const R_TRIGGER_SHIELD: u8 = 42;
+
+/// Walks the lean market's mark to `price` (one router advance a slot, each one engine step),
+/// after time for such a move (the router's price band refuses a jump in a fraction of a second).
+fn walk_mark(v: &mut V, price: u64) {
+    let s0 = v.e.slot() + 600;
+    v.e.set_slot(s0);
+    for _ in 0..60 {
+        if v.e.market(&v.market).mark == price {
+            return;
+        }
+        v.e.next_slot();
+        advance(v, price).expect("Advance");
+    }
+    panic!("mark never reached {price}");
+}
+
+#[test]
+fn liquidation_shield_on_a_lean_account() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 100 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    trade(&mut v, &t, 9 * S as i128, 100 * S, &exec);
+    assert_eq!(position(&v, &t.portfolio), 9 * S as i128);
+
+    // The wallet's own USDC, approved to the shield (its delegate) for at most 30.
+    let dex = v.e.dex;
+    let shield = pda(&[b"shield", dex.as_ref(), t.wallet.pubkey().as_ref()], &ROUTER_ID);
+    let src = v.e.token_account(&t.wallet.pubkey(), 50 * S);
+    let mut approve = vec![4u8];
+    approve.extend_from_slice(&(30 * S).to_le_bytes());
+    let ix = Instruction { program_id: TOKEN_PROGRAM, accounts: vec![w(&src), r(&shield), s(&t.wallet.pubkey())], data: approve };
+    v.e.send(&[ix], &[&t.wallet]).expect("Approve");
+    // Steps of 10, at most 30, acting within 20% of the maintenance floor.
+    let mut d = vec![R_SET_SHIELD];
+    d.extend_from_slice(&(10 * S).to_le_bytes());
+    d.extend_from_slice(&(30 * S).to_le_bytes());
+    d.extend_from_slice(&2_000u16.to_le_bytes());
+    let ix = Instruction { program_id: ROUTER_ID, accounts: vec![s(&t.wallet.pubkey()), w(&shield), r(&dex), r(&SYSTEM)], data: d };
+    v.e.send(&[ix], &[&t.wallet]).expect("SetShield on a lean dex");
+
+    let trigger = |v: &mut V| {
+        let ix = Instruction {
+            program_id: ROUTER_ID,
+            accounts: vec![
+                s(&exec.pubkey()),
+                w(&shield),
+                r(&t.trader),
+                w(&src),
+                w(&dex),
+                w(&t.portfolio),
+                r(&v.e.mint),
+                w(&lean::dex_vault(&dex).0),
+                r(&TOKEN_PROGRAM),
+                r(&lean::LEAN_PROGRAM_ID),
+                r(&v.market),
+            ],
+            data: vec![R_TRIGGER_SHIELD],
+        };
+        v.e.send(&[ix], &[&exec])
+    };
+    let cap = |v: &V| v.e.portfolio(&t.portfolio).capital;
+    assert!(trigger(&mut v).is_err(), "healthy account: shield not needed");
+
+    walk_mark(&mut v, 95 * S);
+    let before = cap(&v);
+    trigger(&mut v).expect("near the floor: the shield adds a step");
+    assert_eq!(cap(&v), before + 10 * S, "one step of 10 into the account");
+    assert_eq!(v.e.token_balance(&src), 40 * S, "from the wallet's own USDC");
+    // Thieves: the shield moves only into the wallet's own account.
+    let other = open_trader(&mut v, 10 * S);
+    let mut ix_bad = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&exec.pubkey()), w(&shield), r(&other.trader), w(&src), w(&dex), w(&other.portfolio), r(&v.e.mint), w(&lean::dex_vault(&dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
+        data: vec![R_TRIGGER_SHIELD],
+    };
+    assert!(v.e.send(&[ix_bad.clone()], &[&exec]).is_err(), "another account");
+    ix_bad.accounts[2] = r(&t.trader);
+    assert!(v.e.send(&[ix_bad], &[&exec]).is_err(), "another portfolio");
+}

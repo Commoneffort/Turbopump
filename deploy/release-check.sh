@@ -22,8 +22,15 @@ echo "tests: pass"
 
 build() { # network features out
   rm -rf "$3"
-  cargo build-sbf --tools-version v1.53 --features "$2" --sbf-out-dir "$3" >/dev/null 2>&1
-  (cd router && cargo build-sbf --tools-version v1.53 --features "$2" --sbf-out-dir "../$3" >/dev/null 2>&1)
+  log=$(mktemp)
+  cargo build-sbf --tools-version v1.53 --features "$2" --sbf-out-dir "$3" >"$log" 2>&1
+  (cd router && cargo build-sbf --tools-version v1.53 --features "$2" --sbf-out-dir "../$3" >>"$log" 2>&1)
+  # A stack frame over SBF's 4 KB only warns, and the program overwrites its own values at run
+  # time: never a release.
+  if grep -E "overflows the maximum allowed frame|overwrites values in the frame" "$log" | sort -u | head -5 | grep .; then
+    rm -f "$log"; echo "$1 build ($2): stack frame too large: not a release"; exit 1
+  fi
+  rm -f "$log"
 }
 for net in devnet x1; do
   case $net in devnet) F=devnet ;; x1) F=devnet,x1 ;; esac
