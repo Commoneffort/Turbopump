@@ -382,8 +382,9 @@ pub fn lean_push_mark(program_id: &Pubkey, accounts: &[AccountInfo], price: u64)
     push(vault_ai.key, &x, market, oracle, engine, price)
 }
 
-/// LeanHeartbeat: anyone keeps a quiet market's price alive with the router's current median, once
-/// the price is half its `max_staleness` old (so it never competes with the router's pushes).
+/// LeanHeartbeat: anyone keeps a quiet market's price alive with the router's current median (one
+/// step toward it, as far as the engine's clamp allows), once the price is half its
+/// `max_staleness` old (so it never competes with the router's pushes).
 ///
 /// Accounts: 0 vault, 1 lean market [w], 2 oracle authority, 3 the router's report, 4 engine.
 pub fn lean_heartbeat(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
@@ -402,7 +403,8 @@ pub fn lean_heartbeat(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
         return Err(VaultError::InvalidParams.into());
     }
     let price = current_median(report, &v.oracle_feeds[0], now)?;
-    push(vault_ai.key, &x, market, oracle, engine, price)
+    // One step toward it (the engine refuses a larger move; the next heartbeat goes on).
+    push(vault_ai.key, &x, market, oracle, engine, m.next_step(now, price))
 }
 
 /// LeanTrade: the router fills a trader against the vault at the market's mark plus the vault's

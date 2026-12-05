@@ -8,6 +8,7 @@
 use litesvm::LiteSVM;
 #[path = "../../../src/lean.rs"]
 pub mod lean;
+pub mod vaultenv;
 use solana_account::Account;
 use solana_address::Address;
 use solana_clock::Clock;

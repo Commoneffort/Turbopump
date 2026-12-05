@@ -596,6 +596,18 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
         TAG_OPEN_LEDGER => carry::open_ledger(program_id, accounts),
         TAG_PAY_FEES => carry::pay_fees(program_id, accounts),
         TAG_REFRESH_RECORD => social::refresh_record(program_id, accounts),
+        lean_core::TAG_LEAN_OPEN_ACCOUNT => lean_core::open_account(program_id, accounts, rest),
+        lean_core::TAG_LEAN_WITHDRAW => lean_core::withdraw(program_id, accounts, u64_at(0)?),
+        lean_core::TAG_LEAN_REQUEST => {
+            let b = rest.get(..16).ok_or(RouterError::InvalidInstruction)?;
+            let reduce_only = match rest.get(16..) {
+                None | Some([]) => false,
+                Some([f]) if *f <= 1 => *f == 1,
+                _ => return Err(RouterError::InvalidInstruction.into()),
+            };
+            lean_core::request(program_id, accounts, i128::from_le_bytes(b.try_into().unwrap()), reduce_only)
+        }
+        lean_core::TAG_LEAN_FILL => lean_core::fill(program_id, accounts),
         _ => Err(RouterError::InvalidInstruction.into()),
     }
 }
@@ -708,6 +720,7 @@ pub mod session;
 pub mod shield;
 pub mod liqtape;
 pub mod reporters;
+pub mod lean_core;
 
 // ---- accounts ----
 
@@ -998,7 +1011,7 @@ fn open_book(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     signer(payer)?;
     writable(book_ai)?;
     key_is(system, &system_program::ID)?;
-    let v = load_vault(vault_ai)?;
+    let v = lean_core::load_any_vault(vault_ai)?;
     let (bk, bump) = book_address(program_id, vault_ai.key);
     key_is(book_ai, &bk)?;
     create_pda(payer, book_ai, system, program_id, BOOK_ACCOUNT_LEN, 0, &[SEED_BOOK, vault_ai.key.as_ref(), &[bump]])?;
@@ -1309,7 +1322,7 @@ fn enqueue<'a>(
     deposit: u64,
 ) -> ProgramResult {
     let delay = if SLOT_TIME {
-        let v = load_vault(vault_ai)?;
+        let v = lean_core::load_any_vault(vault_ai)?;
         request_delay(risk::dial(b.price_dial, tier_of_feed(&v.oracle_feeds[0]), Clock::get()?.unix_timestamp))
     } else {
         DELAY_SECS
@@ -2059,15 +2072,24 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     writable(book_ai)?;
     writable(market)?;
     key_is(vault_program, &percolator_vault::id())?;
-    key_is(percolator, &PERCOLATOR_PROGRAM_ID)?;
+    // A lean vault (`lean_core`): account 3 is its lean market, 6 the lean engine and 7 the
+    // vault's oracle authority; the price is checked the same way.
+    let lean_x = if lean_core::is_lean_vault(vault_ai) { Some(lean_core::load_lean(vault_ai)?) } else { None };
+    key_is(percolator, if lean_x.is_some() { &percolator_vault::lean::LEAN_PROGRAM_ID } else { &PERCOLATOR_PROGRAM_ID })?;
     let (ak, abump) = authority_address(program_id);
     key_is(authority, &ak)?;
-    let v = load_vault(vault_ai)?;
+    let v = match &lean_x {
+        Some((v, _)) => *v,
+        None => load_vault(vault_ai)?,
+    };
     let mut b: Book = load_book(book_ai, program_id)?;
     if b.vault != *vault_ai.key {
         return Err(RouterError::BadAccount.into());
     }
-    key_is(market, &v.market)?;
+    match &lean_x {
+        Some((_, x)) => key_is(market, &x.market)?,
+        None => key_is(market, &v.market)?,
+    }
     let reported = reporter::is_report(pyth_ai);
     let u = if reported {
         reporter::read(pyth_ai, &v.oracle_feeds[0])
@@ -2128,7 +2150,7 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     }
     // Lazy settlement (`lazy`): the vault's price range, when passed, restarts if every account
     // is up to date now, and takes this mark in below.
-    let range_ai = lazy::find(program_id, accounts, vault_ai.key);
+    let range_ai = if lean_x.is_some() { None } else { lazy::find(program_id, accounts, vault_ai.key) };
     let mut range = match range_ai {
         Some(ai) => {
             let mut r: PriceRange = load(ai, program_id, RANGE_MAGIC)?;
@@ -2137,6 +2159,12 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
         }
         None => None,
     };
+    if lean_x.is_some() {
+        // One step toward the new mark now (fills step on until the market reaches it).
+        let oracle = acc(accounts, 7)?;
+        key_is(oracle, &percolator_vault::processor::lean_vault::oracle_address(&percolator_vault::id(), vault_ai.key).0)?;
+        lean_core::step_toward(authority, abump, vault_ai, market, oracle, percolator, vault_program, price)?;
+    } else {
     let mut data = vec![TAG_PUSH_MARK];
     data.extend_from_slice(&price.to_le_bytes());
     data.extend_from_slice(&observation_sequence.to_le_bytes());
@@ -2155,6 +2183,7 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
         &[authority.clone(), vault_ai.clone(), market.clone(), percolator.clone(), vault_program.clone()],
         &[&[SEED_AUTHORITY, &[abump]]],
     )?;
+    }
     if let (Some(ai), Some(r)) = (range_ai, range.as_mut()) {
         lazy::take_mark(r, mark_at, at, price);
         store(ai, r)?;
@@ -2517,7 +2546,7 @@ fn request_settle(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     key_is(vault_program, &percolator_vault::id())?;
     let (ak, abump) = authority_address(program_id);
     key_is(authority, &ak)?;
-    let v = load_vault(vault_ai)?;
+    let v = lean_core::load_any_vault(vault_ai)?;
     let mut b: Book = load_book(book_ai, program_id)?;
     if b.vault != *vault_ai.key {
         return Err(RouterError::BadAccount.into());
@@ -2572,7 +2601,10 @@ fn settle(program_id: &Pubkey, accounts: &[AccountInfo], frontier: u64) -> Progr
     let authority = acc(accounts, 4)?;
     let vault_ai = acc(accounts, 5)?;
     let market = acc(accounts, 6)?;
-    let vault_program = acc(accounts, 16)?;
+    // A lean vault: its `LeanRollEpoch` accounts 1..=14 are 5..=18, then 19 vault program,
+    // 20 the vault's oracle authority.
+    let lean_x = if lean_core::is_lean_vault(vault_ai) { Some(lean_core::load_lean(vault_ai)?) } else { None };
+    let vault_program = acc(accounts, if lean_x.is_some() { 19 } else { 16 })?;
     signer(executor)?;
     for w in [executor, request_ai, wallet, book_ai] {
         writable(w)?;
@@ -2583,7 +2615,10 @@ fn settle(program_id: &Pubkey, accounts: &[AccountInfo], frontier: u64) -> Progr
     let r: Request = load(request_ai, program_id, REQUEST_MAGIC)?;
     key_is(wallet, &r.wallet)?;
     let mut b: Book = load_book(book_ai, program_id)?;
-    let v = load_vault(vault_ai)?;
+    let v = match &lean_x {
+        Some((v, _)) => *v,
+        None => load_vault(vault_ai)?,
+    };
     if r.kind != KIND_SETTLE || r.vault != *vault_ai.key || b.vault != *vault_ai.key {
         return Err(RouterError::BadAccount.into());
     }
@@ -2591,10 +2626,21 @@ fn settle(program_id: &Pubkey, accounts: &[AccountInfo], frontier: u64) -> Progr
     if !mark_at_target(&b, r.target_time) {
         return Err(RouterError::NotAtTarget.into());
     }
-    perc::expect_market(market)?;
-    let (_, effective, _) = perc::asset_price(&market.try_borrow_data()?, v.asset_index)?;
-    if effective != b.mark_price {
-        return Err(RouterError::NotConverged.into());
+    if let Some((_, x)) = &lean_x {
+        let lean_market = acc(accounts, 7)?;
+        let oracle = acc(accounts, 20)?;
+        key_is(lean_market, &x.market)?;
+        key_is(oracle, &percolator_vault::processor::lean_vault::oracle_address(&percolator_vault::id(), vault_ai.key).0)?;
+        let step = lean_core::step_toward(authority, abump, vault_ai, lean_market, oracle, acc(accounts, 16)?, vault_program, b.mark_price)?;
+        if step != lean_core::Step::Converged {
+            return lean_core::not_yet(step);
+        }
+    } else {
+        perc::expect_market(market)?;
+        let (_, effective, _) = perc::asset_price(&market.try_borrow_data()?, v.asset_index)?;
+        if effective != b.mark_price {
+            return Err(RouterError::NotConverged.into());
+        }
     }
 
     // RollEpoch with the executor as its cranker and the router's authority as account 15.
@@ -2606,8 +2652,10 @@ fn settle(program_id: &Pubkey, accounts: &[AccountInfo], frontier: u64) -> Progr
     }
     metas.push(AccountMeta::new_readonly(ak, true));
     infos.push(authority.clone());
-    let mut data = vec![percolator_vault::processor::TAG_ROLL_EPOCH];
-    data.extend_from_slice(&frontier.to_le_bytes());
+    let mut data = if lean_x.is_some() { vec![percolator_vault::processor::lean_vault::TAG_LEAN_ROLL_EPOCH] } else { vec![percolator_vault::processor::TAG_ROLL_EPOCH] };
+    if lean_x.is_none() {
+        data.extend_from_slice(&frontier.to_le_bytes());
+    }
     invoke_signed(&Instruction { program_id: percolator_vault::id(), accounts: metas, data }, &infos, &[&[SEED_AUTHORITY, &[abump]]])?;
 
     book_remove(book_ai, &mut b, r.id)?;
@@ -2673,7 +2721,7 @@ fn expire(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let dead = r.kind == KIND_SETTLE
         && match accounts.get(5) {
             Some(vault_ai) if *vault_ai.key == r.vault => {
-                let v = vstate::load_vault(vault_ai, &percolator_vault::id())?;
+                let v = vstate::load_vault_any(vault_ai, &percolator_vault::id())?;
                 let over = Clock::get()?.slot >= v.epoch_start_slot.saturating_add(v.epoch_len_slots);
                 !over || (v.pending_deposit_assets == 0 && v.pending_withdraw_shares == 0)
             }

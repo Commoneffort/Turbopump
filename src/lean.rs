@@ -309,6 +309,16 @@ impl MarketView {
         let bps = if slot == self.last_oracle_slot + 1 && self.max_move_bps > 1 { self.max_move_bps / 2 } else { self.max_move_bps };
         ((self.mark as u128 * bps as u128 / BPS_DEN as u128) as u64).max(1)
     }
+    /// The price one oracle step at `slot` can set on the way to `target`: `target` itself on an
+    /// empty market or within the step, else the mark moved by the largest step allowed (the
+    /// engine refuses, rather than clamps, a step that is too large).
+    pub fn next_step(&self, slot: u64, target: u64) -> u64 {
+        if self.snaps() {
+            return target;
+        }
+        let step = self.max_step(slot);
+        if target > self.mark { self.mark.saturating_add(step).min(target) } else { self.mark.saturating_sub(step).max(target) }
+    }
     /// With no open interest the engine sets any price at once; otherwise it is clamped.
     pub fn snaps(&self) -> bool {
         self.oi_long == 0 && self.oi_short == 0

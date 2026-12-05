@@ -1,0 +1,162 @@
+// Keeper and executor for the lean v2 vaults (Stage 1, 2026-12-05). Everything it does is
+// permissionless; it only spends its own fees (and earns request bonds and liquidation fees):
+//
+// - Advance: a vault's book takes the reporters' latest median when a queued request needs it.
+// - Fill / Settle: each request whose price the mark holds, one engine step a slot until the
+//   lean market reaches it (a step is kept even when the fill has to wait for the next slot).
+// - Expire: requests past their grace.
+// - Epochs: a flat vault rolls directly; one holding a position queues a settlement at a delayed
+//   price; when the leavers cannot be paid with the position open, RequireFlat.
+// - Heartbeat: a quiet market's price, before the engine would let anyone wind it down.
+// - TopUp: a thin LP gets the vault's cash reserve. Harvest: the fee rewards into the vault.
+// - Liquidations: any portfolio on the dex under its maintenance margin on a vault's market is
+//   taken over by that vault (`LeanLiquidate`, paid the engine's fee).
+//
+// Config: deploy/<network>.lean.json { dex, mint, vaults: [{ feed, market }] }.
+// Run: NETWORK=x1-testnet RPC=... KEYPAIR=... npx tsx scripts/lean-keeper.ts
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+import * as C from "../src/chain";
+import * as L from "../src/lean";
+
+const NETWORK = process.env.NETWORK ?? "x1-testnet";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG = process.env.LEAN_CONFIG ?? `${HERE}/../../deploy/${NETWORK}.lean.json`;
+const cfg = JSON.parse(fs.readFileSync(CONFIG, "utf8"));
+const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed", disableRetryOnRateLimit: true });
+const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
+  process.env.KEYPAIR ?? `${process.env.HOME}/.config/solana/percolator-x1/deployer.json`, "utf8"))));
+const POLL_MS = Number(process.env.POLL_MS ?? 800);
+const LIQ_SCAN_MS = Number(process.env.LIQ_SCAN_MS ?? 10_000);
+const GRACE_SLOTS = 250n;
+const HARVEST_MIN = 1_000_000n; // 1 USDC of accrued rewards
+const TOPUP_BELOW_BPS = 4_000n;
+const dex = new PublicKey(cfg.dex);
+const mint = new PublicKey(cfg.mint);
+const keys: L.LeanVaultKeys[] = cfg.vaults.map((v: any) => L.leanVaultKeys(dex, v.feed, new PublicKey(v.market)));
+const feeTo = getAssociatedTokenAddressSync(mint, payer.publicKey);
+const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+async function send(label: string, ixs: TransactionInstruction[], cu = 400_000): Promise<string | null> {
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: cu }), ...ixs);
+  tx.feePayer = payer.publicKey;
+  try {
+    tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+    tx.sign(payer);
+    const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 2 });
+    await conn.confirmTransaction(sig, "confirmed");
+    log(label, "ok", sig.slice(0, 12));
+    return sig;
+  } catch (e: any) {
+    const m = String(e?.message ?? e);
+    const code = m.match(/custom program error: (0x[0-9a-f]+)/)?.[1] ?? m.slice(0, 120);
+    log(label, "failed", code);
+    return null;
+  }
+}
+
+/** Every market a portfolio's legs are on, fetched (with `known` reused). */
+async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMarket>) {
+  const want = [...new Set(pfls.flatMap(p => p.legs.map(l => l.market.toBase58())))].filter(k => !known.has(k));
+  for (let i = 0; i < want.length; i += 100) {
+    const infos = await conn.getMultipleAccountsInfo(want.slice(i, i + 100).map(k => new PublicKey(k)));
+    infos.forEach((a, j) => a && known.set(want[i + j], L.decodeMarket(a.data)));
+  }
+  return known;
+}
+
+async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
+  const [va, ma, ba, ra, la] = await conn.getMultipleAccountsInfo([k.vault, k.market, k.book, k.report, k.lp]);
+  if (!va || !ma || !ba || !la) return;
+  const v = C.decodeVault(k.vault, va.data);
+  const m = L.decodeMarket(ma.data);
+  const book = L.decodeBook(ba.data);
+  const lp = L.decodePortfolio(la.data);
+  const lpLeg = lp.legs.find(l => l.market.equals(k.market));
+  const lpSize = lpLeg ? L.legSize(lpLeg, m) : 0n;
+
+  // 1. Requests: advance to the median a waiting request needs, then fill / settle / expire.
+  if (book.entries.length) {
+    const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
+    if (ra) {
+      const rd = Buffer.from(ra.data);
+      const posted = rd.readBigUInt64LE(72), prev = rd.readBigUInt64LE(80);
+      const fits = earliest > posted || (prev < BigInt(earliest) && BigInt(earliest) <= posted);
+      if (posted > BigInt(book.markPublish) && fits && earliest <= posted) await send(`advance ${k.feedHex.slice(0, 6)}`, [L.advance(k)]);
+    }
+    const reqs = await conn.getMultipleAccountsInfo(book.entries.map(e => e.request));
+    for (let i = 0; i < book.entries.length; i++) {
+      const e = book.entries[i], ra2 = reqs[i];
+      if (!ra2) continue;
+      const r = L.decodeRequest(ra2.data);
+      if (L.markAtTarget(book, e.target)) {
+        if (r.kind === 1) {
+          await send(`settle ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.settle(payer.publicKey, r.wallet, k, mint, v.epoch)]);
+        } else if (r.kind === 0) {
+          const pa = await conn.getAccountInfo(L.traderPortfolio(dex, r.wallet));
+          const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
+          await send(`fill ${r.id} size ${r.size}`, [L.fill(payer.publicKey, k, r.wallet, others)]);
+        }
+      } else if (slot > BigInt(e.target) + GRACE_SLOTS) {
+        const trader = r.kind === 1 ? k.book : L.traderAddress(dex, r.wallet);
+        await send(`expire ${r.id}`, [L.expire(payer.publicKey, e.request, trader, r.wallet, k.book)]);
+      }
+    }
+  }
+
+  // 2. The epoch.
+  const over = slot >= v.epochStart + v.epochLen;
+  if (over && (v.pendingDeposit > 0n || v.pendingWithdraw > 0n)) {
+    if (lpSize === 0n) {
+      const ok = await send(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.rollFlat(payer.publicKey, k, mint, v.epoch)]);
+      if (!ok && !v.needsFlat) await send("require-flat", [L.requireFlat(k)]);
+    } else if (!book.entries.some(e => e.request.equals(L.requestAddress(k.vault, payer.publicKey, true))) && v.frozenUntil < Date.now() / 1000) {
+      await send(`request-settle ${k.feedHex.slice(0, 6)}`, [L.requestSettle(payer.publicKey, k)]);
+    }
+  }
+
+  // 3. Heartbeat, top-up, harvest.
+  if (slot > m.lastOracleSlot + m.maxStaleness / 2n + 10n) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [L.heartbeat(k)]);
+  if (lpSize !== 0n && lpLeg) {
+    const eq = lp.capital + lp.totalLockedMm + L.legPnl(lpLeg, m);
+    if (eq * 10_000n < v.lastNav * TOPUP_BELOW_BPS) await send("top-up", [L.topUp(k, mint)]);
+  }
+  if (m.rewardAccrued >= HARVEST_MIN) await send(`harvest ${m.rewardAccrued}`, [L.harvest(k, mint)]);
+}
+
+let lastScan = 0;
+async function scanLiquidations() {
+  if (Date.now() - lastScan < LIQ_SCAN_MS) return;
+  lastScan = Date.now();
+  const accts = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: dex.toBase58() } }] });
+  const own = new Set(keys.flatMap(k => [k.lp.toBase58(), k.liq.toBase58()]));
+  const pfls = accts.filter(a => !own.has(a.pubkey.toBase58())).map(a => ({ key: a.pubkey, p: L.decodePortfolio(a.account.data) })).filter(x => x.p.legs.length);
+  const markets = await marketsFor(pfls.map(x => x.p), new Map());
+  for (const { key, p } of pfls) {
+    let eq: bigint, mm: bigint;
+    try { eq = L.equity(p, markets); mm = L.maintenance(p, markets); } catch { continue; }
+    if (eq >= mm) continue;
+    const leg = p.legs.find(l => keys.some(k => k.market.equals(l.market)));
+    if (!leg) continue;
+    const k = keys.find(k => k.market.equals(leg.market))!;
+    await send(`liquidate ${key.toBase58().slice(0, 8)} eq ${eq} < mm ${mm}`, [L.liquidate(k, mint, key, feeTo)], 600_000);
+  }
+}
+
+async function main() {
+  log(`lean keeper on ${NETWORK}: ${keys.length} vault(s) on dex ${dex.toBase58()}, key ${payer.publicKey.toBase58()}`);
+  for (;;) {
+    try {
+      const slot = BigInt(await conn.getSlot("confirmed"));
+      for (const k of keys) await tickVault(k, slot);
+      await scanLiquidations();
+    } catch (e: any) {
+      log("tick error", String(e?.message ?? e).slice(0, 200));
+    }
+    await new Promise(r => setTimeout(r, POLL_MS));
+  }
+}
+main();
