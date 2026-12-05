@@ -331,3 +331,65 @@ pub fn load_cover(ai: &AccountInfo, program_id: &Pubkey) -> Result<Cover, Progra
 pub fn store_cover(ai: &AccountInfo, c: &Cover) -> Result<(), ProgramError> {
     store(ai, 0, c)
 }
+
+// ---- lean v2 vaults ----
+//
+// A vault on the lean engine is a canonical `VaultState` whose `market` is the lean `Dex` (the
+// shared pool of all lean markets with this collateral, as a v16 vault's `market` is the market
+// group), followed by `LeanExt`. Its account is therefore longer than `VAULT_ACCOUNT_LEN`, and
+// `load_vault` (used by every v16 handler) refuses it: no v16 path can act on a lean vault.
+
+pub const LEAN_EXT_MAGIC: u64 = u64::from_le_bytes(*b"PLLEAN01");
+
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+#[repr(C, packed)]
+pub struct LeanExt {
+    pub magic: u64,
+    /// The vault's lean market (one asset). Its oracle authority is `["lean_oracle", vault]`.
+    pub market: Pubkey,
+    /// The vault's insurance receipt on that market (`["lean_ins", vault]`).
+    pub receipt: Pubkey,
+    /// The feed's leverage tier, fixed into the market's margins at creation.
+    pub tier: u8,
+    pub lp_owner_bump: u8,
+    pub oracle_bump: u8,
+    pub portfolio_bump: u8,
+    pub receipt_bump: u8,
+    /// The liquidation portfolio (`["lean_liqp", vault]`, owned by `["lean_liq", vault]`): flat
+    /// between liquidations (see `LeanLiquidate`).
+    pub liq_owner_bump: u8,
+    pub liq_portfolio_bump: u8,
+    pub _pad: [u8; 1],
+    /// The lean market's id (its `marketId`).
+    pub market_id: u64,
+    pub _reserved: [u8; 64],
+}
+pub const LEAN_EXT_LEN: usize = core::mem::size_of::<LeanExt>();
+pub const LEAN_EXT_OFF: usize = VAULT_ACCOUNT_LEN;
+pub const LEAN_VAULT_ACCOUNT_LEN: usize = VAULT_ACCOUNT_LEN + LEAN_EXT_LEN;
+
+/// A lean vault: its state and extension, after checking owner, size and both magics.
+pub fn load_lean_vault(ai: &AccountInfo, program_id: &Pubkey) -> Result<(VaultState, LeanExt), ProgramError> {
+    if ai.owner != program_id || ai.data_len() != LEAN_VAULT_ACCOUNT_LEN {
+        return Err(VaultError::BadAccount.into());
+    }
+    let v: VaultState = load(ai, VAULT_STATE_OFF)?;
+    let x: LeanExt = load(ai, LEAN_EXT_OFF)?;
+    if v.magic != VAULT_MAGIC || x.magic != LEAN_EXT_MAGIC {
+        return Err(VaultError::BadAccount.into());
+    }
+    Ok((v, x))
+}
+
+pub fn store_lean_ext(ai: &AccountInfo, x: &LeanExt) -> Result<(), ProgramError> {
+    store(ai, LEAN_EXT_OFF, x)
+}
+
+/// Either kind of vault, for the handlers that never touch the engine (deposit and withdrawal
+/// requests, claims, the work pool, the opener's fees).
+pub fn load_vault_any(ai: &AccountInfo, program_id: &Pubkey) -> Result<VaultState, ProgramError> {
+    if ai.data_len() == LEAN_VAULT_ACCOUNT_LEN {
+        return load_lean_vault(ai, program_id).map(|(v, _)| v);
+    }
+    load_vault(ai, program_id)
+}

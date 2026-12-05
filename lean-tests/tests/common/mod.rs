@@ -125,7 +125,12 @@ impl Env {
         all.extend_from_slice(signers);
         let tx = Transaction::new(&all, msg, bh);
         match self.svm.send_transaction(tx) {
-            Ok(m) => Ok(m.compute_units_consumed),
+            Ok(m) => {
+                if std::env::var("LEAN_LOGS").is_ok() {
+                    m.logs.iter().for_each(|l| println!("  {l}"));
+                }
+                Ok(m.compute_units_consumed)
+            }
             Err(f) => Err(format!("{:?} {:?}", f.err, f.meta.logs.last())),
         }
     }

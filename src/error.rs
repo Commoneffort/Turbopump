@@ -54,6 +54,8 @@ pub enum VaultError {
     NotKeeperWork,
     /// This epoch's keeper pays are used up (`workpool::KEEPER_PAYS_PER_EPOCH`).
     KeeperCapReached,
+    /// `LeanTrade`: the fill is larger than the vault's fill or position limit allows.
+    FillTooLarge,
 }
 
 impl From<VaultError> for ProgramError {

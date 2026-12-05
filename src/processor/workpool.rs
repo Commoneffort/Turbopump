@@ -94,7 +94,7 @@ pub fn open_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     signer(payer)?;
     writable(pool_ai)?;
     key_is(system, &system_program::ID)?;
-    let v = state::load_vault(vault_ai, program_id)?;
+    let v = state::load_vault_any(vault_ai, program_id)?;
     let vault_key = *vault_ai.key;
     let (key, bump) = pool_address(program_id, &vault_key);
     key_is(pool_ai, &key)?;
@@ -169,7 +169,7 @@ pub fn pay_reporters(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRe
     writable(pool_ai)?;
     writable(buffer)?;
     key_is(token, &spl_token::ID)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     let vault_key = *vault_ai.key;
     check_vault_token_account(buffer, &v.buffer, &v.collateral_mint, &vault_key)?;
     let mut p = load_pool(pool_ai, program_id, &vault_key)?;
@@ -211,7 +211,7 @@ pub fn claim_keeper_pay(program_id: &Pubkey, accounts: &[AccountInfo]) -> Progra
     writable(buffer)?;
     key_is(token, &spl_token::ID)?;
     key_is(sysvar, &ixs::ID)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     let vault_key = *vault_ai.key;
     check_vault_token_account(buffer, &v.buffer, &v.collateral_mint, &vault_key)?;
     let dest_owner = token_account(dest)?.owner;
@@ -225,14 +225,14 @@ pub fn claim_keeper_pay(program_id: &Pubkey, accounts: &[AccountInfo]) -> Progra
     let work = ixs::load_instruction_at_checked(here as usize - 1, sysvar)?;
     let tag = *work.data.first().ok_or(VaultError::NotKeeperWork)?;
     let vault_index = match tag {
-        TAG_ROLL_EPOCH => 1,
-        TAG_TOP_UP_MARGIN | TAG_COVER_LOSS => 0,
+        TAG_ROLL_EPOCH | lean_vault::TAG_LEAN_ROLL_EPOCH => 1,
+        TAG_TOP_UP_MARGIN | TAG_COVER_LOSS | lean_vault::TAG_LEAN_TOP_UP => 0,
         _ => return Err(VaultError::NotKeeperWork.into()),
     };
     if work.program_id != *program_id || work.accounts.get(vault_index).map(|a| a.pubkey) != Some(vault_key) {
         return Err(VaultError::NotKeeperWork.into());
     }
-    if tag == TAG_ROLL_EPOCH {
+    if tag == TAG_ROLL_EPOCH || tag == lean_vault::TAG_LEAN_ROLL_EPOCH {
         if p.last_roll_epoch >= v.epoch {
             return Err(VaultError::NotKeeperWork.into());
         }

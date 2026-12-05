@@ -657,6 +657,30 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             no_args(rest)?;
             migrate_market_layout(program_id, accounts)
         }
+        lean_vault::TAG_OPEN_LEAN_VAULT => lean_vault::open_lean_vault(program_id, accounts, rest),
+        lean_vault::TAG_LEAN_PUSH_MARK => lean_vault::lean_push_mark(program_id, accounts, arg_u64(rest)?),
+        lean_vault::TAG_LEAN_HEARTBEAT => {
+            no_args(rest)?;
+            lean_vault::lean_heartbeat(program_id, accounts)
+        }
+        lean_vault::TAG_LEAN_TRADE => lean_vault::lean_trade(program_id, accounts, rest),
+        lean_vault::TAG_LEAN_ROLL_EPOCH => {
+            no_args(rest)?;
+            lean_vault::lean_roll_epoch(program_id, accounts)
+        }
+        lean_vault::TAG_LEAN_HARVEST => {
+            no_args(rest)?;
+            lean_vault::lean_harvest(program_id, accounts)
+        }
+        lean_vault::TAG_LEAN_REQUIRE_FLAT => {
+            no_args(rest)?;
+            lean_vault::lean_require_flat(program_id, accounts)
+        }
+        lean_vault::TAG_LEAN_TOP_UP => {
+            no_args(rest)?;
+            lean_vault::lean_top_up(program_id, accounts)
+        }
+        lean_vault::TAG_LEAN_LIQUIDATE => lean_vault::lean_liquidate(program_id, accounts, arg_u64(rest)?),
         _ => Err(VaultError::InvalidInstruction.into()),
     }
 }
@@ -992,7 +1016,7 @@ fn freeze_requests(program_id: &Pubkey, accounts: &[AccountInfo], until: u32) ->
     let vault_ai = acc(accounts, 1)?;
     router_signed(router)?;
     writable(vault_ai)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     if v.status != STATUS_ACTIVE {
         return Err(VaultError::NotActive.into());
     }
@@ -1019,7 +1043,7 @@ fn request_deposit(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     if v.status != STATUS_ACTIVE {
         return Err(VaultError::NotActive.into());
     }
@@ -1056,7 +1080,7 @@ fn request_withdraw(program_id: &Pubkey, accounts: &[AccountInfo], shares: u64) 
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     if v.status != STATUS_ACTIVE {
         return Err(VaultError::NotActive.into());
     }
@@ -1392,7 +1416,7 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     let vault_key = *vault_ai.key;
     check_vault_token_account(buffer, &v.buffer, &v.collateral_mint, &vault_key)?;
     check_vault_token_account(escrow, &v.share_escrow, &v.share_mint, &vault_key)?;
@@ -2478,7 +2502,7 @@ fn claim_opener_fees(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRe
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;
-    let mut v = state::load_vault(vault_ai, program_id)?;
+    let mut v = state::load_vault_any(vault_ai, program_id)?;
     if v.vault_kind != KIND_CANONICAL {
         return Err(VaultError::WrongMode.into());
     }
@@ -2667,3 +2691,5 @@ fn cover_loss(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
 
 #[path = "processor/workpool.rs"]
 pub mod workpool;
+#[path = "processor/lean_vault.rs"]
+pub mod lean_vault;

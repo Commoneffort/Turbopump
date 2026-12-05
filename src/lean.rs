@@ -493,16 +493,24 @@ pub struct MarketParams {
 impl MarketParams {
     /// The largest `max_move_bps` ≤ `cap` that passes the engine's K+1=5 envelope check for these
     /// margins (as upstream's test harness clamps it).
+    /// The check only gets harder as the move grows, so this is a binary search (~11 steps; a
+    /// count down from 1500 cost ~390k CU on chain).
     pub fn envelope_max_move(im_bps: u64, mm_bps: u64, liq_fee_bps: u64, cap: u64) -> u64 {
-        let mut mv = cap.min(1500);
-        loop {
+        let fits = |mv: u64| {
             let k5 = 5 * mv + (12 * mv * mv).div_ceil(10_000);
             let lp5 = liq_fee_bps + (liq_fee_bps * k5).div_ceil(10_000);
-            if (k5 + lp5 <= mm_bps && mm_bps + mv <= im_bps) || mv <= 1 {
-                return mv;
-            }
-            mv -= 1;
+            k5 + lp5 <= mm_bps && mm_bps + mv <= im_bps
+        };
+        let (mut lo, mut hi) = (1u64, cap.clamp(1, 1500));
+        if fits(hi) {
+            return hi;
         }
+        // Invariant: fits(lo) or lo == 1; !fits(hi).
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { lo = mid } else { hi = mid }
+        }
+        lo
     }
 }
 
@@ -547,7 +555,9 @@ pub fn withdraw(dex: &Pubkey, mint: &Pubkey, portfolio: &Pubkey, owner: &Pubkey,
     ix(a, with_u64(op::WITHDRAW, amount))
 }
 
-/// `Trade` (op 11): both owners sign. `long_*` is the side that ends longer. `exec_price` 0 =
+/// `Trade` (op 11): both owners sign. `long_*` is the side that ends longer (the buyer), except
+/// in `mode::REDUCE`, where it is the account long now (the seller) and `short_*` the one short
+/// now (engine: "tradeCore(mode=1, fSeller, fBuyer, …)"). `exec_price` 0 =
 /// at the mark; otherwise the difference moves between the two as a spread (clamped to
 /// `max_move_bps` of the mark on opens).
 #[allow(clippy::too_many_arguments)]
@@ -557,6 +567,15 @@ pub fn trade(dex: &Pubkey, market: &Pubkey, long_pfl: &Pubkey, long_owner: &Pubk
     d.extend_from_slice(&exec_price.to_le_bytes());
     let short_owner_meta = if short_owner == long_owner { s(long_owner) } else { s(short_owner) };
     ix(vec![w(dex), w(market), w(long_pfl), s(long_owner), w(short_pfl), short_owner_meta], d)
+}
+
+/// `trade` with trailing accounts: the markets of the two portfolios' other legs (the engine
+/// checks margin across every leg, each refreshed in this slot).
+#[allow(clippy::too_many_arguments)]
+pub fn trade_with(dex: &Pubkey, market: &Pubkey, long_pfl: &Pubkey, long_owner: &Pubkey, short_pfl: &Pubkey, short_owner: &Pubkey, mode: u8, qty: u64, exec_price: u64, others: &[Pubkey]) -> Instruction {
+    let mut i = trade(dex, market, long_pfl, long_owner, short_pfl, short_owner, mode, qty, exec_price);
+    i.accounts.extend(others.iter().map(r));
+    i
 }
 
 /// `RefreshLeg`: permissionless settle of one leg (`force_haircut` false).
@@ -630,6 +649,26 @@ mod tests {
         let k5 = 5 * mv + (12 * mv * mv).div_ceil(10_000);
         assert!(k5 + 100 + (100 * k5).div_ceil(10_000) <= 500);
         assert!(MarketParams::envelope_max_move(1000, 500, 100, mv + 1) == mv);
+    }
+
+    #[test]
+    fn envelope_search_equals_the_countdown() {
+        let countdown = |im: u64, mm: u64, liq: u64, cap: u64| {
+            let mut mv = cap.min(1500);
+            loop {
+                let k5 = 5 * mv + (12 * mv * mv).div_ceil(10_000);
+                let lp5 = liq + (liq * k5).div_ceil(10_000);
+                if (k5 + lp5 <= mm && mm + mv <= im) || mv <= 1 {
+                    return mv;
+                }
+                mv -= 1;
+            }
+        };
+        for (im, mm, liq) in [(500, 250, 50), (1_000, 500, 100), (2_000, 1_100, 100), (1_000, 500, 0), (300, 10, 5), (10_000, 5_000, 500)] {
+            for cap in [1, 2, 50, 82, 400, 1_500, 5_000] {
+                assert_eq!(MarketParams::envelope_max_move(im, mm, liq, cap), countdown(im, mm, liq, cap), "{im} {mm} {liq} {cap}");
+            }
+        }
     }
 
     #[test]

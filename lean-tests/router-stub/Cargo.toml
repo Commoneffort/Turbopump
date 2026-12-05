@@ -1,0 +1,15 @@
+[package]
+name = "router-stub"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Test-only stand-in for the router in lean-tests: loaded at the router's program ID, it signs
+# as the router's authority PDA (["authority"]) and forwards one instruction. Never deployed.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "1.18"
