@@ -186,11 +186,43 @@ Design points found for Stage 1:
    Carry, liens, fees to the vault, sessions, copy, risk dial stay router-side ledgers.
 6. `CreateMarket` caps `maxOi × price ≤ $100B` (a 10 M-unit cap failed at BTC's price; 1,000 BTC passed).
 
-### Stage 1 — Port the router's engine interface to lean v2
-- Dual-ABI parse/CPI layer (v16 + v2), dispatch by account data length.
-- Remap/reimplement router features that leaned on v16 semantics (funding, liens, source-domain
-  credit, carry).
-- Keep the feature layer (sessions, copy, social, spot, batched fills, risk dial) intact.
+### Stage 1 — Port the router's engine interface to lean v2 — IN PROGRESS (started 2026-12-05)
+
+Both engines run side by side: v16 markets keep their handlers untouched while lean markets are
+built next to them; v16 markets are wound down only once lean markets carry the same features.
+
+**Mapping (decided):**
+
+| v16 | lean v2 |
+|---|---|
+| market group (many asset slots) | one `Dex` per collateral mint (opened once by anyone; no admin) |
+| asset slot of a vault | one lean `Market` per vault (`CreateMarket`, permissionless) |
+| vault's LP portfolio + matcher delegate | lean `Portfolio` owned by the vault PDA `["lean_lp", vault]` |
+| trader portfolio (router) | lean `Portfolio` owned by the router PDA `["lean_owner", wallet, sub]` (sub = isolated account) |
+| PushMark (vault, router-gated) → engine oracle authority | market `oracleAuth` = vault PDA `["lean_oracle", vault]` — **permanent, seeds never change** |
+| matcher fill (armed by the router) | router → vault `LeanTrade` (router-gated) → op 11; the router PDA signs the trader side, the vault PDA its own (signer privilege carries through the nested CPI) |
+| harvest of the asset's insurance excess | `rewardBps` of every trade fee accrues to `rewardRecipient` = vault PDA; `ClaimReward` → buffer → depositors/opener/work pool as today |
+| vault insurance budget | `DepositInsurance` receipt owned by the vault PDA (`["lean_ins", vault]`) |
+| liquidation through the router fill | lean `Liquidate` mode 1 takeover by the vault's portfolio (anyone triggers, is paid the fee by the engine); mode 0 for bankrupt accounts |
+| v16 cranks, lazy settlement, crank-order fix | not needed (O(1) `RefreshLeg`, permissionless) |
+| funding (off) | `fundingCfg = 0` |
+
+**Vault state:** a lean vault is the same `VaultState` (epochs, tickets, NAV pricing, work pool,
+opener fees reused) followed by a `LeanExt` block, so its account is longer than
+`VAULT_ACCOUNT_LEN` and every v16 handler's `load_vault` refuses it. Engine-free handlers
+(request deposit/withdraw, claim, work pool, opener fees) accept both via `load_vault_any`.
+
+**Milestones:**
+1. DONE `e36e43db` — `src/lean.rs` interface + `lean-tests/` (LiteSVM 0.18, certified binary).
+2. Vault: open a lean vault (dex check, market, LP portfolio, oracle PDA, insurance receipt);
+   `LeanPushMark` + `LeanTrade` (router-gated); epoch roll with NAV from lean equity; harvest via
+   `ClaimReward`; top-up / cover / unwind equivalents. Tests in `lean-tests` with our built .so.
+3. Router: trader lean portfolios (open, deposit, withdraw incl. sessions + isolated subs); request →
+   fill through `LeanTrade` at the delayed median; close-only, reduce-only, orders, copy, shield,
+   carry ledger reading lean positions; liquidation via takeover; margin/tier/dial checks on lean
+   equity.
+4. Off-chain: executor, keeper, maker, watchdog, app (`chain.ts` decoders + builders), docs.
+5. X1 testnet: deploy, open lean markets beside v16, drills; then move users and wind v16 down.
 
 ### Stage 2 — Decentralize (everything reversible; key NOT burned)
 - Move upgrade authority (vault + lean engine + oracle adapter) to **multisig + timelock**.
