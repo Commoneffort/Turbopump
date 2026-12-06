@@ -166,17 +166,22 @@ export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { sy
   if (!entry) throw new Error("not a lean market");
   const maker = makerAccount(kp.publicKey, market);
   const pf = leanMakerPortfolio(maker);
-  const report = PublicKey.findProgramAddressSync([Buffer.from("report"), Buffer.from(entry.feed, "hex")], new PublicKey(ROUTER))[0];
-  const [[ma, pa, ra], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, report], "processed"), conn.getSlot("processed")]);
+  // The reporters' own latest posts (one submission account per seat, ["submission", feed, seat]).
+  const feedBuf = Buffer.from(entry.feed, "hex");
+  const subs = [0, 1, 2, 3, 4].map(i => PublicKey.findProgramAddressSync([Buffer.from("submission"), feedBuf, Buffer.from([i])], new PublicKey(ROUTER))[0]);
+  const [[ma, pa, ...sa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, ...subs], "processed"), conn.getSlot("processed")]);
   if (!ma || !pa) throw new Error("no maker on this lean market");
   const md = new Uint8Array(ma.data), pd = new Uint8Array(pa.data);
   const asset = Number(u64(md, 8)), mark = Number(u64(md, 80)) / 1e6;
-  // The exchanges' price; when that service fails, the reporters' median on chain (price at 40,
-  // posted slot at 72), if posted within the last 10 slots (the vault program's own rule).
+  // The exchanges' price; when that service fails, the median of the reporters' posts (price at
+  // 40, posted slot at 72) from the last 10 slots, when at least two reporters posted.
   const ref = await priceOf(entry.symbol).catch(e => {
-    const rd = ra ? new Uint8Array(ra.data) : undefined;
-    if (!rd || rd.length < 88 || slot - Number(u64(rd, 72)) > 10) throw e;
-    return Number(u64(rd, 40)) / 1e6;
+    const fresh = sa.map(a => (a ? new Uint8Array(a.data) : undefined))
+      .filter((d): d is Uint8Array => !!d && d.length >= 88 && slot - Number(u64(d, 72)) <= 10)
+      .map(d => Number(u64(d, 40)) / 1e6).filter(x => x > 0).sort((a, b) => a - b);
+    if (fresh.length < 2) throw e;
+    const h = fresh.length >> 1;
+    return fresh.length % 2 ? fresh[h] : (fresh[h - 1] + fresh[h]) / 2;
   });
   if (mark > 0 && Math.abs(ref - mark) / mark * 10_000 > LEAN_MAX_DRIFT_BPS()) throw new Error("the lean mark is too far from the exchanges' price for a quote");
   const notional = (Math.abs(Number(size)) / 1e6) * ref;

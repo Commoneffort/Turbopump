@@ -28,8 +28,11 @@ const t0 = Date.now();
 const log = (...a: unknown[]) => console.log(`${((Date.now() - t0) / 1000).toFixed(1).padStart(6)} s`, ...a);
 const usd = (n: bigint) => (Number(n) / 1e6).toFixed(2);
 
+/** Reads see at least the last confirmed transaction's slot (the public RPC is several nodes). */
+let minSlot = 0;
 async function send(label: string, ixs: TransactionInstruction[], signer: Keypair) {
-  const { sig } = await sendRetry(conn, label, ixs, [signer], 600_000);
+  const { sig, slot } = await sendRetry(conn, label, ixs, [signer], 600_000);
+  minSlot = Math.max(minSlot, slot);
   log(label, sig.slice(0, 16));
   return sig;
 }
@@ -63,7 +66,12 @@ async function drill(symbol: string) {
   const rec = L.recordAccounts(dex, me);
   const record = (await conn.getAccountInfo(rec[0], "confirmed")) ? rec : [];
   const held = async () => {
-    const [pa, ma] = await conn.getMultipleAccountsInfo([pfl, market], "confirmed");
+    let got;
+    for (let i = 0; ; i++) {
+      try { got = await conn.getMultipleAccountsInfo([pfl, market], { commitment: "confirmed", minContextSlot: minSlot }); break; }
+      catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 250)); }
+    }
+    const [pa, ma] = got;
     const p = L.decodePortfolio(pa!.data), m = L.decodeMarket(ma!.data), leg = p.legs.find(l => l.market.equals(market));
     return { size: leg ? L.legSize(leg, m) : 0n, capital: p.capital, mark: m.mark, others: p.legs.map(l => l.market).filter(k => !k.equals(market)) };
   };
