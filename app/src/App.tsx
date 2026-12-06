@@ -194,8 +194,8 @@ export default function App() {
   // Where a network has lean markets (X1 testnet and Solana devnet, 2026-12-06) the home page is
   // the lean v2 desk; the v16 desk stays at #/trade (and its /trade/<symbol> links) for accounts
   // still open there.
-  const leanHome = !!LEAN && page === "";
-  const desk = spot || (!leanHome && (page === "" || page === "trade" || page === "m"));
+  const leanDesk = !!LEAN && (page === "" || page === "lean");
+  const desk = spot || leanDesk || page === "" || page === "trade" || page === "m";
   const tab = (on: boolean) => (on ? "tab active" : "tab");
 
   return (
@@ -205,8 +205,8 @@ export default function App() {
           <img className="brand-logo" src={logo} alt="Turbopump" width={142} height={16} />
         </a>
         <nav className="tabs">
-          <a className={tab(LEAN ? leanHome || page === "lean" : desk && !spot)} href="#/">Trade</a>
-          {!!LEAN && <a className={tab(desk && !spot)} href="#/trade" title="The v16 engine: for positions still open there">v16</a>}
+          <a className={tab(LEAN ? leanDesk : desk && !spot)} href="#/">Trade</a>
+          {!!LEAN && <a className={tab(desk && !spot && !leanDesk)} href="#/trade" title="The v16 engine: for positions still open there">v16</a>}
           <a className={tab(spot)} href="#/spot">Spot</a>
           <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>
           <a className={tab(page === "portfolio")} href="#/portfolio">Portfolio</a>
@@ -224,6 +224,8 @@ export default function App() {
 
       {!home ? (
         <div className="desk-msg">Finding your market…</div>
+      ) : leanDesk ? (
+        <LeanDesk route={route} send={send} busy={busy} tick={tick} go={go} />
       ) : spot ? (
         <SpotDesk key={home} route={route} send={send} busy={busy} tick={tick} go={go} />
       ) : desk ? (
@@ -237,9 +239,7 @@ export default function App() {
               Wallet" when installed), or the burner wallet; you need a little test XNT for fees ("Get test USDC" sends some). See <a href="#/health">Health</a> for live solvency.
             </p>
           )}
-          {page === "lean" || leanHome ? (
-            <LeanDesk send={send} busy={busy} tick={tick} />
-          ) : page === "health" ? (
+          {page === "health" ? (
             <HealthPage tick={tick} />
           ) : page === "portfolio" ? (
             <PortfolioPage tick={tick} go={go} />

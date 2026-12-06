@@ -1330,3 +1330,17 @@ select option, select optgroup { background: var(--panel); color: var(--text); }
 .lean-row input, .lean-row select { flex: 1 1 6em; min-width: 0; }
 @media (max-width: 860px) { .lean-grid { grid-template-columns: 1fr; } }
 .lean-markets { display: flex; gap: 6px; margin-bottom: 6px; }
+
+/* The lean desk (LeanDesk.tsx): the v16 desk's layout; its panels sit flat in the ticket and the tabs. */
+.lean-engine .lean-panels .card { background: none; border-radius: 0; padding: 12px 16px; }
+.lean-engine .desk-bottom .lean-panels .card > h2 { display: none; }
+.lean-engine .lean-panels .card > h2 { margin: 0 0 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+.lean-engine .bottom-body .lean-stats { padding: 12px 16px; }
+.lean-engine .bottom-body > .quiet { padding: 14px 16px; }
+.lean-engine .curpos { display: flex; align-items: baseline; gap: 8px; margin: 10px 14px 0; font-size: 12.5px; color: var(--muted); }
+.lean-engine .curpos b { color: inherit; } .lean-engine .curpos b.up { color: var(--green); } .lean-engine .curpos b.down { color: var(--accent-red); }
+.lean-engine .curpos em { font-style: normal; margin-left: auto; }
+.lean-engine .curpos em.up { color: var(--green); } .lean-engine .curpos em.down { color: var(--accent-red); }
+.lean-engine .lean-setup { display: flex; flex-direction: column; gap: 8px; }
+.lean-engine .lean-oneclick { margin: 8px 0 0; }
+.lean-engine .tbl .link { display: inline-flex; align-items: center; gap: 6px; }

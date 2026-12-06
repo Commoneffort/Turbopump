@@ -325,15 +325,17 @@ function LayoutPick({ layout, choose }: { layout: string; choose: (l: string) =>
     </div>
   );
 }
-function Charts({ sym, price, lines, linesOf, compare, marks, mine, whales, heat, markets, go }: { sym: string; price: number; heat?: HeatLevel[]; lines: { price: number; title: string; color: string }[]; linesOf: (sym: string) => { price: number; title: string; color: string }[]; compare?: { sym: string; long: boolean }[]; marks: Mark[]; mine: Trade[]; whales?: Whale[]; markets: Card[]; go: (to: string) => void }) {
+/** The chart windows. `markets` (v16) gives the symbols and prices of the other windows; the lean
+ *  desk passes `symbols` and `priceOf` instead. */
+export function Charts({ sym, price, lines, linesOf, compare, marks, mine, whales, heat, markets = [], symbols, priceOf: priceFor, go }: { sym: string; price: number; heat?: HeatLevel[]; lines: { price: number; title: string; color: string }[]; linesOf: (sym: string) => { price: number; title: string; color: string }[]; compare?: { sym: string; long: boolean }[]; marks?: Mark[]; mine?: Trade[]; whales?: Whale[]; markets?: Card[]; symbols?: string[]; priceOf?: (sym: string) => number; go: (to: string) => void }) {
   const [layout, setLayout] = useState(() => { const l = localStorage.getItem("pv:chart-layout"); return LAYOUTS.some(x => x[0] === l) ? l! : "1"; });
   const [others, setOthers] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem("pv:chart-panes") ?? "[]"); return Array.isArray(v) ? v : []; } catch { return []; } });
   const n = LAYOUTS.find(l => l[0] === layout)?.[2] ?? 1;
-  const syms = useMemo(() => [...new Set(markets.filter(c => c.v.canonical).map(c => c.v.feed!.symbol))], [markets]);
+  const syms = useMemo(() => symbols ?? [...new Set(markets.filter(c => c.v.canonical).map(c => c.v.feed!.symbol))], [markets, symbols?.join(",")]);
   const rest = syms.filter(s => s !== sym);
   // A window keeps the market it was given; until then it shows the next one that is not on screen.
   const paneSym = (i: number) => (others[i - 1] && syms.includes(others[i - 1]) ? others[i - 1] : rest[(i - 1) % Math.max(1, rest.length)] ?? sym);
-  const priceOf = (s: string) => num(markets.find(c => c.v.canonical && c.v.feed!.symbol === s)?.asset.price ?? 0n, 1e6);
+  const priceOf = (s: string) => priceFor ? priceFor(s) : num(markets.find(c => c.v.canonical && c.v.feed!.symbol === s)?.asset.price ?? 0n, 1e6);
   const choose = (l: string) => { setLayout(l); try { localStorage.setItem("pv:chart-layout", l); } catch { /* storage unavailable */ } };
   const setPane = (i: number, s: string) => {
     const next = Array.from({ length: 3 }, (_, k) => (k === i - 1 ? s : paneSym(k + 1)));
@@ -473,7 +475,7 @@ function MarketBar({ state, markets, day, go, tick, showWidgets }: { state: C.St
 
 const L_FUNDING = { free: (C.LAYOUT.router as any).funding_free_bps as number | undefined, max: (C.LAYOUT.router as any).funding_max_e9 as number | undefined };
 
-function Cell({ label, value, sub, tone, title }: { label: string; value: string; sub?: string; tone?: "up" | "down"; title?: string }) {
+export function Cell({ label, value, sub, tone, title }: { label: string; value: string; sub?: string; tone?: "up" | "down"; title?: string }) {
   return (
     <div className="cell" title={title}>
       <div className="cell-l">{label}</div>
