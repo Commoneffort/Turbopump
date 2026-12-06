@@ -96,7 +96,13 @@ if [ -z "$FAST_UPLOAD" ]; then
 else
   solana program write-buffer -u "$RPC" -k "$KEY" --use-rpc --max-sign-attempts 50 --buffer "$BUF" --buffer-authority "$SIGNER" "$SO"
 fi
-solana program upgrade -u "$RPC" -k "$KEY" "$BUF_PK" $ID --upgrade-authority "$SIGNER"
+# (Devnet takes only sBPF v3, which solana-cli 3.0 cannot read: there the loader's Upgrade goes as a
+# plain transaction, app/scripts/upgrade-raw.ts.)
+if [ "$2" = devnet ]; then
+  (cd app && PAYER=$KEY RPC=$RPC npx tsx scripts/upgrade-raw.ts "$BUF_PK" $ID "$SIGNER")
+else
+  solana program upgrade -u "$RPC" -k "$KEY" "$BUF_PK" $ID --upgrade-authority "$SIGNER"
+fi
 rm -f "$BUF"
 tmp=$(mktemp)
 solana program dump -k "$KEY" -u "$RPC" $ID "$tmp" >/dev/null
