@@ -262,19 +262,30 @@ async function scanLiquidations() {
   }
 }
 
+// A rate-limited RPC can reject a request nobody awaits any more (a confirmation's subscription):
+// logged, not fatal.
+process.on("unhandledRejection", e => log("unhandled:", String((e as any)?.message ?? e).slice(0, 160)));
+
 async function main() {
   log(`lean keeper on ${NETWORK}: ${keys.length} vault(s) on dex ${dex.toBase58()}, key ${payer.publicKey.toBase58()}`);
-  for (;;) {
-    try {
-      const slot = BigInt(await conn.getSlot("confirmed"));
-      for (const k of keys) await tickVault(k, slot);
-      await scanOrders();
-      await scanCopies();
-      await scanShields();
-      await scanLiquidations();
-    } catch (e: any) {
-      log("tick error", String(e?.message ?? e).slice(0, 200));
+  // Each part fails on its own (a rate-limited scan must not stop fills); a repeated error is
+  // logged at most once a minute.
+  const said = new Map<string, number>();
+  const step = async (label: string, f: () => Promise<unknown>) => {
+    try { await f(); } catch (e: any) {
+      const m = String(e?.message ?? e).slice(0, 200);
+      const key = `${label} ${m.slice(0, 40)}`;
+      if (Date.now() - (said.get(key) ?? 0) > 60_000) { said.set(key, Date.now()); log(`${label} error`, m); }
     }
+  };
+  for (;;) {
+    let slot = 0n;
+    await step("slot", async () => { slot = BigInt(await conn.getSlot("confirmed")); });
+    if (slot > 0n) for (const k of keys) await step(`vault ${k.feedHex.slice(0, 6)}`, () => tickVault(k, slot));
+    await step("orders", scanOrders);
+    await step("copies", scanCopies);
+    await step("shields", scanShields);
+    await step("liquidations", scanLiquidations);
     await new Promise(r => setTimeout(r, POLL_MS));
   }
 }

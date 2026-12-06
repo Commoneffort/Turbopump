@@ -41,7 +41,7 @@ async function send(label: string, ixs: TransactionInstruction[]) {
 async function read(keys: PublicKey[]) {
   for (let i = 0; ; i++) {
     try { return await conn.getMultipleAccountsInfo(keys, { commitment: "confirmed", minContextSlot: minSlot }); }
-    catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 250)); }
+    catch (e: any) { if (i > 40 || !/Minimum context slot|429|Too Many/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, /429|Too Many/.test(String(e?.message)) ? 2000 : 250)); }
   }
 }
 async function state() {

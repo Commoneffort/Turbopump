@@ -90,8 +90,16 @@ async function main() {
         const keys = L.leanVaultKeys(dex, feed.id, mk.publicKey);
         try {
           // (LEAN_POST_KEY: our own reporter post first, where reporters do not post all the time.)
+          // (With our post the three do not fit one transaction: the median first, then the opening
+          // within its 10 slots.)
           const med = await median(feed.id);
-          await send(`OpenLeanVault ${sym}`, [ix, ...med, L.openLeanVault(payer.publicKey, keys, mint)], [mk, ...signersFor(med)]);
+          const extra = signersFor(med);
+          if (extra.length) {
+            await send(`median ${sym} (own post)`, med, extra);
+            await send(`OpenLeanVault ${sym}`, [ix, L.openLeanVault(payer.publicKey, keys, mint)], [mk]);
+          } else {
+            await send(`OpenLeanVault ${sym}`, [ix, ...med, L.openLeanVault(payer.publicKey, keys, mint)], [mk]);
+          }
           entry = { symbol: sym, feed: feed.id, market: mk.publicKey.toBase58(), vault: vaultKey.toBase58() };
           cfg.vaults.push(entry);
           save();

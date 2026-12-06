@@ -69,7 +69,7 @@ async function drill(symbol: string) {
     let got;
     for (let i = 0; ; i++) {
       try { got = await conn.getMultipleAccountsInfo([pfl, market], { commitment: "confirmed", minContextSlot: minSlot }); break; }
-      catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 250)); }
+      catch (e: any) { if (i > 40 || !/Minimum context slot|429|Too Many/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, /429|Too Many/.test(String(e?.message)) ? 2000 : 250)); }
     }
     const [pa, ma] = got;
     const p = L.decodePortfolio(pa!.data), m = L.decodeMarket(ma!.data), leg = p.legs.find(l => l.market.equals(market));

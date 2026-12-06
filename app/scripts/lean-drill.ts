@@ -24,6 +24,8 @@ if (!fs.existsSync(TRADER_FILE)) fs.writeFileSync(TRADER_FILE, JSON.stringify([.
 const trader = load(TRADER_FILE);
 const SYMBOL = process.env.SYMBOL ?? "BTC";
 const SIZE = BigInt(Math.round(Number(process.env.SIZE ?? 0.002) * 1e6));
+/** The trader's coin for fees, bonds and deposits (COIN, default 2; a tenth is plenty on Solana). */
+const COIN = Math.round(Number(process.env.COIN ?? 2) * 1e9);
 const USDC = BigInt(Math.round(Number(process.env.USDC ?? 50) * 1e6));
 const entry = cfg.vaults.find((v: any) => v.symbol === SYMBOL);
 if (!entry) throw new Error(`no lean vault for ${SYMBOL}`);
@@ -45,7 +47,7 @@ let minSlot = 0;
 async function read(keys: PublicKey[]) {
   for (let i = 0; ; i++) {
     try { return await conn.getMultipleAccountsInfo(keys, { commitment: "confirmed", minContextSlot: minSlot }); }
-    catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 250)); }
+    catch (e: any) { if (i > 40 || !/Minimum context slot|429|Too Many/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, /429|Too Many/.test(String(e?.message)) ? 2000 : 250)); }
   }
 }
 async function position() {
@@ -83,7 +85,7 @@ async function main() {
   const inWallet = BigInt((await conn.getTokenAccountBalance(tAta).catch(() => ({ value: { amount: "0" } }))).value.amount);
   const held = (await position()).capital + inWallet;
   const fund = [
-    ...(coin < 2_000_000_000 ? [SystemProgram.transfer({ fromPubkey: funder.publicKey, toPubkey: trader.publicKey, lamports: 2_000_000_000 - coin })] : []),
+    ...(coin < COIN ? [SystemProgram.transfer({ fromPubkey: funder.publicKey, toPubkey: trader.publicKey, lamports: COIN - coin })] : []),
     createAssociatedTokenAccountIdempotentInstruction(funder.publicKey, tAta, trader.publicKey, mint),
     ...(held < USDC ? [createTransferInstruction(getAssociatedTokenAddressSync(mint, funder.publicKey), tAta, funder.publicKey, USDC)] : []),
   ];

@@ -31,16 +31,27 @@ case "$1" in
     if ! running devnet-fills-log; then
       (cd app && NETWORK=devnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/devnet-fills-log.pid; while :; do npx tsx scripts/fills-log.ts; echo "$(date -u +%T) restart: devnet-fills-log exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/devnet-fills-log.log 2>&1 < /dev/null &)
     fi
-    if ! running devnet-keeper; then
+    # (Off since 2026-12-06: deploy/devnet-tool, built 2026-10-20, can no longer decode the devnet
+    # market and crash-looped from ~2026-12-03, using up the public RPC's limits. DEVNET_V16_KEEPER=1
+    # starts it once it is rebuilt.)
+    if [ -n "$DEVNET_V16_KEEPER" ] && ! running devnet-keeper; then
       (DEVNET_RPC=$RPC setsid sh -c 'echo $$ > deploy/logs/devnet-keeper.pid; while :; do deploy/devnet-tool keeper; echo "$(date -u +%T) restart: devnet-keeper exited with status $?, starting it again in 5 s"; sleep 5; done' >> deploy/logs/keeper.log 2>&1 < /dev/null &)
+    fi
+    # The lean v2 keeper (scripts/lean-keeper.ts): on Solana reporters post only when Pyth fails, so it
+    # posts the seat-1 team key's price itself with each median it takes (LEAN_POST_KEY); slower polls
+    # for the public devnet RPC's limits.
+    if [ -f deploy/devnet.lean.json ] && ! running devnet-lean-keeper; then
+      (cd app && NETWORK=devnet RPC=$RPC KEYPAIR=$HOME/.config/solana/percolator-test/deployer.json LEAN_POST_KEY=../keys/witness-keypair.json \
+        POLL_MS=${LEAN_POLL_MS:-3000} LIQ_SCAN_MS=60000 ORDER_SCAN_MS=20000 \
+        setsid sh -c 'echo $$ > ../deploy/logs/devnet-lean-keeper.pid; while :; do npx tsx scripts/lean-keeper.ts; echo "$(date -u +%T) restart: devnet-lean-keeper exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/devnet-lean-keeper.log 2>&1 < /dev/null &)
     fi
     sleep 2
     "$0" status
     ;;
-  stop) stop devnet-executor; stop devnet-backup-executor; stop devnet-keeper; stop devnet-watchdog; stop devnet-fills-log ;;
+  stop) stop devnet-executor; stop devnet-backup-executor; stop devnet-keeper; stop devnet-watchdog; stop devnet-fills-log; stop devnet-lean-keeper ;;
   restart-executor) stop devnet-executor; sleep 1; "$0" start ;;
   status)
-    for s in devnet-executor devnet-backup-executor devnet-keeper devnet-watchdog devnet-fills-log; do
+    for s in devnet-executor devnet-backup-executor devnet-keeper devnet-watchdog devnet-fills-log devnet-lean-keeper; do
       if running $s; then echo "$s running (process group $(cat deploy/logs/$s.pid))"; else echo "$s not running"; fi
     done
     ;;

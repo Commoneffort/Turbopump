@@ -1,0 +1,25 @@
+{
+  "network": "devnet",
+  "mint": "FT7B8rR8NN1ciyGPmTDT8AxUUWtF1PGc4NCmuisYVPkh",
+  "vaults": [
+    {
+      "symbol": "BTC",
+      "feed": "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+      "market": "5CPXHnrcZdKGSrHaZUqE6x24suGSAkaTBw2nFXzVTdQ8",
+      "vault": "AX5ZsS9NegE6ZCwT8SFviFWGDQzPmn76M9kqVEozgj1z"
+    },
+    {
+      "symbol": "ETH",
+      "feed": "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+      "market": "BkxLVvMvW4wCE6CftvFsgq4MV3UhVkUpUNfAi7NMwuv6",
+      "vault": "9eTGJKMMSEYDNn3Z9svTRzJPWW1nA5tQk7LGiFbTXSrZ"
+    },
+    {
+      "symbol": "SOL",
+      "feed": "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+      "market": "DdanrXKAGAUsmyP1RrjMzfGt4rvEba7hANWAjSDKAAQu",
+      "vault": "BKmpgXpM1fs7bGM7Mg62LZbhSAndrMFitzN69Vg53JN6"
+    }
+  ],
+  "dex": "7YNwZagZD7CnsVpVtPErZTCXvQg21HBNTfxyKez1thY3"
+}
