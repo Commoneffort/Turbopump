@@ -14,6 +14,7 @@ import { ComputeBudgetProgram, Connection, Keypair, PublicKey, Transaction, Tran
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "../src/chain";
 import * as L from "../src/lean";
+import { sendRetry } from "./lean-drill-send";
 
 const NETWORK = process.env.NETWORK ?? "x1-testnet";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,14 +35,8 @@ const usd = (n: bigint) => (Number(n) / 1e6).toFixed(6);
 let minSlot = 0;
 
 async function send(label: string, ixs: TransactionInstruction[]) {
-  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
-  tx.feePayer = me;
-  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-  tx.sign(trader);
-  const sig = await conn.sendRawTransaction(tx.serialize());
-  const res = await conn.confirmTransaction(sig, "confirmed");
-  if (res.value.err) throw new Error(`${label}: ${JSON.stringify(res.value.err)}`);
-  minSlot = Math.max(minSlot, res.context.slot);
+  const { sig, slot } = await sendRetry(conn, label, ixs, [trader]);
+  minSlot = Math.max(minSlot, slot);
   log(label, sig.slice(0, 16));
 }
 async function read(keys: PublicKey[]) {

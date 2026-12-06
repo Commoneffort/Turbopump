@@ -11,6 +11,7 @@ import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Tr
 import { createAssociatedTokenAccountIdempotentInstruction, createTransferInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "../src/chain";
 import * as L from "../src/lean";
+import { sendRetry } from "./lean-drill-send";
 
 const NETWORK = process.env.NETWORK ?? "x1-testnet";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,13 +35,8 @@ const log = (...a: unknown[]) => console.log(`${((Date.now() - t0) / 1000).toFix
 const usd = (n: bigint) => (Number(n) / 1e6).toFixed(2);
 
 async function send(label: string, ixs: TransactionInstruction[], signers: Keypair[]) {
-  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
-  tx.feePayer = signers[0].publicKey;
-  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-  tx.sign(...signers);
-  const sig = await conn.sendRawTransaction(tx.serialize());
-  const res = await conn.confirmTransaction(sig, "confirmed");
-  minSlot = Math.max(minSlot, res.context.slot); // later reads see at least this slot
+  const { sig, slot } = await sendRetry(conn, label, ixs, signers);
+  minSlot = Math.max(minSlot, slot); // later reads see at least this slot
   log(label, sig.slice(0, 16));
 }
 let minSlot = 0;
@@ -83,7 +79,9 @@ async function main() {
   // A request carries a refundable deposit of 0.1% of its notional in the chain's coin (router
   // EXPIRY_DEPOSIT_BPS; 0.002 BTC is about 0.44 XNT) plus its bond: the trader holds 2 coin (a 0.006 BTC close needs 1.3).
   const coin = await conn.getBalance(trader.publicKey);
-  const held = (await position()).capital;
+  // Test USDC the trader already has: its account's collateral plus its wallet's.
+  const inWallet = BigInt((await conn.getTokenAccountBalance(tAta).catch(() => ({ value: { amount: "0" } }))).value.amount);
+  const held = (await position()).capital + inWallet;
   const fund = [
     ...(coin < 2_000_000_000 ? [SystemProgram.transfer({ fromPubkey: funder.publicKey, toPubkey: trader.publicKey, lamports: 2_000_000_000 - coin })] : []),
     createAssociatedTokenAccountIdempotentInstruction(funder.publicKey, tAta, trader.publicKey, mint),

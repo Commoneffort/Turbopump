@@ -14,6 +14,7 @@ import { ComputeBudgetProgram, Connection, Keypair, PublicKey, Transaction, Tran
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "../src/chain";
 import * as L from "../src/lean";
+import { sendRetry } from "./lean-drill-send";
 import { makeLeanQuote } from "../api/_maker";
 
 const NETWORK = process.env.NETWORK ?? "x1-testnet";
@@ -28,16 +29,7 @@ const log = (...a: unknown[]) => console.log(`${((Date.now() - t0) / 1000).toFix
 const usd = (n: bigint) => (Number(n) / 1e6).toFixed(2);
 
 async function send(label: string, ixs: TransactionInstruction[], signer: Keypair) {
-  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 600_000 }), ...ixs);
-  tx.feePayer = signer.publicKey;
-  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-  tx.sign(signer);
-  const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true });
-  const res = await conn.confirmTransaction(sig, "confirmed");
-  if (res.value.err) {
-    const t = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
-    throw new Error(`${label}: ${JSON.stringify(res.value.err)} ${(t?.meta?.logMessages ?? []).filter(l => /log:|failed|error/i.test(l)).slice(-4).join(" | ")}`);
-  }
+  const { sig } = await sendRetry(conn, label, ixs, [signer], 600_000);
   log(label, sig.slice(0, 16));
   return sig;
 }
@@ -85,9 +77,19 @@ async function drill(symbol: string) {
   const size = BigInt(Math.round(Number(process.env.SIZE ?? (symbol === "BTC" ? 0.002 : symbol === "ETH" ? 0.03 : 1)) * 1e6));
   for (const s of [size, -size]) {
     const ask = Date.now();
-    const q = await makeLeanQuote(conn, maker, cfg.vaults, market, tAddr, s, 20);
-    log(`quote ${s > 0n ? "buy" : "sell"} ${Number(size) / 1e6} ${symbol} at ${(Number(q.price) / 1e6).toFixed(2)} (mark ${usd(h.mark)}, spread ${q.spreadBps} bps), good to slot ${q.expiry}`);
-    await send(`take the quote`, L.takeQuote(me, me, dex, q as L.LeanQuote, h.others, record), trader);
+    const before = h.size;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const q = await makeLeanQuote(conn, maker, cfg.vaults, market, tAddr, s, 20);
+        log(`quote ${s > 0n ? "buy" : "sell"} ${Number(size) / 1e6} ${symbol} at ${(Number(q.price) / 1e6).toFixed(2)} (mark ${usd(h.mark)}, spread ${q.spreadBps} bps), good to slot ${q.expiry}`);
+        await send(`take the quote`, L.takeQuote(me, me, dex, q as L.LeanQuote, h.others, record), trader);
+        break;
+      } catch (e: any) {
+        h = await held();
+        if (h.size !== before || attempt >= 2) throw e;
+        log(`  no fill (${String(e?.message ?? e).slice(0, 120)}): asking again`);
+      }
+    }
     h = await held();
     log(`  position ${Number(h.size) / 1e6} ${symbol}, ${((Date.now() - ask) / 1000).toFixed(1)} s from asking to confirmed`);
   }
@@ -97,4 +99,4 @@ async function drill(symbol: string) {
 
 const [cmd, arg] = process.argv.slice(2);
 (cmd === "setup" ? setup(BigInt(Math.round(Number(arg ?? 0) * 1e6))) : cmd === "drill" ? drill(arg ?? "BTC") : status())
-  .catch(e => { log("FAILED", String(e?.message ?? e).slice(0, 600)); process.exit(1); });
+  .catch(e => { log("FAILED", String(e?.message ?? JSON.stringify(e)).slice(0, 600)); process.exit(1); });
