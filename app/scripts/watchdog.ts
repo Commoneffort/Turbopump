@@ -276,6 +276,14 @@ async function lean(): Promise<string> {
   const kl = `${LOGS}/x1-lean-keeper.log`;
   const quiet = fs.existsSync(kl) ? (Date.now() - fs.statSync(kl).mtimeMs) / 1000 : Infinity;
   await problem("lean keeper silent", quiet > 900, `the lean keeper has written nothing for ${Math.round(quiet / 60)} min.`);
+  // The Stage 3 soak (deploy/lean-soak.sh): any drill that failed in its latest round.
+  const sl = `${LOGS}/lean-soak.log`;
+  if (fs.existsSync(sl)) {
+    const latest = new Map<string, string>();
+    for (const line of fs.readFileSync(sl, "utf8").trim().split("\n").slice(-40)) { const [, name] = line.split(" "); if (name) latest.set(name, line); }
+    const failed = [...latest.values()].filter(l => l.split(" ")[2] === "FAIL");
+    await problem("lean soak drill failed", failed.length > 0, `a lean soak drill failed: ${failed.map(l => l.slice(0, 160)).join(" / ")}`);
+  }
   return `lean: ${markets.size} markets, ${pf.length} accounts worth ${usdc(owed)}, dex holds ${usdc(tokens)}`;
 }
 

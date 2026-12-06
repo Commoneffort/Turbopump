@@ -131,6 +131,13 @@ account below initial margin on what it keeps is still refused (the engine's rul
   (`app/src/leanConfig.ts`, `api/_lean.ts`; fills in `deploy/logs/fills-<net>-lean.jsonl`).
 - **X1 home**: the Trade tab is the lean desk; the v16 desk is the "v16" tab.
 
+## Stage 3 soak (since 2026-12-06)
+
+`deploy/lean-soak.sh` runs the four live drills every hour (market trade, track record, orders +
+shield, maker quotes) into `deploy/logs/lean-soak.log`; the watchdog alerts on a failure.
+No-team-participation test, 2026-12-06: our keeper stopped, a keeper on a brand-new key over the
+public RPC (as "Run the keeper yourself" above) passed the market, record and orders drills.
+
 ## Not yet on lean
 
 Solana devnet, and the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;

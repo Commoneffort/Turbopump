@@ -104,7 +104,10 @@ async function main() {
 
   // 5. Out.
   st = await state();
-  await send(`withdraw ${Number(st.capital) / 1e6} USDC`, [L.withdraw(me, dex, mint, ata, st.capital, st.legs)]);
+  // A trader with a track record must name it on every withdrawal.
+  const rec = L.recordAccounts(dex, me);
+  const record = (await conn.getAccountInfo(rec[0], "confirmed")) ? rec : [];
+  await send(`withdraw ${Number(st.capital) / 1e6} USDC`, [L.withdraw(me, dex, mint, ata, st.capital, st.legs, record)]);
   log(`wallet holds ${Number((await conn.getTokenAccountBalance(ata)).value.amount) / 1e6} USDC`);
   log("ORDER DRILL PASSED");
 }
