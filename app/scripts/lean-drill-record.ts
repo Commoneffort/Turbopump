@@ -72,6 +72,9 @@ async function main() {
   let st = await state();
   if (st.size !== 0n) throw new Error("start flat");
   if (!(await read([rec[0]]))[0]) await send("open track record", [L.openStats(me, dex, me, st.legs)]);
+  // Money put in since the record's last update (e.g. by the page) is booked first, so this
+  // run measures its own deposit only.
+  else await send("refresh record (books earlier outside money)", [L.refreshRecord(dex, me, st.legs)]);
   const s0 = await stats();
   log(`record: start ${usd(s0.startEquity)}, deposited ${usd(s0.deposited)}, withdrawn ${usd(s0.withdrawn)}, profit ${usd(s0.pnl)}, trades ${s0.trades}`);
 
