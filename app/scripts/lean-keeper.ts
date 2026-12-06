@@ -82,6 +82,15 @@ async function read(keys: PublicKey[]) {
   }
 }
 
+/** Which of a wallet's accounts (main or isolated) a request or order address belongs to (cached:
+ *  finding an isolated one derives up to 255 addresses). */
+const owners = new Map<string, L.LeanAcct | undefined>();
+function acctFor(wallet: PublicKey, vault: PublicKey, address: PublicKey, kind: "request" | "order", index = 0) {
+  const key = address.toBase58();
+  if (!owners.has(key)) owners.set(key, L.acctAt(dex, wallet, vault, address, kind, index));
+  return owners.get(key);
+}
+
 /** Every market a portfolio's legs are on, fetched (with `known` reused). */
 async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMarket>) {
   const want = [...new Set(pfls.flatMap(p => p.legs.map(l => l.market.toBase58())))].filter(k => !known.has(k));
@@ -122,16 +131,20 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
         if (r.kind === 1) {
           await send(`settle ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.settle(payer.publicKey, r.wallet, k, mint, v.epoch)]);
         } else if (r.kind === 0 || r.kind === 2 || r.kind === 3) {
-          // A trader's own request, a standing order's (with the order), or a copy's.
-          const [pa, snap] = await read([L.traderPortfolio(dex, r.wallet), L.snapAddress(dex, r.wallet)]);
+          // A trader's own request, a standing order's (with the order), or a copy's; from its
+          // main account or an isolated one (whose requests sit at the isolated account's address).
+          const acct = acctFor(r.wallet, k.vault, e.request, "request");
+          if (!acct) continue;
+          const [pa, snap] = await read([acct.portfolio, L.snapAddress(dex, r.wallet)]);
           const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
-          const order = r.kind === 2 ? L.orderAddress(k.vault, r.wallet, r.orderIndex) : undefined;
-          // A wallet with a track record: the fill must name it (and books the trade in it).
-          const record = snap ? L.recordAccounts(dex, r.wallet) : [];
-          await send(`fill ${r.id} size ${r.size}${order ? ` (order ${r.orderIndex})` : ""}${snap ? " +record" : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order, record)]);
+          const order = r.kind === 2 ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
+          // A wallet with a track record: the fill of its main account must name it (and books the
+          // trade in it). An isolated account's trades are not in the record.
+          const record = snap && !acct.sub ? L.recordAccounts(dex, r.wallet) : [];
+          await send(`fill ${r.id} size ${r.size}${acct.sub ? ` (isolated ${acct.sub})` : ""}${order ? ` (order ${r.orderIndex})` : ""}${record.length ? " +record" : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order, record, acct)]);
         }
       } else if (C.SLOT_TIME ? slot > BigInt(e.target) + GRACE_SLOTS : BigInt(Math.floor(Date.now() / 1000)) > BigInt(e.target) + BigInt(C.ROUTER_GRACE_SECS)) {
-        const trader = r.kind === 1 ? k.book : L.traderAddress(dex, r.wallet);
+        const trader = r.kind === 1 ? k.book : (acctFor(r.wallet, k.vault, e.request, "request") ?? L.mainAcct(dex, r.wallet)).trader;
         await send(`expire ${r.id}`, [L.expire(payer.publicKey, e.request, trader, r.wallet, k.book)]);
       }
     }
@@ -194,9 +207,11 @@ async function scanOrders() {
     for (const a of accts) {
       const o = L.decodeOrder(a.account.data);
       if (o.queuedId !== 0n) continue;
-      const [pa] = await read([L.traderPortfolio(dex, o.wallet)]);
+      const acct = acctFor(o.wallet, k.vault, a.pubkey, "order", o.index);
+      if (!acct) continue;
+      const [pa] = await read([acct.portfolio]);
       const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
-      await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others)]);
+      await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)}${acct.sub ? ` (isolated ${acct.sub})` : ""} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others, acct)]);
     }
   }
 }

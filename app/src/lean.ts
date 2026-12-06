@@ -46,6 +46,28 @@ export const requestAddress = (vault: PublicKey, owner: PublicKey, settlement: b
   pda([Buffer.from("request"), vault.toBuffer(), owner.toBuffer(), Buffer.from([settlement ? 1 : 0])], ROUTER_PROGRAM);
 export const traderAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("trader"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
 export const traderPortfolio = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("portfolio"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
+/** A wallet's isolated account `sub` (1..255) on a lean dex (its own margin, one market at a time). */
+export const isolatedAddress = (dex: PublicKey, wallet: PublicKey, sub: number) => pda([Buffer.from("isolated"), dex.toBuffer(), wallet.toBuffer(), Buffer.from([sub])], ROUTER_PROGRAM);
+export const isolatedPortfolio = (trader: PublicKey) => pda([Buffer.from("portfolio"), trader.toBuffer()], ROUTER_PROGRAM);
+/** One of a wallet's trading accounts on a lean dex: its main account (`sub` 0) or an isolated one.
+ *  `owner` is whose address its requests and orders live at (the wallet's, or the isolated
+ *  account's own: router `TraderState::owner`). */
+export type LeanAcct = { wallet: PublicKey; sub: number; trader: PublicKey; portfolio: PublicKey; owner: PublicKey };
+export const mainAcct = (dex: PublicKey, wallet: PublicKey): LeanAcct =>
+  ({ wallet, sub: 0, trader: traderAddress(dex, wallet), portfolio: traderPortfolio(dex, wallet), owner: wallet });
+export function isoAcct(dex: PublicKey, wallet: PublicKey, sub: number): LeanAcct {
+  const trader = isolatedAddress(dex, wallet, sub);
+  return { wallet, sub, trader, portfolio: isolatedPortfolio(trader), owner: trader };
+}
+export const acctOf = (dex: PublicKey, wallet: PublicKey, sub = 0) => (sub ? isoAcct(dex, wallet, sub) : mainAcct(dex, wallet));
+/** Which of `wallet`'s accounts a request (`kind` "request") or order ("order", index `index`) at
+ *  `address` on `vault` belongs to: the main one, else the isolated one whose address matches. */
+export function acctAt(dex: PublicKey, wallet: PublicKey, vault: PublicKey, address: PublicKey, kind: "request" | "order", index = 0): LeanAcct | undefined {
+  const at = (owner: PublicKey) => (kind === "request" ? requestAddress(vault, owner, false) : orderAddress(vault, owner, index));
+  if (at(wallet).equals(address)) return mainAcct(dex, wallet);
+  for (let sub = 1; sub <= 255; sub++) { const a = isoAcct(dex, wallet, sub); if (at(a.owner).equals(address)) return a; }
+  return undefined;
+}
 export const epochAddress = (vault: PublicKey, epoch: bigint) => pda([Buffer.from("epoch"), vault.toBuffer(), u64le(epoch)], VAULT_PROGRAM);
 export const ticketAddress = (vault: PublicKey, user: PublicKey) => pda([Buffer.from("ticket"), vault.toBuffer(), user.toBuffer()], VAULT_PROGRAM);
 
@@ -216,23 +238,26 @@ export const engineDeposit = (dex: PublicKey, mint: PublicKey, portfolio: Public
   new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(portfolio), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
     data: Buffer.concat([Buffer.from([OP_DEPOSIT]), u64le(amount)]) });
 
-export const openAccount = (wallet: PublicKey, dex: PublicKey) =>
-  rix([s(wallet), w(traderAddress(dex, wallet)), w(traderPortfolio(dex, wallet)), w(dex), r(LEAN_PROGRAM), r(SystemProgram.programId)], Buffer.from([R_LEAN_OPEN_ACCOUNT]));
+/** LeanOpenAccount: the wallet's main account, or with `sub` (1..255) one of its isolated accounts. */
+export const openAccount = (wallet: PublicKey, dex: PublicKey, sub = 0) => {
+  const a = acctOf(dex, wallet, sub);
+  return rix([s(wallet), w(a.trader), w(a.portfolio), w(dex), r(LEAN_PROGRAM), r(SystemProgram.programId)], Buffer.from(sub ? [R_LEAN_OPEN_ACCOUNT, sub] : [R_LEAN_OPEN_ACCOUNT]));
+};
 /** LeanWithdraw to the wallet's own token account; `legMarkets` = every market the account holds. */
 /** `record`: the wallet's track record (`recordAccounts`), required once it has one. */
-export const withdraw = (wallet: PublicKey, dex: PublicKey, mint: PublicKey, to: PublicKey, amount: bigint, legMarkets: PublicKey[], record: PublicKey[] = []) =>
-  rix([s(wallet), r(traderAddress(dex, wallet)), w(traderPortfolio(dex, wallet)), w(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
+export const withdraw = (wallet: PublicKey, dex: PublicKey, mint: PublicKey, to: PublicKey, amount: bigint, legMarkets: PublicKey[], record: PublicKey[] = [], a = mainAcct(dex, wallet)) =>
+  rix([s(wallet), r(a.trader), w(a.portfolio), w(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
     ...legMarkets.map(w), ...record.map(w)], Buffer.concat([Buffer.from([R_LEAN_WITHDRAW]), u64le(amount)]));
 /** LeanRequest (`size` + buys); `others` = the markets of the account's other legs. */
-export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[]) =>
-  rix([s(wallet), w(traderAddress(k.dex, wallet)), r(k.vault), w(k.book), w(requestAddress(k.vault, wallet, false)), r(k.market),
-    r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId), ...others.map(r)],
+export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[], a = mainAcct(k.dex, wallet)) =>
+  rix([s(wallet), w(a.trader), r(k.vault), w(k.book), w(requestAddress(k.vault, a.owner, false)), r(k.market),
+    r(a.portfolio), r(SystemProgram.programId), ...others.map(r)],
     Buffer.concat([Buffer.from([R_LEAN_REQUEST]), i128le(size), Buffer.from([reduceOnly ? 1 : 0])]));
 /** LeanRequest signed by `actor`: the wallet's approved trading key (router session on the dex,
  *  `sessionAddress(dex, wallet)`), which pays the request's deposit and bond. */
-export const requestAs = (actor: PublicKey, wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[]) =>
-  rix([s(actor), w(traderAddress(k.dex, wallet)), r(k.vault), w(k.book), w(requestAddress(k.vault, wallet, false)), r(k.market),
-    r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId), ...others.map(r), w(sessionAddress(k.dex, wallet))],
+export const requestAs = (actor: PublicKey, wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[], a = mainAcct(k.dex, wallet)) =>
+  rix([s(actor), w(a.trader), r(k.vault), w(k.book), w(requestAddress(k.vault, a.owner, false)), r(k.market),
+    r(a.portfolio), r(SystemProgram.programId), ...others.map(r), w(sessionAddress(k.dex, wallet))],
     Buffer.concat([Buffer.from([R_LEAN_REQUEST]), i128le(size), Buffer.from([reduceOnly ? 1 : 0])]));
 export const sessionAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("session"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
 /** Advance a lean vault's book to the reporters' latest median. */
@@ -242,9 +267,9 @@ export const advance = (k: LeanVaultKeys) =>
 /** LeanFill of `wallet`'s request; `others` = the markets of its other legs; `order` = the
  *  standing order that queued it (a request of kind 2); `record` = the wallet's track record
  *  (`recordAccounts`), required once it has one. */
-export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], order?: PublicKey, record: PublicKey[] = []) =>
-  rix([s(executor), w(requestAddress(k.vault, wallet, false)), w(traderAddress(k.dex, wallet)), w(wallet), w(k.book), w(k.vault), w(k.dex), w(k.market),
-    w(traderPortfolio(k.dex, wallet)), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM),
+export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], order?: PublicKey, record: PublicKey[] = [], a = mainAcct(k.dex, wallet)) =>
+  rix([s(executor), w(requestAddress(k.vault, a.owner, false)), w(a.trader), w(wallet), w(k.book), w(k.vault), w(k.dex), w(k.market),
+    w(a.portfolio), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM),
     ...(order ? [w(order)] : []), ...others.map(w), ...record.map(w)],
     Buffer.from([R_LEAN_FILL]));
 export const requestSettle = (payer: PublicKey, k: LeanVaultKeys) =>
@@ -279,7 +304,7 @@ export function decodeOrder(d: Uint8Array) {
  *  first level, `interval` = step, `slices` = turns (0 = until expiry). `budget`: lamports the order
  *  keeps to pay whoever triggers it. */
 export function placeOrder(wallet: PublicKey, k: LeanVaultKeys, index: number, kind: number, size: bigint, trigger: bigint,
-  o: { reduceOnly?: boolean; interval?: bigint; slices?: number; expiry?: bigint; budget?: bigint } = {}) {
+  o: { reduceOnly?: boolean; interval?: bigint; slices?: number; expiry?: bigint; budget?: bigint } = {}, a = mainAcct(k.dex, wallet)) {
   const d = Buffer.alloc(o.budget ? 56 : 48);
   d.writeUInt8(R_PLACE_ORDER, 0);
   d.writeUInt8(index, 1);
@@ -291,14 +316,14 @@ export function placeOrder(wallet: PublicKey, k: LeanVaultKeys, index: number, k
   d.writeUInt32LE(o.slices ?? 0, 36);
   d.writeBigInt64LE(o.expiry ?? 0n, 40);
   if (o.budget) d.writeBigUInt64LE(o.budget, 48);
-  return rix([s(wallet), w(traderAddress(k.dex, wallet)), r(k.vault), r(k.book), w(orderAddress(k.vault, wallet, index)), r(k.market),
-    r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId)], d);
+  return rix([s(wallet), w(a.trader), r(k.vault), r(k.book), w(orderAddress(k.vault, a.owner, index)), r(k.market),
+    r(a.portfolio), r(SystemProgram.programId)], d);
 }
 export const cancelOrder = (wallet: PublicKey, order: PublicKey) => rix([s(wallet), w(order)], Buffer.from([R_CANCEL_ORDER]));
 /** TriggerOrder (anyone): `others` = the markets of the account's other legs. */
-export const triggerOrder = (payer: PublicKey, k: LeanVaultKeys, wallet: PublicKey, index: number, others: PublicKey[] = []) =>
-  rix([s(payer), w(orderAddress(k.vault, wallet, index)), w(traderAddress(k.dex, wallet)), w(wallet), r(k.vault), w(k.book),
-    w(requestAddress(k.vault, wallet, false)), r(k.market), r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId), ...others.map(r)],
+export const triggerOrder = (payer: PublicKey, k: LeanVaultKeys, wallet: PublicKey, index: number, others: PublicKey[] = [], a = mainAcct(k.dex, wallet)) =>
+  rix([s(payer), w(orderAddress(k.vault, a.owner, index)), w(a.trader), w(wallet), r(k.vault), w(k.book),
+    w(requestAddress(k.vault, a.owner, false)), r(k.market), r(a.portfolio), r(SystemProgram.programId), ...others.map(r)],
     Buffer.from([R_TRIGGER_ORDER]));
 
 // ---- copy trading (router SetCopy 19, StopCopy 20, TriggerCopy 21) ----

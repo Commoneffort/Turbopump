@@ -33,24 +33,37 @@ const WIDGETS: Widget[] = [
   { id: "twaps", accent: "#B98CFF", title: "TWAPs", about: "Large orders being traded in slices, by anyone", render: c => <Twaps state={c.state} tick={c.tick} board={c.board} go={c.go} /> },
   { id: "positions", accent: "#F0B90B", title: "Open positions", about: "The largest positions on this market, with their liquidation prices", render: (c, big) => <Positions state={c.state} board={c.board} go={c.go} big={big} /> },
   { id: "top", accent: "#FFD614", title: "Top traders", about: "Most profit across all markets", render: (c, big) => <TopTraders board={c.board} go={c.go} big={big} /> },
-  { id: "chat", accent: "#4FD1C5", title: "Messages", about: "What traders post about this market (public, on chain)", render: (c, big) => <Messages state={c.state} board={c.board} send={c.send} busy={c.busy} big={big} /> },
+  { id: "chat", accent: "#4FD1C5", title: "Messages", about: "What traders post about this market (public, on chain)", render: (c, big) => <Messages sym={c.state.vault.feed?.symbol ?? ""} board={c.board} send={c.send} busy={c.busy} big={big} /> },
   { id: "x", accent: "#E7E9EA", title: "X FEED", about: "Latest posts from big, reputable crypto accounts on X (Saylor, Bitcoin Magazine, Solana, Vitalik, Kobeissi…)", render: (c, big) => <XFeed sym={c.state.vault.feed?.symbol ?? ""} big={big} /> },
   { id: "calc", accent: "#FF6670", title: "Position size calculator", about: "How big a trade to make for the risk you choose", render: c => <SizeCalc state={c.state} send={c.send} busy={c.busy} board={c.board} /> },
-  { id: "vault", accent: "#7C8CF8", title: "Vault events", about: "Deposits, withdrawals and the vault's own trades", render: c => <VaultEvents state={c.state} tick={c.tick} /> },
+  { id: "vault", accent: "#7C8CF8", title: "Vault events", about: "Deposits, withdrawals and the vault's own trades", render: c => <VaultEvents vault={c.state.vault} tick={c.tick} /> },
 ];
 const DEFAULT = ["crowd", "queue", "trades"];
 const KEY = "pv:widgets";
 
-function loadIds(): string[] {
+function loadIds(key: string, widgets: { id: string }[], defaults: string[]): string[] {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    if (Array.isArray(v)) return v.filter(x => WIDGETS.some(w => w.id === x));
+    const v = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (Array.isArray(v)) return v.filter(x => widgets.some(w => w.id === x));
   } catch { /* storage unavailable */ }
-  return DEFAULT;
+  return defaults;
 }
 
+/** A widget of a column: drawn in place, or full screen (`big`). */
+export type ColumnWidget = { id: string; title: string; about: string; accent?: string; render: (big?: boolean) => ReactNode };
+
+/** The v16 desk's widgets column. */
 export function WidgetPanel(ctx: Ctx) {
-  const [ids, setIds] = useState<string[]>(loadIds);
+  const widgets = WIDGETS.map(w => ({ ...w, render: (big?: boolean) => w.render(ctx, big) }));
+  return <WidgetColumn widgets={widgets} symbol={ctx.state.vault.feed?.symbol ?? ""} onHide={ctx.onHide} />;
+}
+
+/** The widgets column itself, for any desk: the trader picks, orders and removes widgets (kept in
+ *  this browser under `storeKey`) and opens any one full screen. */
+export function WidgetColumn({ widgets: WIDGETS, symbol, onHide, storeKey = KEY, defaults = DEFAULT }: { widgets: ColumnWidget[]; symbol: string; onHide?: () => void; storeKey?: string; defaults?: string[] }) {
+  const ctx = { onHide };
+  const KEY = storeKey, DEFAULT = defaults;
+  const [ids, setIds] = useState<string[]>(() => loadIds(KEY, WIDGETS, DEFAULT));
   const [menu, setMenu] = useState(false);
   // The menu hangs from the bar, which stays at the top of the column: it gets the room left
   // between there and the column's bottom (or the window's) and scrolls inside it.
@@ -116,7 +129,7 @@ export function WidgetPanel(ctx: Ctx) {
                 <button onClick={() => toggle(id)} aria-label={`Remove ${w.title}`} title="Remove">×</button>
               </span>
             </div>
-            <div className="wg-b">{w.render(ctx)}</div>
+            <div className="wg-b">{w.render()}</div>
           </section>
         );
       })}
@@ -124,11 +137,11 @@ export function WidgetPanel(ctx: Ctx) {
         <div className="wmodal-back" onMouseDown={e => { if (e.target === e.currentTarget) setOpen(undefined); }}>
           <div className="wmodal" role="dialog" aria-modal="true" aria-label={shown.title}>
             <div className="wmodal-h">
-              <h3>{shown.title} <em>{ctx.state.vault.feed?.symbol}</em></h3>
+              <h3>{shown.title} <em>{symbol}</em></h3>
               <span className="muted small">{shown.about}</span>
               <button onClick={() => setOpen(undefined)} aria-label="Close" title="Close (Esc)">×</button>
             </div>
-            <div className="wmodal-b">{shown.render(ctx, true)}</div>
+            <div className="wmodal-b">{shown.render(true)}</div>
           </div>
         </div>
       )}
@@ -167,12 +180,15 @@ const RANGES = [0.05, 0.1, 0.2, 0.5];
  *  happened. The full-screen view adds wider ranges, the running totals, the accounts nearest to
  *  their level and every liquidation in the report's window. */
 function Liquidations({ state, board, big }: { state: C.State; board?: S.Board; big?: boolean }) {
-  const sym = state.vault.feed?.symbol ?? "";
+  return <LiquidationsView sym={state.vault.feed?.symbol ?? ""} price={num(state.asset.price, 1e6)} levels={liqLevels(state, board)} board={board} big={big} history={<LiqHistory state={state} big={!!big} />} />;
+}
+/** The liquidations widget from its levels alone (the lean desk computes its own); `history`: the
+ *  "Happened" tab's content, where there is one. */
+export function LiquidationsView({ sym, price: p0, levels, board, big, history }: { sym: string; price: number; levels: LiqLevel[]; board?: S.Board; big?: boolean; history?: ReactNode }) {
   const [tab, setTab] = useState<"map" | "heat" | "history">("map");
   const [range, setRange] = useState(big ? 0.2 : 0.1);
-  const levels = liqLevels(state, board);
   if (!board) return <div className="quiet">Loading…</div>;
-  const p0 = num(state.asset.price, 1e6), dp = p0 >= 1000 ? 0 : p0 >= 1 ? 2 : 4;
+  const dp = p0 >= 1000 ? 0 : p0 >= 1 ? 2 : 4;
   const within = (d: number) => levels.filter(x => x.dist <= d);
   const sum = (xs: LiqLevel[], long: boolean) => xs.filter(x => (x.size > 0) === long).reduce((t, x) => t + x.value, 0);
   const nearL = levels.find(x => x.size > 0), nearS = levels.find(x => x.size < 0);
@@ -190,7 +206,7 @@ function Liquidations({ state, board, big }: { state: C.State; board?: S.Board; 
         <div className="liqw-tabs">
           <button className={tab === "map" ? "on" : ""} onClick={() => setTab("map")}>Map</button>
           <button className={tab === "heat" ? "on" : ""} onClick={() => setTab("heat")}>Heatmap</button>
-          <button className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>Happened</button>
+          {history && <button className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>Happened</button>}
         </div>
       )}
       {!big && tab === "map" && <>
@@ -212,9 +228,9 @@ function Liquidations({ state, board, big }: { state: C.State; board?: S.Board; 
       </>}
       {big && <h4 className="liqw-sub">Nearest to their liquidation price</h4>}
       {big && <LiqTable levels={levels} board={board} dp={dp} sym={sym} />}
-      {(big || tab === "history") && <>
+      {history && (big || tab === "history") && <>
         {big && <h4 className="liqw-sub">Liquidations that happened</h4>}
-        <LiqHistory state={state} big={!!big} />
+        {history}
       </>}
     </div>
   );
@@ -304,13 +320,13 @@ function LiqChart({ levels, price, range, big, dp, sym }: { levels: LiqLevel[]; 
   );
 }
 
-function LiqTable({ levels, board, dp, sym }: { levels: LiqLevel[]; board: S.Board; dp: number; sym: string }) {
+export function LiqTable({ levels, board, dp, sym }: { levels: LiqLevel[]; board: S.Board; dp: number; sym: string }) {
   if (!levels.length) return <div className="quiet">No open position on {sym}.</div>;
   return (
     <div className="wtable liq-t">
       <div className="wtable-h"><span>Trader</span><span>Side</span><span>{sym}</span><span>Value</span><span>Liq. price</span><span>Distance</span><span>Equity</span><span>Lev.</span></div>
       {levels.slice(0, 40).map(x => (
-        <div key={x.wallet} className={`wtable-r${x.now ? " risk" : ""}`}>
+        <div key={`${x.wallet}:${x.liq}:${x.size}`} className={`wtable-r${x.now ? " risk" : ""}`}>
           <Who wallet={x.wallet} board={board} />
           <span className={x.size > 0 ? "up" : "down"}>{x.size > 0 ? "Long" : "Short"}</span>
           <span className="mono">{qty(x.size)}</span>
@@ -409,15 +425,18 @@ function Twaps({ state, tick, board, go }: { state: C.State; tick: number; board
 // ---------------------------------------------------------------- open positions
 
 function Positions({ state, board, go, big }: { state: C.State; board?: S.Board; go: (to: string) => void; big?: boolean }) {
+  return <PositionsView asset={state.vault.assetIndex} sym={state.vault.feed?.symbol ?? ""} price={num(state.asset.price, 1e6)} levels={board ? liqLevels(state, board) : []} board={board} go={go} big={big} />;
+}
+/** The largest positions on a market (asset `asset` in the board's rows) with their levels. */
+export function PositionsView({ asset, sym, price, levels, board, go, big }: { asset: number; sym: string; price: number; levels: LiqLevel[]; board?: S.Board; go: (to: string) => void; big?: boolean }) {
   const { publicKey } = useWallet();
-  const asset = state.vault.assetIndex, sym = state.vault.feed?.symbol ?? "";
   if (!board) return <div className="quiet">Loading…</div>;
-  const liq = new Map(liqLevels(state, board).map(x => [x.wallet, x]));
+  const liq = new Map(levels.map(x => [x.wallet, x]));
   const rows = board.rows.flatMap(r => r.positions.filter(p => p.asset === asset && p.size !== 0).map(p => ({ r, p })))
     .sort((a, b) => Math.abs(b.p.notional) - Math.abs(a.p.notional));
   if (!rows.length) return <div className="quiet">Nobody holds a position on {sym}.</div>;
   const me = publicKey?.toBase58();
-  const dp = num(state.asset.price, 1e6) >= 1000 ? 0 : 2;
+  const dp = price >= 1000 ? 0 : 2;
   const longV = rows.filter(x => x.p.size > 0).reduce((t, x) => t + Math.abs(x.p.notional), 0), shortV = rows.filter(x => x.p.size < 0).reduce((t, x) => t + Math.abs(x.p.notional), 0);
   return (
     <div className={`wtable${big ? " pos-big" : ""}`}>
@@ -441,7 +460,7 @@ function Positions({ state, board, go, big }: { state: C.State; board?: S.Board;
 
 // ---------------------------------------------------------------- top traders
 
-function TopTraders({ board, go, big }: { board?: S.Board; go: (to: string) => void; big?: boolean }) {
+export function TopTraders({ board, go, big }: { board?: S.Board; go: (to: string) => void; big?: boolean }) {
   if (!board) return <div className="quiet">Loading…</div>;
   const rows = board.rows.filter(r => r.stats).sort((a, b) => b.pnl - a.pnl).slice(0, big ? 50 : 10);
   if (!rows.length) return <div className="quiet">No track records yet.</div>;
@@ -542,8 +561,8 @@ function SizeCalc({ state, send, busy, board }: { state: C.State; send?: Send; b
 
 // ---------------------------------------------------------------- vault events
 
-function VaultEvents({ state, tick }: { state: C.State; tick: number }) {
-  const rows = useActivity(state.vault, tick);
+export function VaultEvents({ vault, tick }: { vault: C.Vault; tick: number }) {
+  const rows = useActivity(vault, tick);
   if (!rows) return <div className="quiet">Loading…</div>;
   if (!rows.length) return <div className="quiet">No activity yet.</div>;
   return (
@@ -561,8 +580,7 @@ function VaultEvents({ state, tick }: { state: C.State; tick: number }) {
 // ---------------------------------------------------------------- messages
 
 /** Public posts about this market, newest first, and a box to post one (see chat.ts). */
-function Messages({ state, board, send, busy, big }: { state: C.State; board?: S.Board; send?: Send; busy?: string; big?: boolean }) {
-  const sym = state.vault.feed?.symbol ?? "";
+export function Messages({ sym, board, send, busy, big }: { sym: string; board?: S.Board; send?: Send; busy?: string; big?: boolean }) {
   const { connection } = useConnection();
   const { publicKey } = useWallet();
   const [posts, setPosts] = useState<Chat.Post[]>();
@@ -632,7 +650,7 @@ function XText({ text }: { text: string }) {
   return <p>{parts.map((x, i) => (/^\$[A-Za-z]/.test(x) ? <b key={i} className="xtag">{x}</b> : /^@/.test(x) ? <a key={i} href={`https://x.com/${x.slice(1)}`} target="_blank" rel="noreferrer">{x}</a> : x))}</p>;
 }
 
-function XFeed({ sym, big }: { sym: string; big?: boolean }) {
+export function XFeed({ sym, big }: { sym: string; big?: boolean }) {
   const tabs = [...new Set([sym, "BTC", "SOL", "ETH"].filter(Boolean))];
   const [tab, setTab] = useState<string>("all");
   const { d, err } = useXPosts();

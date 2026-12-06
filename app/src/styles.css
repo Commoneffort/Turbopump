@@ -1344,3 +1344,5 @@ select option, select optgroup { background: var(--panel); color: var(--text); }
 .lean-engine .lean-setup { display: flex; flex-direction: column; gap: 8px; }
 .lean-engine .lean-oneclick { margin: 8px 0 0; }
 .lean-engine .tbl .link { display: inline-flex; align-items: center; gap: 6px; }
+.lean-engine .otabs { grid-template-columns: repeat(6, 1fr); }
+.lean-engine .otabs button { font-size: 11.5px; white-space: nowrap; }
