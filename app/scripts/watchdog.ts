@@ -13,7 +13,10 @@
 //   - the money (`money`): Percolator holds the tokens its books say and at least what it owes
 //     accounts; each vault's cash covers what it owes now (paid withdrawals, opener fees, queued
 //     deposits); no vault's share price fell more than 5% in an hour; no vault holds more than
-//     its limit; and a 30% move against a vault's position would not cost it more than it is worth.
+//     its limit; and a 30% move against a vault's position would not cost it more than it is worth;
+//   - lean v2 (`lean`, X1): the dex's tokens cover every account's equity; a market with open
+//     positions has a fresh mark; no lean vault is stuck needing to get flat; the lean keeper's
+//     log is still being written.
 // An alert is sent when a problem starts, again every 3 hours while it lasts, and once more when
 // it is over. A summary goes out every day at 08:00 UTC.
 //
@@ -25,9 +28,11 @@
 // Run: NETWORK=x1-testnet npx tsx scripts/watchdog.ts      (deploy/x1-services.sh runs it)
 //      NETWORK=x1-testnet npx tsx scripts/watchdog.ts chat-id (finds your chat id once you wrote to the bot)
 //      NETWORK=x1-testnet npx tsx scripts/watchdog.ts test    (sends one test message and exits)
-import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction } from "@solana/web3.js";
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import * as fs from "fs";
 import * as C from "../src/chain";
+import * as L from "../src/lean";
+import { LEAN, LEAN_DEX } from "../src/leanConfig";
 
 const HOME = process.env.HOME!;
 const ROOT = new URL("../..", import.meta.url).pathname;
@@ -43,7 +48,7 @@ const say = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 
 const T = C.X1
   ? { warn: 60, alarm: 15 }
   : { warn: 1.5, alarm: 0.3 };
-const SERVICES = C.X1 ? ["price-service", "x1-executor", "x1-keeper", "x1-bots"] : ["devnet-executor", "devnet-keeper", "devnet-bots"];
+const SERVICES = C.X1 ? ["price-service", "x1-executor", "x1-keeper", "x1-bots", "x1-lean-keeper"] : ["devnet-executor", "devnet-keeper", "devnet-bots"];
 const EXEC_LOG = `${LOGS}/${C.X1 ? "x1-executor.log" : "executor.log"}`;
 const BOT_LOG = `${LOGS}/${C.NETWORK}-bots.jsonl`;
 const NAME = C.NETWORK_NAME;
@@ -237,6 +242,43 @@ async function money() {
   return `${vaults.length} vaults; Percolator holds ${usdc(held)} (tokens ${usdc(tokens)}), owes ${usdc(owed)}`;
 }
 
+/** The lean v2 dex and its markets (X1 only). */
+async function lean(): Promise<string> {
+  if (!LEAN || !LEAN_DEX) return "no lean dex";
+  const dex = LEAN_DEX;
+  const vs = LEAN.vaults;
+  const keys = vs.flatMap(v => [new PublicKey(v.market), L.leanVaultAddress(dex, v.feed)]);
+  const [accs, pf, tok, slot] = await Promise.all([
+    conn.getMultipleAccountsInfo(keys),
+    conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: dex.toBase58() } }] }),
+    conn.getAccountInfo(L.dexVault(dex)),
+    conn.getSlot(),
+  ]);
+  const markets = new Map<string, L.LeanMarket>();
+  const stale: string[] = [], flat: string[] = [];
+  vs.forEach((v, i) => {
+    const ma = accs[2 * i], va = accs[2 * i + 1];
+    if (!ma) return;
+    const m = L.decodeMarket(ma.data);
+    markets.set(v.market, m);
+    const age = slot - Number(m.lastOracleSlot);
+    if ((m.oiLong > 0n || m.oiShort > 0n) && age > Number(m.maxStaleness) / 2) stale.push(`${v.symbol} (mark ${age} slots old, stale at ${m.maxStaleness})`);
+    if (va && C.decodeVault(new PublicKey(v.vault), va.data).needsFlat) flat.push(v.symbol);
+  });
+  // What the engine owes: every account's equity (a losing account's shortfall is not money the
+  // dex holds, so only positive equity counts) against the tokens it holds.
+  let owed = 0n;
+  for (const a of pf) { const e = L.equity(L.decodePortfolio(a.account.data), markets); if (e > 0n) owed += e; }
+  const tokens = tok ? new DataView(tok.data.buffer, tok.data.byteOffset).getBigUint64(64, true) : 0n;
+  await problem("lean dex short", tokens + 1_000_000n < owed, `🚨 the lean dex holds ${usdc(tokens)} but its accounts are worth ${usdc(owed)}: short by ${usdc(owed - tokens)}.`);
+  await problem("lean mark stale", stale.length > 0, `a lean market with open positions has an old mark: ${stale.join(", ")}. Check the lean keeper and the reporters.`);
+  await problem("lean vault must get flat", flat.length > 0, `a lean vault cannot pay its leavers and only reduces until flat: ${flat.join(", ")}.`);
+  const kl = `${LOGS}/x1-lean-keeper.log`;
+  const quiet = fs.existsSync(kl) ? (Date.now() - fs.statSync(kl).mtimeMs) / 1000 : Infinity;
+  await problem("lean keeper silent", quiet > 900, `the lean keeper has written nothing for ${Math.round(quiet / 60)} min.`);
+  return `lean: ${markets.size} markets, ${pf.length} accounts worth ${usdc(owed)}, dex holds ${usdc(tokens)}`;
+}
+
 let summaryDay = "";
 async function summary(have: number) {
   const now = new Date(), day = now.toISOString().slice(0, 10);
@@ -269,6 +311,7 @@ if (process.argv[2] === "chat-id") {
 }
 if (DRY) {
   say(await money());
+  say(await lean());
   say(`money checks done: ${open.size ? [...open.keys()].join(", ") : "all fine"}`);
   process.exit(0);
 }
@@ -287,6 +330,7 @@ for (;;) {
     await services();
     await botChecks();
     await money();
+    if (C.X1) await lean();
     await summary(have);
   } catch (e: any) { say("check failed:", String(e?.message ?? e).slice(0, 160)); }
   await new Promise(r => setTimeout(r, 60_000));
