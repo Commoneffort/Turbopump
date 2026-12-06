@@ -101,12 +101,16 @@ impl V {
     /// Writes the router's median report for `FEED` at `price`, posted in the current slot.
     pub fn report(&mut self, price: u64) {
         let slot = self.e.slot();
+        let now = self.e.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
         let mut d = vec![0u8; 88];
         d[0..8].copy_from_slice(&0x5052_4943_4552_5054u64.to_le_bytes());
         d[8..40].copy_from_slice(&self.feed);
         d[40..48].copy_from_slice(&price.to_le_bytes());
-        d[48..56].copy_from_slice(&(slot as i64).to_le_bytes());
-        d[56..64].copy_from_slice(&(slot as i64 - 1).to_le_bytes());
+        // Publish times (what a Solana build orders prices by) and the posted slot (X1's slot time).
+        d[48..56].copy_from_slice(&now.to_le_bytes());
+        // (The previous post: long enough ago that this is the first price at or after any
+        // pending target, as when a keeper posts only when a request needs a price.)
+        d[56..64].copy_from_slice(&(now - 30).to_le_bytes());
         d[72..80].copy_from_slice(&slot.to_le_bytes());
         let k = self.report;
         self.svm().set_account(k, Account { lamports: 10_000_000, data: d, owner: ROUTER_ID, executable: false, rent_epoch: 0 }).unwrap();
@@ -266,6 +270,14 @@ pub const VAULT_SO: &str = "../target/deploy/percolator_vault.so";
 /// The X1 builds (reported prices, slot time), for the router tests.
 pub const ROUTER_X1_SO: &str = "../target/deploy-x1-test/percolator_router.so";
 pub const VAULT_X1_SO: &str = "../target/deploy-x1-test/percolator_vault.so";
+/// The builds the router tests run on: X1's (default), or with LEAN_ROUTER_BUILD=solana the
+/// Solana build (prices ordered by publish time, Pyth elsewhere; Solana devnet runs it).
+pub fn router_builds() -> (&'static str, &'static str) {
+    match std::env::var("LEAN_ROUTER_BUILD").as_deref() {
+        Ok("solana") => ("../target/deploy/percolator_router.so", VAULT_SO),
+        _ => (ROUTER_X1_SO, VAULT_X1_SO),
+    }
+}
 
 /// A lean dex, our vault program, a router, and an opened lean vault on `FEED`.
 pub fn open_with(router_so: &str, vault_so: &str) -> V {

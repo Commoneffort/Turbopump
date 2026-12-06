@@ -33,6 +33,8 @@ if rustup toolchain list | grep -q '^1.97.1' && [ -f "${LEAN_SO:-../_spike_lean_
   # The vault tests sign as the router through a test-only stand-in (lean-tests/router-stub).
   (cd lean-tests/router-stub && cargo build-sbf --tools-version v1.53 --sbf-out-dir ../target/stub >/dev/null 2>&1)
   (cd lean-tests && cargo +1.97.1 test "$@")
+  # The router's lean paths on the Solana build too (Solana devnet runs it).
+  (cd lean-tests && LEAN_ROUTER_BUILD=solana cargo +1.97.1 test --test router "$@")
   # Solana devnet takes our programs only as sBPF v2 (deploy/upgrade-program.sh builds them so): the
   # same lean tests on v2 builds of both programs (the main suite's LiteSVM 0.1 cannot load v2).
   for d in deploy deploy-x1-test; do mkdir -p target/$d-v0 && cp target/$d/percolator_vault.so target/$d/percolator_router.so target/$d-v0/; done

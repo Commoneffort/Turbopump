@@ -75,6 +75,8 @@ impl Env {
     pub fn set_slot(&mut self, slot: u64) {
         let mut c: Clock = self.svm.get_sysvar();
         c.slot = slot;
+        // One second a slot: a Solana build (no slot time) orders prices by their publish times.
+        c.unix_timestamp = 1_700_000_000 + slot as i64;
         self.svm.set_sysvar(&c);
         self.svm.expire_blockhash();
     }

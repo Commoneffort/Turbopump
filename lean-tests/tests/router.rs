@@ -18,7 +18,10 @@ const R_LEAN_WITHDRAW: u8 = 61;
 const R_LEAN_REQUEST: u8 = 62;
 const R_LEAN_FILL: u8 = 64;
 /// Router X1 build: the bond of a request (lamports).
-const BOND: u64 = 20_000_000;
+/// The request bond (router `BOND_LAMPORTS`): 0.02 XNT on the X1 build, 0.002 SOL on Solana.
+fn bond() -> u64 {
+    if std::env::var("LEAN_ROUTER_BUILD").as_deref() == Ok("solana") { 2_000_000 } else { 20_000_000 }
+}
 
 struct T {
     wallet: Keypair,
@@ -49,7 +52,8 @@ fn request_addr(v: &V, owner: &Address, settlement: bool) -> Address {
 }
 
 fn setup() -> (V, Keypair, Address, Address) {
-    let mut v = open_with(ROUTER_X1_SO, VAULT_X1_SO);
+    let (router_so, vault_so) = router_builds();
+    let mut v = open_with(router_so, vault_so);
     let payer = v.e.payer.pubkey();
     let ix = Instruction { program_id: ROUTER_ID, accounts: vec![s(&payer), r(&v.vault), w(&book(&v)), r(&SYSTEM)], data: vec![R_OPEN_BOOK] };
     v.e.send(&[ix], &[]).expect("OpenBook on a lean vault");
@@ -206,7 +210,7 @@ fn request_fill_close_withdraw() {
     assert_eq!(position(&v, &t.portfolio), 10 * S as i128);
     assert_eq!(position(&v, &v.lp), -(10 * S as i128));
     assert_eq!(v.e.market(&v.market).mark, 101 * S, "filled at the delayed price");
-    assert!(v.e.svm.get_balance(&exec.pubkey()).unwrap() >= 1_000_000_000 + BOND - 10_000, "executor earned the bond");
+    assert!(v.e.svm.get_balance(&exec.pubkey()).unwrap() >= 1_000_000_000 + bond() - 10_000, "executor earned the bond");
     assert!(v.e.svm.get_account(&request_addr(&v, &t.req(), false)).is_none_or(|a| a.lamports == 0), "request closed");
 
     // Withdrawing is refused while a request waits.

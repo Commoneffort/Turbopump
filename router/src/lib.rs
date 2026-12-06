@@ -2140,7 +2140,9 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     // How far the price's sources disagree (see `risk`): Pyth's own confidence interval, or the
     // reporters' spread, which a report carries as its confidence.
     let mut disagreement = u.conf_bps();
-    if reported && !cfg!(feature = "x1") {
+    // A lean vault prices only from the reporters' median (the vault program reads nothing else),
+    // so on a lean book the median is the price source on every network, as on X1.
+    if reported && !cfg!(feature = "x1") && lean_x.is_none() {
         let now = Clock::get()?.unix_timestamp;
         let rescues = earliest_target(book_ai, &b)?.is_some_and(|t| now >= t.saturating_add(reporter::FALLBACK_SECS) && u.is_first_at_or_after(t));
         if !rescues {

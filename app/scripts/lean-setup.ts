@@ -11,6 +11,7 @@ import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Tr
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "../src/chain";
 import * as L from "../src/lean";
+import { medianMaker } from "./lean-post";
 
 const NETWORK = process.env.NETWORK ?? "x1-testnet";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -39,6 +40,8 @@ async function engineAccount(space: number) {
   const lamports = await conn.getMinimumBalanceForRentExemption(space);
   return { k, ix: SystemProgram.createAccount({ fromPubkey: payer.publicKey, newAccountPubkey: k.publicKey, lamports, space, programId: L.LEAN_PROGRAM }) };
 }
+
+const { median, signersFor } = medianMaker(conn, payer);
 
 async function main() {
   const cfg = fs.existsSync(CONFIG) ? JSON.parse(fs.readFileSync(CONFIG, "utf8")) : { network: NETWORK, mint: mint.toBase58(), vaults: [] };
@@ -86,7 +89,9 @@ async function main() {
         const { k: mk, ix } = await engineAccount(L.MARKET_LEN);
         const keys = L.leanVaultKeys(dex, feed.id, mk.publicKey);
         try {
-          await send(`OpenLeanVault ${sym}`, [ix, C.aggregatePrice(payer.publicKey, feed.id), L.openLeanVault(payer.publicKey, keys, mint)], [mk]);
+          // (LEAN_POST_KEY: our own reporter post first, where reporters do not post all the time.)
+          const med = await median(feed.id);
+          await send(`OpenLeanVault ${sym}`, [ix, ...med, L.openLeanVault(payer.publicKey, keys, mint)], [mk, ...signersFor(med)]);
           entry = { symbol: sym, feed: feed.id, market: mk.publicKey.toBase58(), vault: vaultKey.toBase58() };
           cfg.vaults.push(entry);
           save();
