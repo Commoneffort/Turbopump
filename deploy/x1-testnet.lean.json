@@ -7,6 +7,18 @@
       "feed": "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
       "market": "AcJKvGJBcyeEy5LQwUFNbo8PXDbkqhqeu8wgPGSvhghA",
       "vault": "3VKjhbsgqKe2Y7Vv1EUrYvtMCZMf9ZCbWrbaUJ2g8PSo"
+    },
+    {
+      "symbol": "ETH",
+      "feed": "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+      "market": "B5bsQW72XW7RdFdp4wphsXpWKrbF8RYrnC8q8jaE5jMv",
+      "vault": "9q7i3tyqbGJHchMXmdSRhGBwf1Xgo34uUC6uzbEozxuF"
+    },
+    {
+      "symbol": "SOL",
+      "feed": "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+      "market": "2S1ifhjUMbBr6bckBGS9dmk9K8gtqwxDDyYBkwhTqK4D",
+      "vault": "H64AasmtXpmqytCM7HYPNJQcHxKDXHPrpkvUhC5Z7KXA"
     }
   ],
   "dex": "DGcgcdNvDP8KU21VKsHQbFuVp5dDmNN5oxBdVjs4rTY6"

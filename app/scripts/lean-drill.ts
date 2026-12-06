@@ -110,7 +110,10 @@ async function main() {
 
   // Every leg still on the account (a closed leg stays until cleared) is named, so it is settled first.
   const legMarkets = L.decodePortfolio((await read([pfl]))[0]!.data).legs.map(l => l.market);
-  await send(`withdraw ${usd(p.capital)} USDC (legs: ${legMarkets.length})`, [L.withdraw(trader.publicKey, dex, mint, tAta, p.capital, legMarkets)], [trader]);
+  // A trader with a track record must name it on every withdrawal.
+  const rec = L.recordAccounts(dex, trader.publicKey);
+  const record = (await conn.getAccountInfo(rec[0], "confirmed")) ? rec : [];
+  await send(`withdraw ${usd(p.capital)} USDC (legs: ${legMarkets.length}${record.length ? ", record named" : ""})`, [L.withdraw(trader.publicKey, dex, mint, tAta, p.capital, legMarkets, record)], [trader]);
   const back = BigInt((await conn.getTokenAccountBalance(tAta)).value.amount);
   p = await position();
   log(`withdrawn: wallet holds ${usd(back)} USDC, account collateral ${usd(p.capital)}`);
