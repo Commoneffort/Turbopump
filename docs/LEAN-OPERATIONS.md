@@ -94,7 +94,25 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
   record and snapshot (`L.recordAccounts`) or it is refused; the keeper does this. Live drill:
   `scripts/lean-drill-record.ts`.
 
+- **Fees** (no fee ledger on lean): the *holding fee* is engine funding the vault adds to each
+  price push (v16 carry rate: none below 10% of the vault's position limit, up to 0.01% of the
+  position's value an hour at the limit; the crowded side pays the other side, chiefly the
+  vault). The router does not push an unchanged price, so on a quiet market the keeper's
+  heartbeat collects it, for the whole gap. The *side fee* is 5 bps more spread on a fill that
+  grows the vault's position. The *liquidation fee* is the engine's own `liq_fee_bps`.
+- **One-click trading**: `OpenSession` on the lean dex; the browser key signs `LeanRequest`s
+  (`L.requestAs`) within the session's limits and pays their deposits; `api/relay` tops up its
+  fees.
+- **Isolated sub-accounts**: `LeanOpenAccount` with a sub number (1-255); each has its own
+  portfolio and request address (`["isolated", dex, wallet, sub]`).
+- **Trading page**: the Lean tab (`#/lean`, X1 only, `app/src/LeanDesk.tsx`).
+
+Engine behaviour to know: the vault's spread is taken from an account's *free* capital (equity
+less the margin locked per leg). An account at or below maintenance cannot close with a spread
+fill; it is liquidated (`LeanLiquidate`) instead.
+
 ## Not yet on lean
 
-The carry/fee ledger, maker quotes (instant lane), sponsored gas and isolated sub-accounts still
-run on v16 only. Forced close goes through `LeanLiquidate` instead of v16's `RequestClose`.
+Maker quotes (the 0.2 s instant lane), Solana devnet, and the mainnet rule for sponsored gas
+(gas as a debt repaid at withdrawal; testnet tops keys up for free). Forced close goes through
+`LeanLiquidate` instead of v16's `RequestClose`.
