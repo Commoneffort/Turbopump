@@ -228,6 +228,13 @@ export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduc
   rix([s(wallet), w(traderAddress(k.dex, wallet)), r(k.vault), w(k.book), w(requestAddress(k.vault, wallet, false)), r(k.market),
     r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId), ...others.map(r)],
     Buffer.concat([Buffer.from([R_LEAN_REQUEST]), i128le(size), Buffer.from([reduceOnly ? 1 : 0])]));
+/** LeanRequest signed by `actor`: the wallet's approved trading key (router session on the dex,
+ *  `sessionAddress(dex, wallet)`), which pays the request's deposit and bond. */
+export const requestAs = (actor: PublicKey, wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[]) =>
+  rix([s(actor), w(traderAddress(k.dex, wallet)), r(k.vault), w(k.book), w(requestAddress(k.vault, wallet, false)), r(k.market),
+    r(traderPortfolio(k.dex, wallet)), r(SystemProgram.programId), ...others.map(r), w(sessionAddress(k.dex, wallet))],
+    Buffer.concat([Buffer.from([R_LEAN_REQUEST]), i128le(size), Buffer.from([reduceOnly ? 1 : 0])]));
+export const sessionAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("session"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
 /** Advance a lean vault's book to the reporters' latest median. */
 export const advance = (k: LeanVaultKeys) =>
   rix([r(routerAuthority()), r(k.vault), w(k.book), w(k.market), r(k.report), r(VAULT_PROGRAM), r(LEAN_PROGRAM), r(k.oracle)],

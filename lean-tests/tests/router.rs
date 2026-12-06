@@ -862,3 +862,73 @@ fn heartbeat(v: &mut V, price: u64) -> Result<u64, String> {
     };
     v.e.send(&[ix], &[])
 }
+
+const R_OPEN_SESSION: u8 = 39;
+
+#[test]
+fn a_trading_key_trades_for_a_lean_account_within_its_limits() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    let key = Keypair::new();
+    v.e.svm.airdrop(&key.pubkey(), 10_000_000_000).unwrap();
+    let dex = v.e.dex;
+    let session = pda(&[b"session", dex.as_ref(), t.wallet.pubkey().as_ref()], &ROUTER_ID);
+    // The wallet approves the key on its lean dex: trades up to $1,000, 100 a day, a day long.
+    let mut d = vec![R_OPEN_SESSION];
+    d.extend_from_slice(key.pubkey().as_ref());
+    d.extend_from_slice(&(v.e.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp + 86_400).to_le_bytes());
+    d.extend_from_slice(&(1_000 * S).to_le_bytes());
+    d.extend_from_slice(&100u32.to_le_bytes());
+    let ix = Instruction { program_id: ROUTER_ID, accounts: vec![s(&t.wallet.pubkey()), w(&session), r(&dex), r(&SYSTEM)], data: d };
+    v.e.send(&[ix], &[&t.wallet]).expect("OpenSession on a lean dex");
+
+    let by_key = |v: &mut V, size: i128, reduce: bool| {
+        let mut d = vec![R_LEAN_REQUEST];
+        d.extend_from_slice(&size.to_le_bytes());
+        d.push(reduce as u8);
+        let ix = Instruction {
+            program_id: ROUTER_ID,
+            accounts: vec![
+                s(&key.pubkey()),
+                w(&t.trader),
+                r(&v.vault),
+                w(&book(v)),
+                w(&request_addr(v, &t.wallet.pubkey(), false)),
+                r(&v.market),
+                r(&t.portfolio),
+                r(&SYSTEM),
+                w(&session),
+            ],
+            data: d,
+        };
+        v.e.send(&[ix], &[&key])
+    };
+    assert!(by_key(&mut v, 20 * S as i128, false).is_err(), "$2,000: over the key's limit");
+    by_key(&mut v, 5 * S as i128, false).expect("$500 by the key");
+    let s0 = v.e.slot() + 8;
+    v.e.set_slot(s0);
+    advance(&mut v, 100 * S).expect("Advance");
+    for _ in 0..50 {
+        v.e.next_slot();
+        if fill(&mut v, &t, &exec).is_ok() && gone(&v, &request_addr(&v, &t.wallet.pubkey(), false)) {
+            break;
+        }
+    }
+    assert_eq!(position(&v, &t.portfolio), 5 * S as i128, "the key's trade is the wallet's");
+    // A stranger's key is refused.
+    let stranger = Keypair::new();
+    v.e.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let mut d = vec![R_LEAN_REQUEST];
+    d.extend_from_slice(&(-(5 * S as i128)).to_le_bytes());
+    d.push(1);
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&stranger.pubkey()), w(&t.trader), r(&v.vault), w(&book(&v)), w(&request_addr(&v, &t.wallet.pubkey(), false)), r(&v.market), r(&t.portfolio), r(&SYSTEM), w(&session)],
+        data: d,
+    };
+    assert!(v.e.send(&[ix], &[&stranger]).is_err(), "not the approved key");
+    // Closing is never limited.
+    by_key(&mut v, -(5 * S as i128), true).expect("the key closes");
+}

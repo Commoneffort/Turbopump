@@ -101,7 +101,10 @@ pub fn open_session(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
     writable(wallet)?;
     writable(session_ai)?;
     key_is(system, &system_program::ID)?;
-    perc::expect_market(market)?;
+    // A v16 market, or a lean dex (the key then trades for the wallet's account on that dex).
+    if !crate::lean_core::is_lean_dex(market) {
+        perc::expect_market(market)?;
+    }
     let key = Pubkey::new_from_array(data[..32].try_into().unwrap());
     let expires = i64::from_le_bytes(data[32..40].try_into().unwrap());
     let max_notional = u64::from_le_bytes(data[40..48].try_into().unwrap());

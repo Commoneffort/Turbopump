@@ -21,6 +21,8 @@ import { MARKET, ROUTER, X1_MARKETS, networkOf } from "./_config.js";
 
 const TOPUP = 100_000_000, LOW = 20_000_000, PER_DAY = 3, GLOBAL_PER_MIN = 30, FLOOR = 1_000_000_000;
 const SESSION_LENS = new Set([152, 176]);
+/** The lean v2 dexes on X1 testnet (deploy/x1-testnet.lean.json `dex`). */
+const LEAN_DEXES_X1 = ["DGcgcdNvDP8KU21VKsHQbFuVp5dDmNN5oxBdVjs4rTY6"];
 let conns: Record<string, Connection> = {};
 const given = new Map<string, number[]>();
 let recent: number[] = [];
@@ -50,8 +52,9 @@ export default async function handler(req: any, res: any) {
     const net = networkOf(req);
     const conn = (conns[net.rpc] ??= new Connection(net.rpc, "confirmed"));
     const router = new PublicKey(ROUTER);
-    // The key's approval on any of the network's markets (X1 runs five).
-    const markets = x1 ? X1_MARKETS : [MARKET];
+    // The key's approval on any of the network's markets (X1 runs five), or on a lean dex (its
+    // session and trading account are keyed by the dex: deploy/x1-testnet.lean.json).
+    const markets = x1 ? [...X1_MARKETS, ...LEAN_DEXES_X1] : [MARKET];
     const sessions = markets.map(m => PublicKey.findProgramAddressSync([Buffer.from("session"), new PublicKey(m).toBuffer(), wallet.toBuffer()], router)[0]);
     // The wallet's main trading account on each market: a key is topped up only for a wallet
     // that has one on the market its approval is for.

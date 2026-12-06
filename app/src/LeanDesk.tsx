@@ -5,12 +5,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { createApproveInstruction, createRevokeInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "./chain";
 import * as L from "./lean";
 import Chart from "./Chart";
 import { Send, Stat, fmt, short } from "./shared";
+import { TradingKey, createTradingKey, forgetTradingKey, loadTradingKey } from "./tradingKey";
 import LEAN_X1 from "../../deploy/x1-testnet.lean.json";
 
 const CFG = LEAN_X1 as { mint: string; dex: string; vaults: { symbol: string; feed: string; market: string; vault: string }[] };
@@ -35,6 +36,10 @@ type Snap = {
   copy?: ReturnType<typeof L.decodeCopy>;
   stats?: ReturnType<typeof L.decodeStats>;
   hasRecord: boolean;
+  /** One-click trading: the browser's key for this dex, when the router's session approves it. */
+  key?: TradingKey;
+  keyLamports: number;
+  sessionExpires?: number;
 };
 
 async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Promise<Snap> {
@@ -47,7 +52,11 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
   const a = await conn.getMultipleAccountsInfo(keys, "confirmed");
   const market = L.decodeMarket(a[0]!.data);
   const markets = new Map([[k.market.toBase58(), market]]);
-  if (!me) return { market, markets, hasTrader: false, walletUsdc: 0n, orders: [], hasRecord: false };
+  if (!me) return { market, markets, hasTrader: false, walletUsdc: 0n, orders: [], hasRecord: false, keyLamports: 0 };
+  const key = (await loadTradingKey(C.NETWORK, DEX, me)) ?? undefined;
+  const [sa, ka] = await conn.getMultipleAccountsInfo([L.sessionAddress(DEX, me), ...(key ? [key.publicKey] : [])], "confirmed");
+  const session = C.decodeSession(sa ? new Uint8Array(sa.data) : null);
+  const approved = !!key && !!session && session.key.equals(key.publicKey) && session.expires > Date.now() / 1000 + 30;
   const portfolio = a[2] ? L.decodePortfolio(a[2].data) : undefined;
   // Markets of other legs (one market on this desk today; read any others so equity is whole).
   const extra = (portfolio?.legs ?? []).map(l => l.market).filter(m => !markets.has(m.toBase58()));
@@ -63,6 +72,9 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
     stats: a[7] ? L.decodeStats(Buffer.from(a[7].data)) : undefined,
     hasRecord: !!a[8],
     orders: a.slice(9).flatMap(x => (x ? [L.decodeOrder(x.data)] : [])),
+    key: approved ? key : undefined,
+    keyLamports: ka?.lamports ?? 0,
+    sessionExpires: approved ? session!.expires : undefined,
   };
 }
 
@@ -169,7 +181,10 @@ function Account({ me, snap, eq, mm, legMarkets, record, send, busy }: P & { eq:
 function Ticket({ me, k, snap, size, open, legMarkets, send, busy }: P & { k: L.LeanVaultKeys; size: bigint; open: bigint; legMarkets: PublicKey[] }) {
   const [amt, setAmt] = useState("0.001");
   const others = legMarkets.filter(x => !x.equals(k.market));
-  const req = (s: bigint, reduce: boolean, label: string) => send(label, [L.request(me, k, s, reduce, others)]);
+  // With one-click on, the browser's trading key signs (no wallet popup); else the wallet.
+  const req = (s: bigint, reduce: boolean, label: string) => snap.key
+    ? send(label, [L.requestAs(snap.key.publicKey, me, k, s, reduce, others)], { key: snap.key })
+    : send(label, [L.request(me, k, s, reduce, others)]);
   return (
     <section className="card">
       <h2>Trade</h2>
@@ -189,6 +204,7 @@ function Ticket({ me, k, snap, size, open, legMarkets, send, busy }: P & { k: L.
           {size !== 0n && <button className="btn" disabled={!!busy} onClick={() => req(-size, true, "Close position")}>Close position</button>}
         </>
       )}
+      <OneClick me={me} snap={snap} send={send} busy={busy} />
     </section>
   );
 }
@@ -305,5 +321,36 @@ function Record({ me, snap, legMarkets, send, busy }: P & { legMarkets: PublicKe
         </>
       )}
     </section>
+  );
+}
+
+/** One-click trading on the lean dex: a key kept in this browser (it cannot be exported) that the
+ *  router lets queue trades for the wallet: at most $5,000 a trade, 200 trades a day, for a day.
+ *  Closing is never limited; deposits, withdrawals and orders still need the wallet. The key pays
+ *  each request's refundable deposit, so it holds a little XNT. */
+function OneClick({ me, snap, send, busy }: P) {
+  const XNT = LAMPORTS_PER_SOL;
+  const on = async () => {
+    const key = await createTradingKey(C.NETWORK, DEX, me);
+    const top = Math.max(0, 2 * XNT - snap.keyLamports);
+    await send("Turn on one-click trading", [
+      ...(top > 0 ? [SystemProgram.transfer({ fromPubkey: me, toPubkey: key.publicKey, lamports: top })] : []),
+      C.openSession(me, key.publicKey, Math.floor(Date.now() / 1000) + 86_400 - 60, 5_000n * 1_000_000n, 200, DEX, 100_000n * 1_000_000n, 50),
+    ]);
+  };
+  const off = async () => {
+    await send("Turn off one-click trading", [C.closeSession(me, me, DEX)]);
+    await forgetTradingKey(C.NETWORK, DEX, me);
+  };
+  return snap.key ? (
+    <p className="small lean-oneclick">
+      One-click on until {new Date(snap.sessionExpires! * 1000).toLocaleTimeString()} · key holds {fmt(snap.keyLamports / XNT, 2)} {C.COIN}
+      {snap.keyLamports < 0.5 * XNT && <> <button className="btn quiet" disabled={!!busy} onClick={() => send("Top up trading key", [SystemProgram.transfer({ fromPubkey: me, toPubkey: snap.key!.publicKey, lamports: 2 * XNT - snap.keyLamports })])}>top up</button></>}
+      {" "}<button className="btn quiet" disabled={!!busy} onClick={off}>turn off</button>
+    </p>
+  ) : (
+    <p className="small lean-oneclick muted">
+      <button className="btn quiet" disabled={!!busy} onClick={on}>Turn on one-click trading</button> trades without a wallet popup for a day ($5,000 a trade at most; sends 2 {C.COIN} to the key for request deposits).
+    </p>
   );
 }
