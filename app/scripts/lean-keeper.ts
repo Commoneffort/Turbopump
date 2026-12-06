@@ -47,12 +47,50 @@ const keys: L.LeanVaultKeys[] = cfg.vaults.map((v: any) => L.leanVaultKeys(dex, 
 const feeTo = getAssociatedTokenAddressSync(mint, payer.publicKey);
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
+// Where reporters post only now and then (Solana devnet: they post only when Pyth fails, and the
+// router there takes 1 of its 2 team seats), the keeper can post a seated key's price itself in the
+// transaction that takes the median (as the v16 executor does): LEAN_POST_KEY (a seated reporter
+// key) with LEAN_POST_PRICES (its price service). Unset (X1): the reporters' own posts are used.
+const postKey = process.env.LEAN_POST_KEY ? Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(process.env.LEAN_POST_KEY, "utf8")))) : undefined;
+const POST_PRICES = process.env.LEAN_POST_PRICES ?? "http://127.0.0.1:8091";
+const posted = new Map<string, number>(); // feed -> our last publish time
+/** The instructions that set a fresh median for `feedHex` (with our post first when configured). */
+async function median(feedHex: string): Promise<TransactionInstruction[]> {
+  const agg = [C.aggregatePrice(payer.publicKey, feedHex)];
+  if (!postKey) return agg;
+  try {
+    await C.loadReporterSet(conn);
+    const seat = C.reporterIndex(postKey.publicKey);
+    const f = C.FEEDS.find(x => x.id === feedHex);
+    if (seat < 0 || !f) return agg;
+    const res = await fetch(`${POST_PRICES}/v1/prices?symbols=${f.symbol.toLowerCase()}`, { signal: AbortSignal.timeout(3_000) });
+    const q = ((await res.json()).data ?? []).find((x: any) => x.status === "ok" && x.price > 0);
+    if (!q) return agg;
+    const t = Math.floor(new Date(q.updatedAt).getTime() / 1000);
+    if (Date.now() / 1000 - t > 20) return agg;
+    if (!posted.has(feedHex)) {
+      const a = await conn.getAccountInfo(C.submissionAddress(feedHex, seat), "confirmed");
+      posted.set(feedHex, a ? C.decodeReport(new Uint8Array(a.data)).publish : 0);
+    }
+    const had = posted.get(feedHex)!;
+    const publish = Math.max(t, had);
+    posted.set(feedHex, publish);
+    return C.reportedPrice(postKey.publicKey, payer.publicKey, feedHex, BigInt(Math.round(q.price * 1e6)), publish, Math.max(0, Math.min(had, publish - 1)));
+  } catch (e: any) {
+    posted.delete(feedHex);
+    log("own price post skipped:", String(e?.message ?? e).slice(0, 100));
+    return agg;
+  }
+}
+
 async function send(label: string, ixs: TransactionInstruction[], cu = 400_000): Promise<string | null> {
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: cu }), ...ixs);
   tx.feePayer = payer.publicKey;
   try {
     tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-    tx.sign(payer);
+    // Our reporter key signs when its post is in the transaction.
+    const extra = postKey && ixs.some(ix => ix.keys.some(k => k.isSigner && k.pubkey.equals(postKey.publicKey))) ? [postKey] : [];
+    tx.sign(payer, ...extra);
     const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 2 });
     const res = await conn.confirmTransaction(sig, "confirmed");
     minSlot = Math.max(minSlot, res.context.slot);
@@ -104,7 +142,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   if (book.entries.length) {
     const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
     if (!L.markAtTarget(book, earliest) && BigInt(book.markPublish) < BigInt(earliest))
-      await send(`advance ${k.feedHex.slice(0, 6)}`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.advance(k)]);
+      await send(`advance ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.advance(k)]);
     const reqs = await read(book.entries.map(e => e.request));
     for (let i = 0; i < book.entries.length; i++) {
       const e = book.entries[i], ra2 = reqs[i];
@@ -136,7 +174,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   if (!book.entries.length) {
     const age = Number(slot - BigInt(book.markPublish)) * SLOT_SECS;
     const due = watched.has(k.vault.toBase58()) ? ORDER_MARK_SECS : m.oiLong + m.oiShort > 0n ? HELD_MARK_SECS : Infinity;
-    if (age > due) await send(`refresh mark ${k.feedHex.slice(0, 6)} (${Math.round(age)} s old)`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.advance(k)]);
+    if (age > due) await send(`refresh mark ${k.feedHex.slice(0, 6)} (${Math.round(age)} s old)`, [...(await median(k.feedHex)), L.advance(k)]);
   }
 
   // 2. The epoch.
@@ -151,7 +189,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   }
 
   // 3. Heartbeat, top-up, harvest.
-  if (slot > m.lastOracleSlot + m.maxStaleness / 2n + 10n) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.heartbeat(k)]);
+  if (slot > m.lastOracleSlot + m.maxStaleness / 2n + 10n) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)]);
   if (lpSize !== 0n && lpLeg) {
     const eq = lp.capital + lp.totalLockedMm + L.legPnl(lpLeg, m);
     if (eq * 10_000n < v.lastNav * TOPUP_BELOW_BPS) await send("top-up", [L.topUp(k, mint)]);
