@@ -1,8 +1,8 @@
-// The lean v2 markets of this network (deploy/<network>.lean.json; X1 testnet only so far), shared by
+// The lean v2 markets of this network (app/src/<network>.lean.json, a copy of deploy/<network>.lean.json kept equal by deploy/release-check.sh; X1 testnet only so far), shared by
 // the pages that show lean accounts beside v16 ones.
 import { PublicKey } from "@solana/web3.js";
 import * as C from "./chain";
-import LEAN_X1 from "../../deploy/x1-testnet.lean.json";
+import LEAN_X1 from "./x1-testnet.lean.json";
 
 export type LeanConfig = { mint: string; dex: string; vaults: { symbol: string; feed: string; market: string; vault: string }[] };
 export const LEAN: LeanConfig | undefined = C.X1 ? (LEAN_X1 as LeanConfig) : undefined;

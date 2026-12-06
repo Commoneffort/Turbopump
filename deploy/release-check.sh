@@ -15,6 +15,10 @@ cd "$(dirname "$0")/.."
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "uncommitted changes: commit them first (the release is a commit)"; git status --short --untracked-files=no; exit 1
 fi
+# The site (only app/ is uploaded to Vercel) carries a copy of each lean config.
+for f in deploy/*.lean.json; do
+  cmp -s "$f" "app/src/$(basename "$f")" || { echo "app/src/$(basename "$f") differs from $f: copy it (cp $f app/src/)"; exit 1; }
+done
 COMMIT=$(git rev-parse HEAD)
 echo "release check of $COMMIT"
 ./test.sh >/dev/null 2>&1 || { echo "./test.sh failed on this commit: run it to see why"; exit 1; }

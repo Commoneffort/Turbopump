@@ -12,7 +12,7 @@ import * as L from "./lean";
 import Chart from "./Chart";
 import { Send, Stat, fmt, short } from "./shared";
 import { TradingKey, createTradingKey, forgetTradingKey, loadTradingKey } from "./tradingKey";
-import LEAN_X1 from "../../deploy/x1-testnet.lean.json";
+import LEAN_X1 from "./x1-testnet.lean.json";
 
 const CFG = LEAN_X1 as { mint: string; dex: string; vaults: { symbol: string; feed: string; market: string; vault: string }[] };
 const DEX = new PublicKey(CFG.dex);
