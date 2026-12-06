@@ -18,6 +18,7 @@ const fmt2 = (x: number) => x.toFixed(2);
 
 const TOC = [
   ["overview", "Overview"],
+  ["lean", "The Lean engine (v2)"],
   ["layers", "Percolator and Turbopump"],
   ["percolator", "The engine underneath"],
   ["problem", "What the engine leaves open"],
@@ -110,6 +111,41 @@ export default function Docs() {
           <b>Status.</b> Live on Solana devnet and X1 testnet. Unaudited: neither Turbopump nor Percolator has been audited. Use test funds only.
           Source: <a href="https://github.com/Commoneffort/Turbopump" target="_blank" rel="noreferrer">github.com/Commoneffort/Turbopump</a>.
         </div>
+
+        <h2 id="lean">The Lean engine (v2, since December 2026)</h2>
+        <p>
+          Percolator now has a second engine: <b>Lean v2</b>, Anatoly Yakovenko's rewrite of the risk engine in Lean 4, a language
+          made for proving programs correct. Since 6 December 2026 the <b>Trade</b> tab {X1 ? "here" : "on X1 testnet"} runs on it, with
+          our router and vaults on top (Solana devnet cannot run it yet: it does not support the program format the Lean engine is built for), unchanged in what they promise: a queued trade still fills at the first price published after
+          it was asked for, and nobody can trade against a vault at a price they already know. The older engine (v16) keeps running
+          under the <b>v16</b> tab until its positions are closed; everything else on this page describes v16 unless it says Lean.
+        </p>
+        <p><b>Why move.</b> On Lean every trader, market and vault has its own small account, so a trade only touches the
+          accounts in it. A trade costs the engine about 2,600 compute units on Lean against about 139,000 on v16, and markets
+          no longer have to be cranked forward all the time, which was most of what running v16 cost.</p>
+        <p><b>Nobody holds a key over it.</b> A Lean market has no admin. Its only authorities are two addresses of our vault program,
+          fixed when it was created: one moves the price, and it does so only to the router's median of the reporters' prices
+          (or, on a quiet market, to keep it from going stale); the other collects fee rewards into the vault. Every maintenance step
+          (taking the median, filling, rolling epochs, liquidating, collecting fees) can be done by anyone, and a keeper run by
+          someone else with a brand-new key was tested doing all of it.</p>
+        <table className="doc-table">
+          <thead><tr><th>On Lean</th><th>How it works</th></tr></thead>
+          <tbody>
+            <tr><td>Markets</td><td>BTC, ETH and SOL, each with its own vault</td></tr>
+            <tr><td>Queued trades</td><td>Fill 2 to 3 seconds after they are sent, at the first median after their target</td></tr>
+            <tr><td>Instant trades</td><td>A maker signs a price for the trade; it fills in the slot it lands in, 0.3 to 0.6 s from asking. Only the maker's own money is on the other side. With no quote on offer, the trade is queued instead</td></tr>
+            <tr><td>Orders</td><td>Stop, take-profit, trailing stop, limit, grid and TWAP, carried out by any keeper</td></tr>
+            <tr><td>Also</td><td>One-click trading, isolated sub-accounts, close-only, the liquidation shield, track records and copy trading, vault deposits and withdrawals</td></tr>
+            <tr><td>Liquidation</td><td>Anyone can hand an account below its maintenance margin to the vault, which takes its positions over; the caller earns the engine's fee</td></tr>
+            <tr><td>Fees</td><td>The holding fee is collected as engine funding with each price update; a fill that grows the vault's position pays 0.05% more; liquidations pay the engine's own fee</td></tr>
+            <tr><td>Closing a losing position</td><td>Always possible: a close that flips the vault's position is priced at the mark, with no spread</td></tr>
+          </tbody>
+        </table>
+        <p><b>Run the keeper yourself</b> (any funded key; it pays only transaction fees and earns request bonds and liquidation fees):</p>
+        <pre><code>{`cd percolator-vault/app && npm install
+NETWORK=x1-testnet RPC=https://rpc.testnet.x1.xyz KEYPAIR=~/my-key.json npx tsx scripts/lean-keeper.ts`}</code></pre>
+        <p className="muted small">Every Lean step, its instruction and who may call it: <a href="https://github.com/Commoneffort/Turbopump/blob/master/docs/LEAN-OPERATIONS.md" target="_blank" rel="noreferrer">docs/LEAN-OPERATIONS.md</a>.
+          Live drills of trading, track records, orders and instant trades run every hour, and the watchdog alerts if one fails.</p>
 
         <h2 id="layers">Percolator and Turbopump</h2>
         <p>
@@ -824,6 +860,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
             <tr><td>Instant trades (maker quotes)</td><td>No</td><td>Yes, about 0.8 s from click to confirmed</td></tr>
             <tr><td>One-click trading</td><td>No</td><td>Yes</td></tr>
             <tr><td>Markets</td><td>One</td><td>One (five on 6–7 November 2026)</td></tr>
+            <tr><td>Lean v2 engine</td><td>Not yet: the Lean engine is built for Solana's newest program format (sBPF v3), which devnet does not run yet</td><td>Yes, since 6 December 2026: the Trade tab (BTC, ETH, SOL); the older engine is under the v16 tab</td></tr>
           </tbody>
         </table>
 

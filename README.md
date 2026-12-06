@@ -11,11 +11,43 @@ A vault pools deposits, lists its own perpetual market on Percolator, acts as th
 
 See [docs/SPEED-FORK.md](docs/SPEED-FORK.md) for how the X1 numbers were measured.
 
+**Since 2026-12-06 X1 trades on Percolator's Lean v2 engine** (see [Lean v2 engine](#lean-v2-engine-december-2026) below): on BTC, ETH and SOL a quoted trade fills 0.3 to 0.6 s after the price is asked for, and a queued one 2 to 3 s after it is sent. The table above is the older v16 engine, which keeps running beside it until its positions are closed.
+
 Nobody holds a key over any of it: every parameter is fixed when a vault is created, and every maintenance step can be run by anyone.
 
-**Status:** live on Solana devnet and X1 testnet, unaudited. Do not use with real funds.
+**Status:** live on Solana devnet and X1 testnet, unaudited. Do not use with real funds. On X1 the Trade tab runs on the Lean v2 engine; the v16 desk is under the "v16" tab. Solana devnet stays on v16 (it cannot run the Lean engine yet).
 
 > **This branch includes the speed work** (built on branch `speed/2026-11`, merged into `master` on 2026-11-08), live on X1 testnet since 2026-11-06; Solana devnet still runs the version before it. It needs our fork of the Percolator engine, which leaves upstream's settlement rules (see Tests for the repositories to check out). The last version before it is tagged `pre-speed-fork-2026-11-05`; see [docs/SPEED-FORK.md](docs/SPEED-FORK.md) for what changes and how to roll back.
+
+## Lean v2 engine (December 2026)
+
+Percolator now has a second engine, **Lean v2**: Anatoly Yakovenko's rewrite of the risk engine in Lean 4, a language for programs that come with proofs. Since 2026-12-06 X1 testnet trades on it, with this repository's router and vaults on top. The router's promise is unchanged: a queued trade fills at the first price published after it was asked for, so nobody can trade against a vault at a price they already know. The full description, every instruction and who may call it, is in [docs/LEAN-OPERATIONS.md](docs/LEAN-OPERATIONS.md); the plan it follows is [docs/DECENTRALIZATION-RUNBOOK-2026-12-05.md](docs/DECENTRALIZATION-RUNBOOK-2026-12-05.md).
+
+**Why.** On Lean every trader, market and vault has its own small account, so a trade touches only the accounts in it: about 2,600 compute units for a trade against about 139,000 on v16, and no market has to be cranked forward when nobody trades (most of what v16 cost to run).
+
+**Nobody holds a key over it.** The engine has no dex admin. A Lean market's only authorities are two addresses of the vault program, fixed when the market is created: one moves the price, only to the router's median of the reporters' prices (or, on a quiet market, to keep it from going stale), and the other pays fee rewards into the vault. Every maintenance step can be run by anyone: on 2026-12-06 our keeper was stopped and a keeper on a brand-new key over the public RPC carried trades, track records, orders and the shield. What remains is the three programs' upgrade keys.
+
+| On Lean | |
+|---|---|
+| Markets | BTC, ETH, SOL (engine market ids 1-3), one vault each |
+| Queued trades | Router `LeanRequest` (62), filled by anyone with `LeanFill` (64) at the first median at or after the target: 2 to 3 s |
+| Instant trades | A maker signs a price (`/api/quote?lean=<market>`); router `LeanTakeQuote` (65) checks the signature, a 1% band around the mark, margin and session limits, and the vault program trades the maker's own Lean portfolio (vault 59-61) at that price, in the slot it lands in: 0.3 to 0.6 s. Vault depositors are not on the other side. The page queues the trade when no quote is offered |
+| Orders | Stop, take-profit, trailing stop, limit, grid, TWAP (router 12-14) |
+| Also | One-click trading, isolated sub-accounts, close-only, liquidation shield, track records, copy trading, vault deposits and withdrawals (vault 17/18/20, as v16) |
+| Liquidation | Vault `LeanLiquidate` (58): anyone hands an account below maintenance to the vault, which takes its positions over; the caller earns the engine's fee |
+| Fees | The holding fee is engine funding added to each price push; a fill that grows the vault's position pays 5 bps more; the liquidation fee is the engine's own |
+| Closing a losing position | Always possible: a close that flips the vault's position is priced at the mark, without spread |
+
+**Checked.** `lean-tests/` runs the vault and router against the real Lean engine binary in LiteSVM (20 tests, part of `./test.sh` when the Lean build and toolchain 1.97.1 are present). Live: `deploy/lean-soak.sh` runs four drills every hour on X1 testnet (a queued trade, a track-record round trip, orders and the shield, a buy and sell on maker quotes) and the watchdog alerts on a failure; it also checks that the Lean dex holds the tokens its accounts are worth.
+
+**Not on Solana devnet yet.** The Lean engine is compiled to Solana's newest program format (sBPF v3), and its proofs are about that compiled code. Solana devnet does not run that format yet (its SBPFv3 feature, `BUwGLeF3Lxyfv1J1wY8biFHBB2hrk2QhbNftQf3VV3cC`, was inactive on 2026-12-06, and the upload was refused), so devnet stays on v16 until Solana switches it on.
+
+**Run the keeper yourself** (any funded key; it pays only fees and earns request bonds and liquidation fees):
+
+```bash
+cd app && npm install
+NETWORK=x1-testnet RPC=https://rpc.testnet.x1.xyz KEYPAIR=~/my-key.json npx tsx scripts/lean-keeper.ts
+```
 
 ## Percolator and Turbopump
 
@@ -340,12 +372,14 @@ Live on X1 testnet since 2026-11-06 (details, measurements and the rollback tag 
 src/            the vault program (processor, matcher, share math, state, Pyth reader, Percolator bindings, client builders)
 router/         the router program (requests, marks, fills, maker quotes, trading keys) and its client builders
 tests/          LiteSVM tests against the production Percolator binary, and the X1 fill replay data
+lean-tests/     LiteSVM tests of the vault and router against the Lean v2 engine binary
 examples/       devnet deployment and keeper
 app/            web app (Vite + React + wallet adapter); app/api: the site's server functions (faucet, maker quotes, fee sponsor, charts data); app/scripts: executor, maker, price service, witness, watchdog, seed and test bots
 deploy/         deployment manifests (devnet, X1 and its four extra markets), release gate, upgrade and service scripts
 pusher/         standalone Pyth price pusher for shared feed accounts (needs a Pyth API key)
 demo/           demo and pitch video sources
-docs/           speed work, hackathon write-up, demo script, proposals
+docs/           Lean v2 operations and decentralization runbook, speed work, hackathon write-up, demo script, proposals
+spikes/         the Lean v2 seam spike (Stage 0 of the runbook)
 ```
 
 See [SECURITY.md](SECURITY.md) for the threat model and known limits, the live [docs page](https://turbopumpx.vercel.app/#/docs) for the full protocol description, [docs/SUBMISSION.md](docs/SUBMISSION.md) for the hackathon write-up and [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for the demo.

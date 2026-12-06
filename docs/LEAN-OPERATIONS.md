@@ -140,6 +140,12 @@ public RPC (as "Run the keeper yourself" above) passed the market, record and or
 
 ## Not yet on lean
 
-Solana devnet, and the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
+Solana devnet: the engine is sBPF v3 only (lean-svm compiles to v3, and the proofs are about that
+bytecode); devnet's SBPFv3 feature (`BUwGLeF3Lxyfv1J1wY8biFHBB2hrk2QhbNftQf3VV3cC`) was inactive on
+2026-12-06 and the upload was refused ("sbpf_version ... not enabled"). Our vault and router v0
+builds were refused too (current devnet validators no longer take new v0 uploads with the
+EM_SBPF machine type); the live devnet copies are unchanged. The keeper can post a seated
+reporter's price itself (`LEAN_POST_KEY`), which is what devnet will need once it runs lean.
+Also not yet: the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
 testnet tops keys up for free). Forced close goes through `LeanLiquidate` instead of v16's
 `RequestClose`.
