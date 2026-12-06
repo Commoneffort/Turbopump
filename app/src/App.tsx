@@ -190,7 +190,10 @@ export default function App() {
   }, [refresh]);
 
   const spot = page === "spot" || page === "swap";
-  const desk = spot || page === "" || page === "trade" || page === "m";
+  // On X1 the home page is the lean v2 desk (2026-12-06); the v16 desk stays at #/trade (and its
+  // /trade/<symbol> links) for accounts still open there.
+  const leanHome = C.X1 && page === "";
+  const desk = spot || (!leanHome && (page === "" || page === "trade" || page === "m"));
   const tab = (on: boolean) => (on ? "tab active" : "tab");
 
   return (
@@ -200,9 +203,9 @@ export default function App() {
           <img className="brand-logo" src={logo} alt="Turbopump" width={142} height={16} />
         </a>
         <nav className="tabs">
-          <a className={tab(desk && !spot)} href="#/">Trade</a>
+          <a className={tab(C.X1 ? leanHome || page === "lean" : desk && !spot)} href="#/">Trade</a>
+          {C.X1 && <a className={tab(desk && !spot)} href="#/trade" title="The v16 engine: for positions still open there">v16</a>}
           <a className={tab(spot)} href="#/spot">Spot</a>
-          {C.X1 && <a className={tab(page === "lean")} href="#/lean">Lean</a>}
           <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>
           <a className={tab(page === "portfolio")} href="#/portfolio">Portfolio</a>
           <a className={tab(page === "strategies")} href="#/strategies">Strategies</a>
@@ -232,7 +235,7 @@ export default function App() {
               Wallet" when installed), or the burner wallet; you need a little test XNT for fees ("Get test USDC" sends some). See <a href="#/health">Health</a> for live solvency.
             </p>
           )}
-          {page === "lean" ? (
+          {page === "lean" || leanHome ? (
             <LeanDesk send={send} busy={busy} tick={tick} />
           ) : page === "health" ? (
             <HealthPage tick={tick} />
