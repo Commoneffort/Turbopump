@@ -25,6 +25,21 @@ struct T {
     trader: Address,
     portfolio: Address,
 }
+impl T {
+    /// Whose address the account's requests live at: the wallet's for its main account, the
+    /// isolated account's own (router `TraderState::owner`).
+    fn req(&self) -> Address {
+        let main = pda(&[b"trader", self.trader_dex().as_ref(), self.wallet.pubkey().as_ref()], &ROUTER_ID);
+        if main == self.trader { self.wallet.pubkey() } else { self.trader }
+    }
+    fn trader_dex(&self) -> Address {
+        DEX_OF.with(|d| d.get())
+    }
+}
+thread_local! {
+    /// The dex of the test's environment (set by `setup`), for `T::req`.
+    static DEX_OF: std::cell::Cell<Address> = std::cell::Cell::new(Address::default());
+}
 
 fn book(v: &V) -> Address {
     pda(&[b"book", v.vault.as_ref()], &ROUTER_ID)
@@ -38,6 +53,7 @@ fn setup() -> (V, Keypair, Address, Address) {
     let payer = v.e.payer.pubkey();
     let ix = Instruction { program_id: ROUTER_ID, accounts: vec![s(&payer), r(&v.vault), w(&book(&v)), r(&SYSTEM)], data: vec![R_OPEN_BOOK] };
     v.e.send(&[ix], &[]).expect("OpenBook on a lean vault");
+    DEX_OF.with(|d| d.set(v.e.dex));
     funded_with(v)
 }
 
@@ -73,7 +89,7 @@ fn request_x(v: &mut V, t: &T, size: i128, reduce_only: bool, others: &[Address]
             w(&t.trader),
             r(&v.vault),
             w(&book(v)),
-            w(&request_addr(v, &t.wallet.pubkey(), false)),
+            w(&request_addr(v, &t.req(), false)),
             r(&v.market),
             r(&t.portfolio),
             r(&SYSTEM),
@@ -116,7 +132,7 @@ fn fill_x(v: &mut V, t: &T, executor: &Keypair, others: &[Address]) -> Result<u6
         program_id: ROUTER_ID,
         accounts: vec![
             s(&executor.pubkey()),
-            w(&request_addr(v, &t.wallet.pubkey(), false)),
+            w(&request_addr(v, &t.req(), false)),
             w(&t.trader),
             w(&t.wallet.pubkey()),
             w(&book(v)),
@@ -148,22 +164,24 @@ fn trade_x(v: &mut V, t: &T, size: i128, price: u64, executor: &Keypair, others:
     let s = v.e.slot() + 8;
     v.e.set_slot(s);
     advance(v, price).expect("Advance");
+    let mut last = String::new();
     for _ in 0..50 {
         v.e.next_slot();
         match fill_x(v, t, executor, others) {
-            Ok(cu) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => {
+            Ok(cu) if gone(v, &request_addr(v, &t.req(), false)) => {
                 println!("LeanFill: {cu} CU");
                 return;
             }
             Ok(cu) => println!("  (step toward the mark: {cu} CU)"),
             Err(e) if e.contains("Custom(") => {
                 // NotConverged: the market steps toward the price one clamped step a slot.
+                last = e;
                 continue;
             }
             Err(e) => panic!("fill: {e}"),
         }
     }
-    panic!("fill never converged");
+    panic!("fill never converged: {last}");
 }
 
 fn gone(v: &V, k: &Address) -> bool {
@@ -189,7 +207,7 @@ fn request_fill_close_withdraw() {
     assert_eq!(position(&v, &v.lp), -(10 * S as i128));
     assert_eq!(v.e.market(&v.market).mark, 101 * S, "filled at the delayed price");
     assert!(v.e.svm.get_balance(&exec.pubkey()).unwrap() >= 1_000_000_000 + BOND - 10_000, "executor earned the bond");
-    assert!(v.e.svm.get_account(&request_addr(&v, &t.wallet.pubkey(), false)).is_none_or(|a| a.lamports == 0), "request closed");
+    assert!(v.e.svm.get_account(&request_addr(&v, &t.req(), false)).is_none_or(|a| a.lamports == 0), "request closed");
 
     // Withdrawing is refused while a request waits.
     request(&mut v, &t, -(4 * S as i128), true).expect("close part");
@@ -219,7 +237,7 @@ fn request_fill_close_withdraw() {
     for _ in 0..50 {
         v.e.next_slot();
         match fill(&mut v, &t, &exec) {
-            Ok(_) if gone(&v, &request_addr(&v, &t.wallet.pubkey(), false)) => {
+            Ok(_) if gone(&v, &request_addr(&v, &t.req(), false)) => {
                 last.clear();
                 break;
             }
@@ -417,7 +435,7 @@ fn trigger_order(v: &mut V, t: &T, index: u8, keeper: &Keypair) -> Result<u64, S
             w(&t.wallet.pubkey()),
             r(&v.vault),
             w(&book(v)),
-            w(&request_addr(v, &t.wallet.pubkey(), false)),
+            w(&request_addr(v, &t.req(), false)),
             r(&v.market),
             r(&t.portfolio),
             r(&SYSTEM),
@@ -437,7 +455,7 @@ fn fill_order(v: &mut V, t: &T, index: u8, price: u64, executor: &Keypair) {
             program_id: ROUTER_ID,
             accounts: vec![
                 s(&executor.pubkey()),
-                w(&request_addr(v, &t.wallet.pubkey(), false)),
+                w(&request_addr(v, &t.req(), false)),
                 w(&t.trader),
                 w(&t.wallet.pubkey()),
                 w(&book(v)),
@@ -456,7 +474,7 @@ fn fill_order(v: &mut V, t: &T, index: u8, price: u64, executor: &Keypair) {
         };
         ix.accounts.push(w(&order_addr(v, t, index)));
         match v.e.send(&[ix], &[executor]) {
-            Ok(cu) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => {
+            Ok(cu) if gone(v, &request_addr(v, &t.req(), false)) => {
                 println!("LeanFill (order): {cu} CU");
                 return;
             }
@@ -595,7 +613,7 @@ fn trade_queued(v: &mut V, t: &T, price: u64, executor: &Keypair) {
     for _ in 0..50 {
         v.e.next_slot();
         match fill(v, t, executor) {
-            Ok(_) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => return,
+            Ok(_) if gone(v, &request_addr(v, &t.req(), false)) => return,
             Ok(_) => {}
             Err(e) if e.contains("Custom(") => continue,
             Err(e) => panic!("fill: {e}"),
@@ -712,7 +730,7 @@ fn trade_rec(v: &mut V, t: &T, size: i128, price: u64, executor: &Keypair, extra
     for _ in 0..50 {
         v.e.next_slot();
         match fill_x(v, t, executor, extra) {
-            Ok(_) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => return,
+            Ok(_) if gone(v, &request_addr(v, &t.req(), false)) => return,
             Ok(_) => {}
             Err(e) if e.contains("Custom(") => continue,
             Err(e) => panic!("fill: {e}"),
@@ -758,7 +776,7 @@ fn track_record_on_a_lean_account() {
     for _ in 0..50 {
         v.e.next_slot();
         match fill_x(&mut v, &t, &exec, &[stats, snap]) {
-            Ok(_) if gone(&v, &request_addr(&v, &t.wallet.pubkey(), false)) => break,
+            Ok(_) if gone(&v, &request_addr(&v, &t.req(), false)) => break,
             Ok(_) => {}
             Err(e) if e.contains("Custom(") => continue,
             Err(e) => panic!("fill: {e}"),
@@ -895,7 +913,7 @@ fn a_trading_key_trades_for_a_lean_account_within_its_limits() {
                 w(&t.trader),
                 r(&v.vault),
                 w(&book(v)),
-                w(&request_addr(v, &t.wallet.pubkey(), false)),
+                w(&request_addr(v, &t.req(), false)),
                 r(&v.market),
                 r(&t.portfolio),
                 r(&SYSTEM),
@@ -912,7 +930,7 @@ fn a_trading_key_trades_for_a_lean_account_within_its_limits() {
     advance(&mut v, 100 * S).expect("Advance");
     for _ in 0..50 {
         v.e.next_slot();
-        if fill(&mut v, &t, &exec).is_ok() && gone(&v, &request_addr(&v, &t.wallet.pubkey(), false)) {
+        if fill(&mut v, &t, &exec).is_ok() && gone(&v, &request_addr(&v, &t.req(), false)) {
             break;
         }
     }
@@ -925,10 +943,68 @@ fn a_trading_key_trades_for_a_lean_account_within_its_limits() {
     d.push(1);
     let ix = Instruction {
         program_id: ROUTER_ID,
-        accounts: vec![s(&stranger.pubkey()), w(&t.trader), r(&v.vault), w(&book(&v)), w(&request_addr(&v, &t.wallet.pubkey(), false)), r(&v.market), r(&t.portfolio), r(&SYSTEM), w(&session)],
+        accounts: vec![s(&stranger.pubkey()), w(&t.trader), r(&v.vault), w(&book(&v)), w(&request_addr(&v, &t.req(), false)), r(&v.market), r(&t.portfolio), r(&SYSTEM), w(&session)],
         data: d,
     };
     assert!(v.e.send(&[ix], &[&stranger]).is_err(), "not the approved key");
     // Closing is never limited.
     by_key(&mut v, -(5 * S as i128), true).expect("the key closes");
+}
+
+/// An isolated sub-account `sub` (1..255) of `main`'s wallet on the dex, funded with `amount`.
+fn open_isolated(v: &mut V, main: &T, sub: u8, amount: u64) -> T {
+    let dex = v.e.dex;
+    let wallet = Keypair::try_from(&main.wallet.to_bytes()[..]).unwrap();
+    let trader = pda(&[b"isolated", dex.as_ref(), wallet.pubkey().as_ref(), &[sub]], &ROUTER_ID);
+    let portfolio = pda(&[b"portfolio", trader.as_ref()], &ROUTER_ID);
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&wallet.pubkey()), w(&trader), w(&portfolio), w(&dex), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
+        data: vec![R_LEAN_OPEN_ACCOUNT, sub],
+    };
+    v.e.send(&[ix], &[&wallet]).expect("LeanOpenAccount (isolated)");
+    v.e.fund(&portfolio, &wallet, amount);
+    T { wallet, trader, portfolio }
+}
+
+#[test]
+fn an_isolated_lean_account_keeps_its_own_position_and_money() {
+    let (mut v, _, _, _) = setup();
+    let main = open_trader(&mut v, 200 * S);
+    let iso = open_isolated(&mut v, &main, 1, 50 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+
+    trade(&mut v, &iso, 4 * S as i128, 100 * S, &exec);
+    assert_eq!(position(&v, &iso.portfolio), 4 * S as i128, "the isolated account's long");
+    assert_eq!(position(&v, &main.portfolio), 0, "the main account untouched");
+    trade(&mut v, &main, -(2 * S as i128), 100 * S, &exec);
+    assert_eq!(position(&v, &main.portfolio), -(2 * S as i128), "the main account's own short");
+    assert_eq!(position(&v, &iso.portfolio), 4 * S as i128);
+
+    // The isolated account's loss is its own: the price falls 5% (the long loses 20 of its 50;
+    // the engine takes the vault's spread from free capital, so a close needs a margin above
+    // maintenance: below it the account is liquidated instead).
+    let (m0, i0) = (equity_of(&v, &main.portfolio), equity_of(&v, &iso.portfolio));
+    walk_mark(&mut v, 95 * S);
+    let (m1, i1) = (equity_of(&v, &main.portfolio), equity_of(&v, &iso.portfolio));
+    assert!(i1 <= i0 - 20 * S as i128 && m1 >= m0 + 10 * S as i128, "iso {i0}->{i1}, main {m0}->{m1}");
+
+    // Its money goes back to the wallet's own token account only, after closing.
+    trade(&mut v, &iso, -(4 * S as i128), 95 * S, &exec);
+    let to = v.e.token_account(&iso.wallet.pubkey(), 0);
+    let free = v.e.portfolio(&iso.portfolio).capital;
+    let legs: Vec<Address> = v.e.portfolio(&iso.portfolio).legs.iter().map(|(_, l)| l.market).collect();
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: [
+            vec![s(&iso.wallet.pubkey()), r(&iso.trader), w(&iso.portfolio), w(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
+            legs.iter().map(w).collect(),
+        ]
+        .concat(),
+        data: [vec![R_LEAN_WITHDRAW], free.to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[&iso.wallet]).expect("withdraw the isolated account");
+    assert_eq!(v.e.token_balance(&to), free);
+    assert_eq!(position(&v, &main.portfolio), -(2 * S as i128), "the main account still short");
 }

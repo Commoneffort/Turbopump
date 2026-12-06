@@ -132,7 +132,12 @@ impl Env {
                 }
                 Ok(m.compute_units_consumed)
             }
-            Err(f) => Err(format!("{:?} {:?}", f.err, f.meta.logs.last())),
+            Err(f) => {
+                if std::env::var("LEAN_LOGS").is_ok() {
+                    f.meta.logs.iter().for_each(|l| println!("  ! {l}"));
+                }
+                Err(format!("{:?} {:?}", f.err, f.meta.logs.last()))
+            }
         }
     }
 
