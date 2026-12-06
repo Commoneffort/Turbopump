@@ -7,6 +7,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { useWallet } from "@solana/wallet-adapter-react";
 import * as C from "./chain";
 import * as S from "./social";
+import { isLeanAsset, leanSymbol } from "./leanConfig";
 import { Badge, Lean, nameOf, tagOf, useActions, useBoard, useMe } from "./Traders";
 import { Send, ago, explorer, fmt, priceDp, useCards } from "./shared";
 import { view } from "./view";
@@ -73,7 +74,7 @@ function TraderIntel({ wallet, send, busy, tick, go }: { wallet: string; send: S
   const s = r?.stats;
   const name = nameOf(wallet, r?.profile ?? board?.profiles.get(wallet)), tag = tagOf(wallet), isMe = wallet === me.wallet;
   const copying = me.copy?.leader.toBase58() === wallet ? me.copy : undefined;
-  const symbol = (asset: number) => cards?.find(c => c.v.canonical && c.v.assetIndex === asset)?.v.feed?.symbol ?? `#${asset}`;
+  const symbol = (asset: number) => leanSymbol(asset) ?? cards?.find(c => c.v.canonical && c.v.assetIndex === asset)?.v.feed?.symbol ?? `#${asset}`;
 
   // Positions with their prices, margins and liquidation prices (cross margin: each one's price
   // moving alone, the account's other positions held where they are).
@@ -83,7 +84,7 @@ function TraderIntel({ wallet, send, busy, tick, go }: { wallet: string; send: S
     <div className="ti-head">
       <Badge wallet={wallet} profile={r?.profile ?? board?.profiles.get(wallet)} size={56} />
       <div className="ti-name">
-        <h2>{name}{tag && <em>{tag}</em>}{isMe && <em>you</em>}{r?.liquidatable && <em className="bad">below its liquidation level</em>}</h2>
+        <h2>{name}{tag && <em>{tag}</em>}{r?.lean && <em>lean engine</em>}{isMe && <em>you</em>}{r?.liquidatable && <em className="bad">below its liquidation level</em>}</h2>
         <div className="ti-addr mono">
           <span>{wallet}</span>
           <button onClick={() => { navigator.clipboard?.writeText(wallet).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {}); }}>{copied ? "copied" : "copy"}</button>
@@ -410,8 +411,9 @@ export function Gauge({ bull, none }: { bull: number; none?: boolean }) {
 /** An account's positions with their prices, margins and liquidation prices (cross margin: each
  *  one's price moving alone, the account's other positions held where they are). */
 export function positionsOf(r: S.TraderRow, market: Uint8Array | undefined, symbol: (asset: number) => string) {
-  const lv = (a: number) => (market ? C.levels(market, a) : undefined);
-  const priceOf = (a: number, fallback: number) => (market ? Number(C.decodeAsset(market, a).price) / 1e6 : fallback);
+  // A lean position (asset LEAN_ASSET_BASE + id) is priced from its notional, at the lean defaults.
+  const lv = (a: number) => (market && !isLeanAsset(a) ? C.levels(market, a) : undefined);
+  const priceOf = (a: number, fallback: number) => (market && !isLeanAsset(a) ? Number(C.decodeAsset(market, a).price) / 1e6 : fallback);
   return r.positions.filter(p => p.size !== 0).map(p => {
     const price = priceOf(p.asset, Math.abs(p.notional / p.size));
     const l = lv(p.asset) ? Number(lv(p.asset)!.liq) / 10_000 : 0.035;

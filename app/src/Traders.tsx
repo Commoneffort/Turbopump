@@ -8,6 +8,8 @@ import { Connection, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { SEED_WALLETS } from "../api/_config";
 import * as C from "./chain";
 import * as S from "./social";
+import * as LV2 from "./lean";
+import { LEAN_DEX, isLeanAsset, isLeanDex, leanSymbol } from "./leanConfig";
 import { view } from "./view";
 import { T } from "./theme";
 import { Send, ago, explorer, fmt, priceDp, short, useCards } from "./shared";
@@ -394,6 +396,16 @@ export function useActions(me: Me, send: Send, reload: () => void) {
       if (!publicKey) return;
       // The leader may trade on another of the markets (router 2026-11-07): the copy names its
       // account there, and follows its positions on the assets both markets list.
+      // A lean leader is copied on the lean engine: the follower's lean account follows it.
+      const leanAccs = LEAN_DEX ? await view.getMultipleAccountsInfo([LV2.statsAddress(LEAN_DEX, new PublicKey(leader)), LV2.traderAddress(LEAN_DEX, publicKey)], "confirmed") : [];
+      if (LEAN_DEX && leanAccs[0]) {
+        const mine = [leanAccs[1]];
+        return run(`Copy ${name} on lean (${S.COPY_FEE_TEXT})`, [
+          ...(mine[0] ? [] : [LV2.openAccount(publicKey, LEAN_DEX)]),
+          ...(me.following.has(leader) ? [] : [S.follow(publicKey, new PublicKey(leader))]),
+          LV2.setCopy(publicKey, LEAN_DEX, new PublicKey(leader), ratioBps, maxNotional),
+        ]);
+      }
       const leaderMarket = C.NEW_MARKETS.length ? await C.homeMarket(view, new PublicKey(leader)).catch(() => C.activeMarket()) : C.activeMarket();
       return run(me.copy?.leader.toBase58() === leader ? `New terms for copying ${name}` : `Copy ${name} (${S.COPY_FEE_TEXT})`, [
       ...setup(publicKey, me),
@@ -401,7 +413,7 @@ export function useActions(me: Me, send: Send, reload: () => void) {
       S.setCopy(publicKey, new PublicKey(leader), ratioBps, maxNotional, leaderMarket),
     ]);
     },
-    stop: () => publicKey && run("Stop copying", [S.stopCopy(publicKey)]),
+    stop: () => publicKey && run("Stop copying", [LEAN_DEX && isLeanDex(me.copy?.market) ? LV2.stopCopy(publicKey, LEAN_DEX) : S.stopCopy(publicKey)]),
     feature: () => publicKey && run(`A day in the featured row (${S.SMALL_FEE_TEXT})`, [S.feature(publicKey)]),
   };
 }
@@ -561,7 +573,7 @@ export function TradersPage({ send, busy, tick, go }: { send: Send; busy?: strin
                     <td>
                       <button className="trader" onClick={() => openTrader(r.wallet)}>
                         <Badge wallet={r.wallet} profile={r.profile} size={20} />
-                        <b>{name}</b>
+                        <b>{name}</b>{r.lean && <em className="muted small"> lean</em>}
                         {r.profile && <span className="mono muted">{short(r.wallet)}</span>}
                         {isMe && <em>you</em>}{tag && <em title={SEED_WALLETS[r.wallet]}>{tag}</em>}{copying && <em className="on">copying</em>}
                       </button>
@@ -614,7 +626,7 @@ export function TraderPage({ wallet, send, busy, tick, go }: { wallet: string; s
   const valid = useMemo(() => { try { return new PublicKey(wallet).toBase58() === wallet; } catch { return false; } }, [wallet]);
   if (!valid) return <main className="traders"><div className="quiet">That is not an account address.</div></main>;
   const r = board?.rows.find(x => x.wallet === wallet);
-  const symbol = (asset: number) => cards?.find(c => c.v.canonical && c.v.assetIndex === asset)?.v.feed?.symbol ?? `#${asset}`;
+  const symbol = (asset: number) => leanSymbol(asset) ?? cards?.find(c => c.v.canonical && c.v.assetIndex === asset)?.v.feed?.symbol ?? `#${asset}`;
   const name = nameOf(wallet, r?.profile), isMe = wallet === me.wallet, tag = tagOf(wallet);
   const copying = me.copy?.leader.toBase58() === wallet ? me.copy : undefined;
   const ratioBps = ratio ?? copying?.ratioBps ?? 10_000;
@@ -629,7 +641,7 @@ export function TraderPage({ wallet, send, busy, tick, go }: { wallet: string; s
       <div className="tp-head">
         <Badge wallet={wallet} profile={r?.profile} size={44} />
         <div className="tp-name">
-          <h2>{name}{tag && <em>{tag}</em>}{isMe && <em>you</em>}</h2>
+          <h2>{name}{tag && <em>{tag}</em>}{r?.lean && <em>lean engine</em>}{isMe && <em>you</em>}</h2>
           <a className="mono muted" href={explorer("address", wallet)} target="_blank" rel="noreferrer">{wallet}</a>
         </div>
         {!isMe && publicKey && (
@@ -668,7 +680,7 @@ export function TraderPage({ wallet, send, busy, tick, go }: { wallet: string; s
               <h3>Open positions</h3>
               {r!.positions.length === 0 ? <div className="quiet">None.</div> : (
                 <table className="tbl"><thead><tr><th>Market</th><th>Side</th><th className="r">Size</th><th className="r">Value</th></tr></thead><tbody>
-                  {r!.positions.map(p => <tr key={p.asset}><td><button className="link" onClick={() => go(`/trade/${symbol(p.asset)}`)}>{symbol(p.asset)}</button></td><td className={p.size > 0 ? "up" : "down"}>{p.size > 0 ? "Long" : "Short"}</td><td className="r mono">{fmt(Math.abs(p.size), 4).replace(/\.?0+$/, "")}</td><td className="r mono">${fmt(p.notional)}</td></tr>)}
+                  {r!.positions.map(p => <tr key={p.asset}><td><button className="link" onClick={() => go(isLeanAsset(p.asset) ? "/lean" : `/trade/${symbol(p.asset)}`)}>{symbol(p.asset)}</button></td><td className={p.size > 0 ? "up" : "down"}>{p.size > 0 ? "Long" : "Short"}</td><td className="r mono">{fmt(Math.abs(p.size), 4).replace(/\.?0+$/, "")}</td><td className="r mono">${fmt(p.notional)}</td></tr>)}
                 </tbody></table>
               )}
               <h3>Latest trades</h3>

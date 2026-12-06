@@ -165,9 +165,10 @@ pub fn before(program_id: &Pubkey, accounts: &[AccountInfo], t: &TraderState, po
 }
 
 /// After the action: books `paid_out` (a withdrawal), the record's profit and day (and the fill,
-/// when `traded` is not 0), and takes the new snapshot.
+/// when `traded` is not 0, under `asset`: the lean market's engine id), and takes the new snapshot.
 #[inline(never)]
-pub fn after(program_id: &Pubkey, accounts: &[AccountInfo], t: &TraderState, portfolio: &AccountInfo, traded: i128, price: u64, paid_out: u64) -> ProgramResult {
+#[allow(clippy::too_many_arguments)]
+pub fn after(program_id: &Pubkey, accounts: &[AccountInfo], t: &TraderState, portfolio: &AccountInfo, asset: u16, traded: i128, price: u64, paid_out: u64) -> ProgramResult {
     let Some((stats_ai, snap_ai)) = find(program_id, accounts, t)? else { return Ok(()) };
     let markets = markets_of(accounts)?;
     let (eq, legs, count) = equity_and_legs(portfolio, &markets)?;
@@ -176,7 +177,7 @@ pub fn after(program_id: &Pubkey, accounts: &[AccountInfo], t: &TraderState, por
         s.withdrawn = s.withdrawn.saturating_add(paid_out);
         store(stats_ai, &s)?;
     }
-    social::record_with(program_id, stats_ai, t, eq, 0, traded, price, 0, 0);
+    social::record_with(program_id, stats_ai, t, eq, asset, traded, price, 0, 0);
     let mut snap: Box<LeanSnap> = Box::new(load(snap_ai, program_id, LEAN_SNAP_MAGIC)?);
     snap.equity = eq.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     snap.legs = *legs;
@@ -239,5 +240,5 @@ pub fn refresh(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(RouterError::BadAccount.into());
     }
     before(program_id, accounts, &t, portfolio)?;
-    after(program_id, accounts, &t, portfolio, 0, 0, 0)
+    after(program_id, accounts, &t, portfolio, 0, 0, 0, 0)
 }

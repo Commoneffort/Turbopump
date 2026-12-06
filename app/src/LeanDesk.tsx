@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { Connection, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
-import { createApproveInstruction, createRevokeInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { createApproveInstruction, createAssociatedTokenAccountIdempotentInstruction, createRevokeInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import * as C from "./chain";
 import * as L from "./lean";
 import Chart from "./Chart";
@@ -40,19 +40,32 @@ type Snap = {
   key?: TradingKey;
   keyLamports: number;
   sessionExpires?: number;
+  /** The market's vault, as a depositor sees it. */
+  vault: C.Vault;
+  shareSupply: bigint;
+  myShares: bigint;
+  ticket?: C.Ticket;
+  slot: number;
 };
 
 async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Promise<Snap> {
-  const keys = [k.market];
+  const keys = [k.market, k.vault, k.shareMint];
   if (me) {
     keys.push(L.traderAddress(DEX, me), L.traderPortfolio(DEX, me), getAssociatedTokenAddressSync(MINT, me), L.requestAddress(k.vault, me, false),
       L.shieldAddress(DEX, me), L.copyAddress(DEX, me), L.statsAddress(DEX, me), L.snapAddress(DEX, me));
+    keys.push(L.ticketAddress(k.vault, me), getAssociatedTokenAddressSync(k.shareMint, me));
     for (let i = 0; i < ORDER_SLOTS; i++) keys.push(L.orderAddress(k.vault, me, i));
   }
-  const a = await conn.getMultipleAccountsInfo(keys, "confirmed");
-  const market = L.decodeMarket(a[0]!.data);
+  const res = await conn.getMultipleAccountsInfoAndContext(keys, "confirmed");
+  const all = res.value;
+  const market = L.decodeMarket(all[0]!.data);
+  const vault = C.decodeVault(k.vault, all[1]!.data);
+  const shareSupply = Buffer.from(all[2]!.data).readBigUInt64LE(36);
   const markets = new Map([[k.market.toBase58(), market]]);
-  if (!me) return { market, markets, hasTrader: false, walletUsdc: 0n, orders: [], hasRecord: false, keyLamports: 0 };
+  const base = { market, markets, vault, shareSupply, myShares: 0n, slot: res.context.slot };
+  if (!me) return { ...base, hasTrader: false, walletUsdc: 0n, orders: [], hasRecord: false, keyLamports: 0 };
+  const a = [all[0], ...all.slice(3)];
+  const tk = a[9], sh = a[10]?.data;
   const key = (await loadTradingKey(C.NETWORK, DEX, me)) ?? undefined;
   const [sa, ka] = await conn.getMultipleAccountsInfo([L.sessionAddress(DEX, me), ...(key ? [key.publicKey] : [])], "confirmed");
   const session = C.decodeSession(sa ? new Uint8Array(sa.data) : null);
@@ -63,7 +76,7 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
   if (extra.length) (await conn.getMultipleAccountsInfo(extra, "confirmed")).forEach((x, i) => x && markets.set(extra[i].toBase58(), L.decodeMarket(x.data)));
   const tok = a[3]?.data;
   return {
-    market, markets, portfolio,
+    portfolio,
     hasTrader: !!a[1],
     walletUsdc: tok && tok.length >= 72 ? Buffer.from(tok).readBigUInt64LE(64) : 0n,
     pending: a[4] ? L.decodeRequest(a[4].data) : undefined,
@@ -71,7 +84,10 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
     copy: a[6] ? L.decodeCopy(a[6].data) : undefined,
     stats: a[7] ? L.decodeStats(Buffer.from(a[7].data)) : undefined,
     hasRecord: !!a[8],
-    orders: a.slice(9).flatMap(x => (x ? [L.decodeOrder(x.data)] : [])),
+    orders: a.slice(11).flatMap(x => (x ? [L.decodeOrder(x.data)] : [])),
+    ...base,
+    ticket: tk ? C.decodeTicket(tk.data) : undefined,
+    myShares: sh && sh.length >= 72 ? Buffer.from(sh).readBigUInt64LE(64) : 0n,
     key: approved ? key : undefined,
     keyLamports: ka?.lamports ?? 0,
     sessionExpires: approved ? session!.expires : undefined,
@@ -81,7 +97,9 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
 export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: string; tick: number }) {
   const { connection } = useConnection();
   const { publicKey: me } = useWallet();
-  const entry = CFG.vaults[0];
+  const [sym, setSym] = useState(() => localStorage.getItem("percolator-lean-symbol") ?? CFG.vaults[0].symbol);
+  const entry = CFG.vaults.find(v => v.symbol === sym) ?? CFG.vaults[0];
+  const pick = (s: string) => { localStorage.setItem("percolator-lean-symbol", s); setSnap(undefined); setSym(s); };
   const k = useMemo(() => L.leanVaultKeys(DEX, entry.feed, new PublicKey(entry.market)), [entry.feed, entry.market]);
   const [snap, setSnap] = useState<Snap>();
   const [err, setErr] = useState<string>();
@@ -108,6 +126,9 @@ export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: stri
 
   return (
     <main className="page wide lean-desk">
+      <div className="lean-markets">
+        {CFG.vaults.map(v => <button key={v.symbol} className={`btn ${v.symbol === entry.symbol ? "primary" : "quiet"}`} onClick={() => pick(v.symbol)}>{v.symbol}</button>)}
+      </div>
       <h1>{entry.symbol} perpetual <span className="muted small">lean v2 engine · X1 testnet</span></h1>
       <p className="muted small">
         Orders here settle on the lean v2 engine. A trade is filled at the reporters' median a moment after you ask (no one can trade ahead of you), by the
@@ -148,6 +169,9 @@ export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: stri
           <Record me={me} snap={snap} legMarkets={legMarkets} send={send} busy={busy} />
         </div>
       )}
+      <div className="lean-grid lower">
+        <Liquidity me={me ?? undefined} symbol={entry.symbol} k={k} snap={snap} send={send} busy={busy} />
+      </div>
     </main>
   );
 }
@@ -352,5 +376,57 @@ function OneClick({ me, snap, send, busy }: P) {
     <p className="small lean-oneclick muted">
       <button className="btn quiet" disabled={!!busy} onClick={on}>Turn on one-click trading</button> trades without a wallet popup for a day ($5,000 a trade at most; sends 2 {C.COIN} to the key for request deposits).
     </p>
+  );
+}
+
+/** Providing liquidity: deposits into this market's vault, which takes the other side of every
+ *  trade. Requests wait for the end of the vault's epoch (deposits and withdrawals all at one
+ *  price, so nobody can time them), then are claimed: shares for a deposit, USDC for a withdrawal. */
+function Liquidity({ me, symbol, k, snap, send, busy }: { me?: PublicKey; symbol: string; k: L.LeanVaultKeys; snap: Snap; send: Send; busy?: string }) {
+  const [amt, setAmt] = useState("");
+  const v = snap.vault, t = snap.ticket;
+  const SH = 10 ** C.SHARE_DECIMALS;
+  const price = snap.shareSupply > 0n ? Number(v.lastNav) / E6 / (Number(snap.shareSupply) / SH) : 1;
+  const mine = (Number(snap.myShares) / SH) * price;
+  const waiting = !!t && (t.deposit > 0n || t.withdraw > 0n);
+  const claimable = waiting && t!.epoch < v.epoch;
+  const slotsLeft = Number(v.epochStart + v.epochLen) - snap.slot;
+  const shareAta = me ? getAssociatedTokenAddressSync(k.shareMint, me) : undefined;
+  const shares = BigInt(Math.round(Number(amt) * SH));
+  return (
+    <section className="card">
+      <h2>Provide liquidity · {symbol} vault</h2>
+      <p className="muted small">The vault takes the other side of every trade on this market. It earns the spread, fees and funding, and loses when traders win.
+        Deposits and withdrawals wait for the end of the vault's period and all go through at that period's price; then you claim.</p>
+      <div className="lean-stats">
+        <Stat label="Vault value" value={usd6(v.lastNav, 0)} sub={`period ${v.epoch}${slotsLeft > 0 ? `, about ${fmt(slotsLeft * 0.4 / 3600, 1)} h left` : ", ends at the next roll"}`} />
+        <Stat label="Share price" value={`$${fmt(price, 4)}`} />
+        {me && <Stat label="Yours" value={`$${fmt(mine, 2)}`} sub={`${fmt(Number(snap.myShares) / SH, 4)} shares`} />}
+      </div>
+      {!me ? <p className="small muted">Connect a wallet to deposit.</p> : (
+        <>
+          {waiting && (
+            <p className="small">
+              {t!.deposit > 0n ? `Deposit of ${usd6(t!.deposit)}` : `Withdrawal of ${fmt(Number(t!.withdraw) / SH, 4)} shares`}{" "}
+              {claimable ? "is ready." : `waits for period ${t!.epoch} to end.`}{" "}
+              {claimable && <button className="btn primary" disabled={!!busy} onClick={() => send("Claim", [
+                createAssociatedTokenAccountIdempotentInstruction(me, shareAta!, me, k.shareMint),
+                createAssociatedTokenAccountIdempotentInstruction(me, getAssociatedTokenAddressSync(MINT, me), me, MINT),
+                C.claim(v, me, t!.epoch)])}>Claim</button>}
+            </p>
+          )}
+          <div className="lean-row">
+            <input className="mono" inputMode="decimal" placeholder="USDC or shares" value={amt} onChange={e => setAmt(e.target.value)} />
+            <button className="btn primary" disabled={!!busy || !(Number(amt) > 0) || claimable} title={claimable ? "Claim first" : ""}
+              onClick={() => send(`Deposit ${amt} USDC into the vault`, [C.requestDeposit(v, me, toE6(amt))])}>Deposit USDC</button>
+            <button className="btn" disabled={!!busy || !(Number(amt) > 0) || claimable || shares > snap.myShares}
+              onClick={() => send(`Withdraw ${amt} shares`, [
+                createAssociatedTokenAccountIdempotentInstruction(me, shareAta!, me, k.shareMint),
+                C.requestWithdraw(v, me, shares)])}>Withdraw shares</button>
+            <button className="btn quiet" disabled={!!busy || snap.myShares === 0n} onClick={() => setAmt(String(Number(snap.myShares) / SH))}>all shares</button>
+          </div>
+        </>
+      )}
+    </section>
   );
 }

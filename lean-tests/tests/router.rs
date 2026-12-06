@@ -787,6 +787,11 @@ fn track_record_on_a_lean_account() {
     assert!((50 * S..=50 * S + 16).contains(&dep), "the engine deposit is a deposit: {dep}");
     assert!(pnl - pnl0 > 43 * S as i64 && pnl - pnl0 <= 45 * S as i64, "the move made 45, less the closing fee: {pnl} from {pnl0}");
     assert_eq!(trades, 2);
+    // Each fill is recorded under the lean market's engine id (so a history tells markets apart).
+    let d = v.e.svm.get_account(&stats).unwrap().data;
+    let id = v.e.market(&v.market).market_id as u16;
+    let assets: Vec<u16> = (0..16).map(|n| 672 + n * 32).filter(|&o| d[o + 16..o + 24] != [0; 8]).map(|o| u16::from_le_bytes([d[o + 24], d[o + 25]])).collect();
+    assert_eq!(assets, vec![id; 2]);
 
     // Another 30 in through the engine; anyone's refresh books it, profit unchanged.
     v.e.fund(&t.portfolio, &t.wallet, 30 * S);

@@ -4,6 +4,8 @@
 import { Connection, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import bs58 from "bs58";
 import * as C from "./chain";
+import * as Lean from "./lean";
+import { LEAN, LEAN_ASSET_BASE, LEAN_DEX, isLeanDex, noteLeanMarket } from "./leanConfig";
 
 const rpda = (...seeds: (Buffer | Uint8Array)[]) => PublicKey.findProgramAddressSync(seeds, C.ROUTER)[0];
 const ro = (pubkey: PublicKey, isSigner = false) => ({ pubkey, isSigner, isWritable: false });
@@ -224,6 +226,8 @@ export function copyDue(held: bigint, target: bigint, price: bigint): boolean {
 
 export type TraderRow = {
   wallet: string;
+  /** Its record is on the lean v2 engine (its market is the lean dex). */
+  lean?: boolean;
   /** The market the wallet's accounts are on (see C.MARKETS). */
   market?: string;
   profile?: Profile;
@@ -255,7 +259,8 @@ export async function loadBoard(conn: Connection): Promise<Board> {
   const kind = (tag: string) => ({ memcmp: { offset: 0, bytes: bs58.encode(Buffer.from(tag, "ascii")) } });
   // Every market of the site (since the split each wallet lives on one): records and copies in one
   // scan each, portfolios and trading accounts market by market.
-  const ours = (k: PublicKey) => C.isOurMarket(k);
+  // Lean v2 records and copies are keyed by the lean dex (one per network) instead of a market.
+  const ours = (k: PublicKey) => C.isOurMarket(k) || isLeanDex(k);
   const perMarket = <T,>(f: (m: PublicKey) => Promise<T[]>) => Promise.all(C.MARKETS.map(x => f(x.key))).then(xs => xs.flat());
   const [statAll, profAccs, followAccs, copyAll, marketAccs, badgeAccs, portfolioAccs, traderAccs] = await Promise.all([
     conn.getProgramAccounts(C.ROUTER, { filters: [{ dataSize: STATS_LEN }, kind("PRSTATS1")] }),
@@ -271,6 +276,7 @@ export async function loadBoard(conn: Connection): Promise<Board> {
     perMarket(m => (conn.getProgramAccounts(C.ROUTER, { filters: [{ dataSize: C.TRADER_LEN }, { memcmp: { offset: 8, bytes: m.toBase58() } }] }) as Promise<any[]>).catch(() => [])),
   ]);
   const statAccs = statAll.filter(a => ours(new PublicKey(a.account.data.subarray(40, 72))));
+  const lean = await loadLean(conn, statAccs.filter(a => isLeanDex(new PublicKey(a.account.data.subarray(40, 72)))).map(a => decodeStats(new Uint8Array(a.account.data)).wallet));
   const copyAccs = copyAll.filter(a => ours(new PublicKey(a.account.data.subarray(8, 40))));
   const marketData = new Map(C.MARKETS.flatMap((x, i) => (marketAccs[i] ? [[x.key.toBase58(), C.noteMarketData(new Uint8Array(marketAccs[i]!.data), x.key)] as const] : [])));
   const pictures = new Map<string, Uint8Array>();
@@ -280,7 +286,7 @@ export async function loadBoard(conn: Connection): Promise<Board> {
     if (b && b.written === b.len && isJpeg(b.bytes) && a.pubkey.equals(badgeAddress(b.wallet))) pictures.set(b.wallet.toBase58(), b.bytes);
   }
   // A wallet's market: where its record is (the busiest one, should it have two).
-  const statsWithMarket = statAccs.map(a => ({ s: decodeStats(new Uint8Array(a.account.data)), market: new PublicKey(a.account.data.subarray(40, 72)) }))
+  const statsWithMarket = statAccs.map(a => ({ s: leanFills(decodeStats(new Uint8Array(a.account.data)), new PublicKey(a.account.data.subarray(40, 72))), market: new PublicKey(a.account.data.subarray(40, 72)) }))
     .sort((a, b) => b.s.volume - a.s.volume);
   const homeOf = new Map<string, PublicKey>();
   for (const x of statsWithMarket) if (!homeOf.has(x.s.wallet.toBase58())) homeOf.set(x.s.wallet.toBase58(), x.market);
@@ -302,18 +308,19 @@ export async function loadBoard(conn: Connection): Promise<Board> {
   }
   const byWallet = new Map(stats.map(s => [s.wallet.toBase58(), s]));
   const count = (xs: { leader: PublicKey }[], w: string) => xs.filter(x => x.leader.toBase58() === w).length;
-  const rows = wallets.map(w => ({ ...row(w, byWallet.get(w), profiles.get(w), portfolios.get(w), marketData.get(home(w).toBase58()), count(follows, w), count(copies, w), copies.find(c => c.follower.toBase58() === w)?.leader.toBase58()), market: home(w).toBase58() }));
+  const rows = wallets.map(w => ({ ...row(w, byWallet.get(w), profiles.get(w), portfolios.get(w), marketData.get(home(w).toBase58()), count(follows, w), count(copies, w), copies.find(c => c.follower.toBase58() === w)?.leader.toBase58(),
+    isLeanDex(home(w)) ? lean.health.get(w) : undefined), market: home(w).toBase58(), lean: isLeanDex(home(w)) }));
   rows.sort((a, b) => b.pnl - a.pnl);
   return { rows, follows, copies, profiles, pictures, at: Date.now() };
 }
 
 /** `portfolios`: every account of the wallet (main and isolated), counted as one. */
-function row(wallet: string, s: Stats | undefined, profile: Profile | undefined, portfolios: Uint8Array[] | undefined, market: Uint8Array | undefined, followers: number, copiers: number, copying?: string): TraderRow {
+function row(wallet: string, s: Stats | undefined, profile: Profile | undefined, portfolios: Uint8Array[] | undefined, market: Uint8Array | undefined, followers: number, copiers: number, copying?: string, leanHealth?: Health): TraderRow {
   const hs = market ? (portfolios ?? []).map(p => C.accountHealth(market, p)) : [];
-  const h = hs.length ? {
+  const h = leanHealth ?? (hs.length ? {
     equity: hs.reduce((t, x) => t + x.equity, 0n), notional: hs.reduce((t, x) => t + x.notional, 0n),
     positions: hs.flatMap(x => x.positions), liquidatable: hs.some(x => x.liquidatable),
-  } : undefined;
+  } : undefined);
   const equity = h ? Number(h.equity) / C.USDC : 0;
   const base = s ? s.startEquity + s.deposited : 0;
   const pnl = s ? equity - s.startEquity - s.deposited + s.withdrawn : 0;
@@ -414,3 +421,43 @@ export function leanOf(r: TraderRow): { bull: number; from: "positions" | "trade
   return all > 0 ? { bull: buy / all, from: "trades" } : { bull: 0.5, from: "none" };
 }
 export const leanName = (bull: number) => (bull >= 0.55 ? "Bullish" : bull <= 0.45 ? "Bearish" : "Neutral");
+
+// ---------------------------------------------------------------- lean v2 accounts
+type Health = { equity: bigint; notional: bigint; positions: { asset: number; size: bigint; notional: bigint }[]; liquidatable: boolean };
+
+/** A lean record's fills carry the market's engine id: shown as LEAN_ASSET_BASE + id. */
+function leanFills(s: Stats, market: PublicKey): Stats {
+  if (!isLeanDex(market)) return s;
+  return { ...s, fills: s.fills.map(f => ({ ...f, asset: LEAN_ASSET_BASE + f.asset })) };
+}
+
+/** The lean markets and the main lean accounts of `wallets`: equity, positions and whether each is
+ *  below maintenance, priced at each market's mark. */
+async function loadLean(conn: Connection, wallets: PublicKey[]): Promise<{ health: Map<string, Health> }> {
+  const health = new Map<string, Health>();
+  if (!LEAN || !LEAN_DEX) return { health };
+  const mk = LEAN.vaults.map(v => new PublicKey(v.market));
+  const accs = await conn.getMultipleAccountsInfo([...mk, ...wallets.map(w => Lean.traderPortfolio(LEAN_DEX!, w))], "confirmed");
+  const markets = new Map<string, Lean.LeanMarket>();
+  mk.forEach((k, i) => {
+    const a = accs[i];
+    if (!a) return;
+    const m = Lean.decodeMarket(a.data);
+    markets.set(k.toBase58(), m);
+    noteLeanMarket(m.marketId, LEAN!.vaults[i].symbol);
+  });
+  wallets.forEach((w, i) => {
+    const a = accs[mk.length + i];
+    if (!a) return;
+    const p = Lean.decodePortfolio(a.data);
+    const positions = p.legs.flatMap(l => {
+      const m = markets.get(l.market.toBase58());
+      if (!m) return [];
+      const size = Lean.legSize(l, m);
+      return size === 0n ? [] : [{ asset: LEAN_ASSET_BASE + Number(m.marketId), size, notional: (size < 0n ? -size : size) * m.mark / Lean.POS_SCALE }];
+    });
+    const equity = Lean.equity(p, markets);
+    health.set(w.toBase58(), { equity, notional: positions.reduce((t, x) => t + x.notional, 0n), positions, liquidatable: positions.length > 0 && equity < Lean.maintenance(p, markets) });
+  });
+  return { health };
+}

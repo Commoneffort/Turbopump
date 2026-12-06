@@ -321,7 +321,7 @@ pub fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> P
         infos.push(trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?.clone());
     }
     invoke_signed(&lean::withdraw(dex.key, mint.key, portfolio.key, trader_ai.key, to.key, amount, &legs), &infos, &[trader_seeds!(t)])?;
-    crate::lean_record::after(program_id, accounts, &t, portfolio, 0, 0, amount)
+    crate::lean_record::after(program_id, accounts, &t, portfolio, 0, 0, 0, amount)
 }
 
 /// LeanRequest: queues a trade of `size` (+ buys) on a lean vault's market, to fill at the first
@@ -553,7 +553,7 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         trade_through_vault(accounts, trailing, abump, &t, size, dial, reduces)?;
     }
     let traded = held(portfolio, market.key, &lean_market(market)?)? - before;
-    crate::lean_record::after(program_id, accounts, &t, portfolio, traded, b.mark_price, 0)?;
+    crate::lean_record::after(program_id, accounts, &t, portfolio, m.market_id.min(u16::MAX as u64) as u16, traded, b.mark_price, 0)?;
     msg!("fill {} {} {}", { r.id }, traded, { b.mark_price });
     book_remove(book_ai, &mut b, r.id)?;
     store_book(book_ai, &b)?;

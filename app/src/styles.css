@@ -1329,3 +1329,4 @@ select option, select optgroup { background: var(--panel); color: var(--text); }
 .lean-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
 .lean-row input, .lean-row select { flex: 1 1 6em; min-width: 0; }
 @media (max-width: 860px) { .lean-grid { grid-template-columns: 1fr; } }
+.lean-markets { display: flex; gap: 6px; margin-bottom: 6px; }
