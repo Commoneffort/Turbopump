@@ -681,6 +681,9 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             lean_vault::lean_top_up(program_id, accounts)
         }
         lean_vault::TAG_LEAN_LIQUIDATE => lean_vault::lean_liquidate(program_id, accounts, arg_u64(rest)?),
+        lean_maker::TAG_LEAN_OPEN_MAKER => lean_maker::lean_open_maker(program_id, accounts),
+        lean_maker::TAG_LEAN_MAKER_WITHDRAW => lean_maker::lean_maker_withdraw(program_id, accounts, arg_u64(rest)?),
+        lean_maker::TAG_LEAN_QUOTE_TRADE => lean_maker::lean_quote_trade(program_id, accounts, rest),
         _ => Err(VaultError::InvalidInstruction.into()),
     }
 }
@@ -2693,3 +2696,5 @@ fn cover_loss(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
 pub mod workpool;
 #[path = "processor/lean_vault.rs"]
 pub mod lean_vault;
+#[path = "processor/lean_maker.rs"]
+pub mod lean_maker;

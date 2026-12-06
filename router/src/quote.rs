@@ -59,7 +59,7 @@ pub fn quote_message(maker: &Pubkey, taker: &Pubkey, asset: u16, size: i128, pri
 /// The key and message of the Ed25519 verification just before this instruction (one
 /// signature, all of it inside that instruction's own data). The runtime has checked the
 /// signature if this transaction runs at all.
-fn signed_before(sysvar: &AccountInfo) -> Result<(Pubkey, Vec<u8>), ProgramError> {
+pub(crate) fn signed_before(sysvar: &AccountInfo) -> Result<(Pubkey, Vec<u8>), ProgramError> {
     if *sysvar.key != ixs::ID {
         return Err(RouterError::BadAccount.into());
     }

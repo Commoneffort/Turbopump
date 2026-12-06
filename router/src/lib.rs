@@ -608,6 +608,7 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
             lean_core::request(program_id, accounts, i128::from_le_bytes(b.try_into().unwrap()), reduce_only)
         }
         lean_core::TAG_LEAN_FILL => lean_core::fill(program_id, accounts),
+        lean_core::TAG_LEAN_TAKE_QUOTE => lean_core::take_quote(program_id, accounts, rest),
         _ => Err(RouterError::InvalidInstruction.into()),
     }
 }

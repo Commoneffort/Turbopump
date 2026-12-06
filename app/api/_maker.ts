@@ -148,3 +148,55 @@ export async function makeQuote(conn: Connection, makers: Maker | Maker[], vault
     size: size.toString(), price: price.toString(), expiry: expiry.toString(), id: id.toString(), signature: Buffer.from(signature).toString("base64"), symbol, spreadBps: Math.round(spreadBps * 100) / 100,
   };
 }
+
+// ---- lean v2 (2026-12-06): the same maker key quotes on the lean markets (api/_lean.ts LEAN_X1),
+// against its lean portfolio there (vault program `lean_maker`: ["lean_mkr_pfl", maker account]).
+// The router checks the quoted price within 1% of the lean market's mark.
+export const leanMakerPortfolio = (makerAcc: PublicKey) => PublicKey.findProgramAddressSync([Buffer.from("lean_mkr_pfl"), makerAcc.toBuffer()], new PublicKey(VAULT_PROGRAM))[0];
+export const leanMakerOwner = (makerAcc: PublicKey) => PublicKey.findProgramAddressSync([Buffer.from("lean_mkr"), makerAcc.toBuffer()], new PublicKey(VAULT_PROGRAM))[0];
+/** Lean marks can trail the exchanges by a heartbeat (the router's band is 1% of the mark). */
+export const LEAN_MAX_DRIFT_BPS = () => env("MAKER_LEAN_MAX_DRIFT_BPS", 60);
+export type LeanQuoteOut = { lean: true; maker: string; wallet: string; portfolio: string; owner: string; market: string; trader: string; asset: number; size: string; price: string; expiry: string; id: string; signature: string; symbol: string; spreadBps: number };
+
+/** A quote on the lean `market` (one of `markets`) for the trading account `trader`. */
+export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { symbol: string; market: string }[], market: PublicKey, trader: PublicKey, size: bigint, life = QUOTE_SLOTS()): Promise<LeanQuoteOut> {
+  life = Math.max(3, Math.min(MAX_LIFE(), Math.round(life)));
+  if (size === 0n) throw new Error("no size");
+  const entry = markets.find(x => x.market === market.toBase58());
+  if (!entry) throw new Error("not a lean market");
+  const maker = makerAccount(kp.publicKey, market);
+  const pf = leanMakerPortfolio(maker);
+  const [[ma, pa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf], "processed"), conn.getSlot("processed")]);
+  if (!ma || !pa) throw new Error("no maker on this lean market");
+  const md = new Uint8Array(ma.data), pd = new Uint8Array(pa.data);
+  const asset = Number(u64(md, 8)), mark = Number(u64(md, 80)) / 1e6;
+  const ref = await priceOf(entry.symbol);
+  if (mark > 0 && Math.abs(ref - mark) / mark * 10_000 > LEAN_MAX_DRIFT_BPS()) throw new Error("the lean mark is too far from the exchanges' price for a quote");
+  const notional = (Math.abs(Number(size)) / 1e6) * ref;
+  if (notional > MAX_NOTIONAL()) throw new Error("too large for a quote");
+  // The maker's position on this market (its portfolio trades only here): legs at 144 + 104 i,
+  // side at +1 (1 long, 2 short), market at +16, raw size at +48.
+  let held = 0n;
+  for (let i = 0; i < 8; i++) {
+    const b = 144 + i * 104;
+    if (pd[b] === 0 || !new PublicKey(pd.slice(b + 16, b + 48)).equals(market)) continue;
+    const q = u64(pd, b + 48);
+    held = pd[b + 1] === 2 ? -q : q;
+  }
+  const after = Number(held - size) / 1e6;
+  if (Math.abs(after) * ref > MAX_POSITION()) throw new Error("maker position limit");
+  const adds = Math.sign(after) === Math.sign(Number(held)) || held === 0n;
+  const skew = adds ? (Math.abs(Number(held)) / 1e6 * ref / 10_000) * SKEW_BPS() : 0;
+  const longer = Math.max(0, life - QUOTE_SLOTS()) * 0.36 * LIFE_BPS_PER_SEC();
+  const spreadBps = SPREAD_BPS() + (notional / 10_000) * IMPACT_BPS() + skew + longer;
+  const price = BigInt(Math.round(ref * (1 + (size > 0n ? 1 : -1) * spreadBps / 10_000) * 1e6));
+  const expiry = BigInt(slot + life);
+  const id = BigInt(slot) * 256n + BigInt(nextId++ % 256);
+  const msg = quoteMessage(maker, trader, asset, size, price, expiry, id);
+  const signature = ed25519.sign(msg, kp.secretKey.slice(0, 32));
+  return {
+    lean: true, maker: maker.toBase58(), wallet: kp.publicKey.toBase58(), portfolio: pf.toBase58(), owner: leanMakerOwner(maker).toBase58(), market: market.toBase58(),
+    trader: trader.toBase58(), asset, size: size.toString(), price: price.toString(), expiry: expiry.toString(), id: id.toString(),
+    signature: Buffer.from(signature).toString("base64"), symbol: entry.symbol, spreadBps: Math.round(spreadBps * 100) / 100,
+  };
+}

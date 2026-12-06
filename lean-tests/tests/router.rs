@@ -1031,3 +1031,130 @@ fn a_losing_account_can_always_close_even_when_the_vault_flips() {
         assert_eq!(position(&v, &main.portfolio), -(2 * S as i128));
     }
 }
+
+// ---- maker quotes on lean (router LeanTakeQuote, vault LeanOpenMaker / LeanQuoteTrade) ----
+const R_LEAN_TAKE_QUOTE: u8 = 65;
+const V_LEAN_OPEN_MAKER: u8 = 59;
+const V_LEAN_MAKER_WITHDRAW: u8 = 60;
+const SIGNATURE_STANDIN: u8 = 250;
+const INSTRUCTIONS_SYSVAR: Address = Address::from_str_const("Sysvar1nstructions1111111111111111111111111");
+
+struct Mk {
+    kp: Keypair,
+    account: Address,
+    portfolio: Address,
+    owner: Address,
+}
+
+fn open_lean_maker(v: &mut V, amount: u64) -> Mk {
+    let kp = Keypair::new();
+    v.e.svm.airdrop(&kp.pubkey(), 10_000_000_000).unwrap();
+    let account = pda(&[b"maker", v.market.as_ref(), kp.pubkey().as_ref()], &VAULT_ID);
+    let owner = pda(&[b"lean_mkr", account.as_ref()], &VAULT_ID);
+    let portfolio = pda(&[b"lean_mkr_pfl", account.as_ref()], &VAULT_ID);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![s(&kp.pubkey()), w(&account), w(&v.e.dex), r(&v.market), w(&portfolio), r(&owner), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
+        data: vec![V_LEAN_OPEN_MAKER],
+    };
+    v.e.send(&[ix], &[&kp]).expect("LeanOpenMaker");
+    v.e.fund(&portfolio, &kp, amount);
+    Mk { kp, account, portfolio, owner }
+}
+
+fn quote_msg(maker: &Address, taker: &Address, asset: u16, size: i128, price: u64, expiry: u64, id: u64) -> Vec<u8> {
+    let mut m = b"TPQUOTE1".to_vec();
+    m.extend_from_slice(maker.as_ref());
+    m.extend_from_slice(taker.as_ref());
+    m.extend_from_slice(&asset.to_le_bytes());
+    m.extend_from_slice(&size.to_le_bytes());
+    m.extend_from_slice(&price.to_le_bytes());
+    m.extend_from_slice(&expiry.to_le_bytes());
+    m.extend_from_slice(&id.to_le_bytes());
+    m
+}
+
+/// The Ed25519 verification data (one signature, all inside), in the router's test stand-in.
+fn signed(kp: &Keypair, msg: &[u8]) -> Instruction {
+    let sig = kp.sign_message(msg);
+    let mut d = vec![SIGNATURE_STANDIN, 1u8, 0];
+    for x in [48u16, u16::MAX, 16, u16::MAX, 112, msg.len() as u16, u16::MAX] {
+        d.extend_from_slice(&x.to_le_bytes());
+    }
+    d.extend_from_slice(kp.pubkey().as_ref());
+    d.extend_from_slice(sig.as_ref());
+    d.extend_from_slice(msg);
+    Instruction { program_id: ROUTER_ID, accounts: vec![], data: d }
+}
+
+/// The taker `t` takes a quote of `size` at `price`, signed by `signer` for maker `m`.
+fn take_quote(v: &mut V, t: &T, m: &Mk, signer: &Keypair, size: i128, price: u64, expiry: u64, id: u64) -> Result<u64, String> {
+    let asset = v.e.market(&v.market).market_id as u16;
+    let msg = quote_msg(&m.account, &t.trader, asset, size, price, expiry, id);
+    let mut d = vec![R_LEAN_TAKE_QUOTE];
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&price.to_le_bytes());
+    d.extend_from_slice(&expiry.to_le_bytes());
+    d.extend_from_slice(&id.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&t.wallet.pubkey()), w(&t.trader), w(&t.portfolio), w(&v.e.dex), w(&v.market),
+            w(&m.account), w(&m.portfolio), r(&m.owner), r(&v.router_auth), r(&VAULT_ID), r(&lean::LEAN_PROGRAM_ID), r(&INSTRUCTIONS_SYSVAR),
+        ],
+        data: d,
+    };
+    v.e.send(&[signed(signer, &msg), ix], &[&t.wallet])
+}
+
+#[test]
+fn a_lean_maker_quote_fills_at_once_at_its_price_and_only_once() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let mark = v.e.market(&v.market).mark;
+    let slot = v.e.slot();
+    let price = mark + mark / 400; // the maker sells at the mark + 0.25%
+    let size = 2 * S as i128;
+    let eq0 = equity_of(&v, &t.portfolio);
+    take_quote(&mut v, &t, &m, &m.kp, size, price, slot + 10, 1).expect("the quote fills at once");
+    assert_eq!(position(&v, &t.portfolio), size, "taker long 2");
+    assert_eq!(position(&v, &m.portfolio), -size, "maker short 2");
+    // Paid at the quoted price: the taker's equity fell by the price's distance from the mark
+    // on 2 units, plus the engine's fee (no more).
+    let paid = (price - mark) * 2;
+    let fee = 2 * mark * v.e.market(&v.market).trade_fee_bps / 10_000;
+    let eq = equity_of(&v, &t.portfolio) - eq0;
+    assert!(eq <= -(paid as i128) + 2 && eq >= -((paid + fee) as i128) - 2, "taker paid {eq}, quote {paid}, fee {fee}");
+    // Each quote once.
+    v.e.next_slot();
+    assert!(take_quote(&mut v, &t, &m, &m.kp, size, price, slot + 10, 1).is_err(), "a quote is used once");
+    // Signed by anyone but the maker: refused.
+    let stranger = Keypair::new();
+    assert!(take_quote(&mut v, &t, &m, &stranger, size, price, slot + 10, 2).is_err(), "only the maker's signature");
+    // Too far from the mark, or out of date: refused.
+    assert!(take_quote(&mut v, &t, &m, &m.kp, size, mark + mark / 50, slot + 10, 3).is_err(), "2% from the mark");
+    let now = v.e.slot();
+    assert!(take_quote(&mut v, &t, &m, &m.kp, size, price, now - 1, 4).is_err(), "expired");
+    // The taker closes on a new quote (the maker buys back at the mark).
+    take_quote(&mut v, &t, &m, &m.kp, -size, mark, now + 5, 5).expect("close on a quote");
+    assert_eq!(position(&v, &t.portfolio), 0);
+    assert_eq!(position(&v, &m.portfolio), 0);
+    // The maker takes its money out, only to its own token account.
+    let mine = v.e.token_account(&m.kp.pubkey(), 0);
+    let theirs = v.e.token_account(&t.wallet.pubkey(), 0);
+    let dvlt = pda(&[b"dvlt", v.e.dex.as_ref()], &lean::LEAN_PROGRAM_ID);
+    let wd = |to: &Address, amount: u64| {
+        let mut d = vec![V_LEAN_MAKER_WITHDRAW];
+        d.extend_from_slice(&amount.to_le_bytes());
+        Instruction {
+            program_id: VAULT_ID,
+            accounts: vec![s(&m.kp.pubkey()), r(&m.account), w(&v.e.dex), r(&v.e.mint), w(&m.portfolio), r(&m.owner), w(to), w(&dvlt), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), r(&v.market)],
+            data: d,
+        }
+    };
+    let (to_theirs, to_mine) = (wd(&theirs, 100 * S), wd(&mine, 100 * S));
+    assert!(v.e.send(&[to_theirs], &[&m.kp]).is_err(), "only to the maker's own account");
+    v.e.send(&[to_mine], &[&m.kp]).expect("LeanMakerWithdraw");
+    assert_eq!(v.e.token_balance(&mine), 100 * S);
+}

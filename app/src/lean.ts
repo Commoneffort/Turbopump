@@ -3,7 +3,7 @@
 // and Advance / RequestSettle / Settle, which branch on the vault's engine). Mirrors
 // src/lean.rs, src/processor/lean_vault.rs and router/src/lean_core.rs; offsets are the
 // engine's (pinned by the Rust tests in lean-tests/).
-import { AccountMeta, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
+import { AccountMeta, Ed25519Program, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 
 export const LEAN_PROGRAM = new PublicKey("E3ZM3KmZuW2s6fn4cp9mnv3vKdKxsK9RDYwV2Kmqvwze");
@@ -355,6 +355,55 @@ export const triggerShield = (payer: PublicKey, dex: PublicKey, mint: PublicKey,
 // ---- track records (router OpenStats 15 / RefreshRecord 35, lean branch) ----
 // A lean record counts profit from trading only: money put in through the engine (past the
 // router) is found against the router's snapshot of the account and booked as deposited.
+// ---- maker quotes (router LeanTakeQuote 65; vault LeanOpenMaker 59 / LeanMakerWithdraw 60) ----
+export const R_LEAN_TAKE_QUOTE = 65, V_LEAN_OPEN_MAKER = 59, V_LEAN_MAKER_WITHDRAW = 60;
+export const INSTRUCTIONS_SYSVAR = new PublicKey("Sysvar1nstructions1111111111111111111111111");
+export const leanMakerAccount = (market: PublicKey, wallet: PublicKey) => pda([Buffer.from("maker"), market.toBuffer(), wallet.toBuffer()], VAULT_PROGRAM);
+export const leanMakerOwner = (maker: PublicKey) => pda([Buffer.from("lean_mkr"), maker.toBuffer()], VAULT_PROGRAM);
+export const leanMakerPortfolio = (maker: PublicKey) => pda([Buffer.from("lean_mkr_pfl"), maker.toBuffer()], VAULT_PROGRAM);
+export function openLeanMaker(wallet: PublicKey, dex: PublicKey, market: PublicKey) {
+  const maker = leanMakerAccount(market, wallet);
+  return new TransactionInstruction({ programId: VAULT_PROGRAM, data: Buffer.from([V_LEAN_OPEN_MAKER]),
+    keys: [s(wallet), w(maker), w(dex), r(market), w(leanMakerPortfolio(maker)), r(leanMakerOwner(maker)), r(LEAN_PROGRAM), r(SystemProgram.programId)] });
+}
+export function leanMakerWithdraw(wallet: PublicKey, dex: PublicKey, mint: PublicKey, market: PublicKey, to: PublicKey, amount: bigint) {
+  const maker = leanMakerAccount(market, wallet);
+  return new TransactionInstruction({ programId: VAULT_PROGRAM, data: Buffer.concat([Buffer.from([V_LEAN_MAKER_WITHDRAW]), u64le(amount)]),
+    keys: [s(wallet), r(maker), w(dex), r(mint), w(leanMakerPortfolio(maker)), r(leanMakerOwner(maker)), w(to), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM), r(market)] });
+}
+/** A quote as /api/quote?lean= returns it. */
+export type LeanQuote = { maker: string; wallet: string; portfolio: string; owner: string; market: string; asset: number; size: string; price: string; expiry: string; id: string; signature: string };
+/** The Ed25519 check of the maker's signature, then LeanTakeQuote, for `actor` (the wallet or its
+ *  trading key) on the account of `wallet` (main account). */
+export function takeQuote(actor: PublicKey, wallet: PublicKey, dex: PublicKey, q: LeanQuote, others: PublicKey[], record: PublicKey[] = []) {
+  const maker = new PublicKey(q.maker), market = new PublicKey(q.market), trader = traderAddress(dex, wallet);
+  const size = BigInt(q.size), price = BigInt(q.price), expiry = BigInt(q.expiry), id = BigInt(q.id);
+  const msg = Buffer.alloc(114);
+  msg.write("TPQUOTE1", 0, "ascii");
+  maker.toBuffer().copy(msg, 8);
+  trader.toBuffer().copy(msg, 40);
+  msg.writeUInt16LE(q.asset, 72);
+  const u = BigInt.asUintN(128, size);
+  msg.writeBigUInt64LE(u & ((1n << 64n) - 1n), 74);
+  msg.writeBigUInt64LE(u >> 64n, 82);
+  msg.writeBigUInt64LE(price, 90);
+  msg.writeBigUInt64LE(expiry, 98);
+  msg.writeBigUInt64LE(id, 106);
+  const verify = Ed25519Program.createInstructionWithPublicKey({ publicKey: new PublicKey(q.wallet).toBytes(), message: msg, signature: Buffer.from(q.signature, "base64") });
+  const data = Buffer.alloc(41);
+  data[0] = R_LEAN_TAKE_QUOTE;
+  data.writeBigUInt64LE(u & ((1n << 64n) - 1n), 1);
+  data.writeBigUInt64LE(u >> 64n, 9);
+  data.writeBigUInt64LE(price, 17);
+  data.writeBigUInt64LE(expiry, 25);
+  data.writeBigUInt64LE(id, 33);
+  const session = actor.equals(wallet) ? [] : [w(sessionAddress(dex, wallet))];
+  const take = new TransactionInstruction({ programId: ROUTER_PROGRAM, data,
+    keys: [s(actor), w(trader), w(traderPortfolio(dex, wallet)), w(dex), w(market), w(maker), w(new PublicKey(q.portfolio)), r(new PublicKey(q.owner)),
+      r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM), r(INSTRUCTIONS_SYSVAR), ...others.map(w), ...record.map(w), ...session] });
+  return [verify, take];
+}
+
 export const R_OPEN_STATS = 15, R_REFRESH_RECORD = 35;
 export const statsAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("stats"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
 export const snapAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("lean_snap"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);

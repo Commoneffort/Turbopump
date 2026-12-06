@@ -728,3 +728,123 @@ fn copy_size(market: &AccountInfo, portfolio: &AccountInfo, leader_portfolio: &A
     };
     Ok(size)
 }
+
+pub const TAG_LEAN_TAKE_QUOTE: u8 = 65;
+
+/// LeanTakeQuote: the instant lane on a lean dex (`quote` for v16). The taker's transaction
+/// carries a maker's signed quote (an Ed25519 verification just before this instruction) and the
+/// trade goes through at once, at the quoted price, against the maker's lean portfolio
+/// (`percolator_vault::processor::lean_maker`). The taker is held to what a lean fill holds it to:
+/// its margin, close-only markets, isolated accounts, a trading key's limits and band; the quoted
+/// price must be within `QUOTE_BAND_BPS` of the market's mark. Its track record books the trade.
+///
+/// Accounts: 0 wallet or its trading key [s], 1 trader [w], 2 portfolio [w], 3 dex [w], 4 lean
+/// market [w], 5 maker account [w], 6 maker portfolio [w], 7 maker portfolio owner, 8 router
+/// authority, 9 vault program, 10 lean engine, 11 instructions sysvar, then the markets of the
+/// taker's other legs, its record and snapshot, and its session (for a trading key).
+/// Data: size (i128, + = the taker buys), price (e6), last slot, quote id.
+#[inline(never)]
+pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    use crate::quote::{quote_message, signed_before, MAX_QUOTE_SLOTS, QUOTE_BAND_BPS};
+    if data.len() != 40 {
+        return Err(RouterError::InvalidInstruction.into());
+    }
+    let size = i128::from_le_bytes(data[..16].try_into().unwrap());
+    let price = u64::from_le_bytes(data[16..24].try_into().unwrap());
+    let expiry = u64::from_le_bytes(data[24..32].try_into().unwrap());
+    let id = u64::from_le_bytes(data[32..40].try_into().unwrap());
+    let (wallet, trader_ai, portfolio, dex, market) = (acc(accounts, 0)?, acc(accounts, 1)?, acc(accounts, 2)?, acc(accounts, 3)?, acc(accounts, 4)?);
+    let (maker_ai, maker_pf, maker_owner, authority, vault_program, engine, sysvar) =
+        (acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?, acc(accounts, 9)?, acc(accounts, 10)?, acc(accounts, 11)?);
+    for w in [trader_ai, portfolio, dex, market, maker_ai, maker_pf] {
+        writable(w)?;
+    }
+    key_is(vault_program, &percolator_vault::id())?;
+    key_is(engine, &lean::LEAN_PROGRAM_ID)?;
+    let (ak, abump) = authority_address(program_id);
+    key_is(authority, &ak)?;
+    if size == 0 || size == i128::MIN || size.unsigned_abs() > u64::MAX as u128 || price == 0 {
+        return Err(RouterError::BadQuote.into());
+    }
+    let owner = load::<TraderState>(trader_ai, program_id, TRADER_MAGIC)?.wallet;
+    let t = load_trader(program_id, trader_ai, &owner)?;
+    key_is(dex, &t.market)?;
+    key_is(portfolio, &t.portfolio)?;
+    let m = lean_market(market)?;
+    if m.dex != *dex.key {
+        return Err(RouterError::BadAccount.into());
+    }
+    let [m_market, m_wallet, m_portfolio, m_owner] = percolator_vault::maker::keys(maker_ai, &percolator_vault::id())?;
+    if m_market != *market.key || m_portfolio != *maker_pf.key || m_owner != *maker_owner.key || m_wallet == owner || m_wallet == *wallet.key {
+        return Err(RouterError::BadAccount.into());
+    }
+    // The maker signed exactly this, for this trading account, on this market.
+    let (pk, signed) = signed_before(sysvar)?;
+    if pk != m_wallet || signed != quote_message(maker_ai.key, trader_ai.key, m.market_id.min(u16::MAX as u64) as u16, size, price, expiry, id) {
+        return Err(RouterError::BadQuote.into());
+    }
+    let slot = Clock::get()?.slot;
+    if slot > expiry || expiry > slot.saturating_add(MAX_QUOTE_SLOTS) {
+        return Err(RouterError::QuoteExpired.into());
+    }
+    if (price as u128).abs_diff(m.mark as u128).saturating_mul(10_000) > (m.mark as u128).saturating_mul(QUOTE_BAND_BPS) {
+        return Err(RouterError::PriceBand.into());
+    }
+    let before = held(portfolio, market.key, &m)?;
+    let reduces = before != 0 && (before > 0) != (size > 0) && size.unsigned_abs() <= before.unsigned_abs();
+    // A trading key is held to its own band (a quote is the price paid).
+    if let Some(bps) = session::authorize(program_id, accounts, wallet, &owner, &t.market, session::notional(size, price), reduces)? {
+        if (price as u128).abs_diff(m.mark as u128).saturating_mul(10_000) > (m.mark as u128).saturating_mul(bps as u128) {
+            return Err(RouterError::PriceBand.into());
+        }
+    }
+    let trailing = &accounts[12..];
+    if !reduces {
+        if m.status != 0 {
+            return Err(RouterError::CloseOnly.into());
+        }
+        let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
+        if t.sub != 0 && pv.legs.iter().any(|(_, l)| l.market != *market.key && l.raw_basis != 0) {
+            return Err(RouterError::Isolated.into());
+        }
+        let mut markets = markets_in(trailing)?;
+        markets.retain(|(k, _)| k != market.key);
+        markets.push((*market.key, m));
+        if !margin_covers(&pv, &markets, market.key, size, 1)? {
+            return Err(RouterError::InsufficientMargin.into());
+        }
+    }
+    crate::lean_record::before(program_id, accounts, &t, portfolio)?;
+    // Through the vault program, which uses the quote id up and signs for the maker's portfolio;
+    // the router signs for the taker's.
+    let mut d = vec![percolator_vault::processor::lean_maker::TAG_LEAN_QUOTE_TRADE];
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&price.to_le_bytes());
+    d.extend_from_slice(&id.to_le_bytes());
+    let mut metas = vec![
+        AccountMeta::new_readonly(ak, true),
+        AccountMeta::new(*maker_ai.key, false),
+        AccountMeta::new(*dex.key, false),
+        AccountMeta::new(*market.key, false),
+        AccountMeta::new(*portfolio.key, false),
+        AccountMeta::new_readonly(*trader_ai.key, true),
+        AccountMeta::new(*maker_pf.key, false),
+        AccountMeta::new_readonly(*maker_owner.key, false),
+        AccountMeta::new_readonly(*engine.key, false),
+    ];
+    let mut infos = vec![authority.clone(), maker_ai.clone(), dex.clone(), market.clone(), portfolio.clone(), trader_ai.clone(), maker_pf.clone(), maker_owner.clone(), engine.clone(), vault_program.clone()];
+    let mut legs = lean::portfolio_view(&portfolio.try_borrow_data()?)?.leg_markets();
+    legs.extend(lean::portfolio_view(&maker_pf.try_borrow_data()?)?.leg_markets());
+    legs.sort();
+    legs.dedup();
+    for k in legs.iter().filter(|k| *k != market.key) {
+        let ai = trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?;
+        metas.push(AccountMeta::new_readonly(*k, false));
+        infos.push(ai.clone());
+    }
+    invoke_signed(&Instruction { program_id: percolator_vault::id(), accounts: metas, data: d }, &infos, &[&[SEED_AUTHORITY, &[abump]], trader_seeds!(t)])?;
+    let traded = held(portfolio, market.key, &lean_market(market)?)? - before;
+    crate::lean_record::after(program_id, accounts, &t, portfolio, m.market_id.min(u16::MAX as u64) as u16, traded, price, 0)?;
+    msg!("quote {} {} {}", id, traded, price);
+    Ok(())
+}
