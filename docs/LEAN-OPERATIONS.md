@@ -115,8 +115,24 @@ prices a trader's close that flips its position at the mark, without spread (`le
 losing account can then always close itself, even below maintenance. A *partial* close by an
 account below initial margin on what it keeps is still refused (the engine's rule).
 
+- **Maker quotes (instant lane)**: a maker's lean portfolio is owned by a vault-program address of
+  its maker account (`["lean_mkr", maker]`), so the engine's two-owner trade can run in one
+  transaction: the router signs for the taker, the vault program for the maker. Vault
+  `LeanOpenMaker` (59), `LeanMakerWithdraw` (60, only to the maker wallet's own token account),
+  `LeanQuoteTrade` (61, router-signed, each quote id once); router `LeanTakeQuote` (65): the
+  maker's Ed25519 signature over the v16 quote message (asset = the market's engine id), 1% band
+  around the lean mark, margin, isolated, close-only and session checks, the track record.
+  `/api/quote?lean=<market>` signs with our maker key; the Lean tab asks for a quote first and
+  queues when none is offered. Live drill (0.3-0.6 s from asking to confirmed):
+  `scripts/lean-maker.ts drill BTC`. Our maker: `scripts/lean-maker.ts setup|status`.
+- **Markets**: BTC, ETH, SOL (market ids 1-3; a fill is recorded under its market's id).
+- **Depositors**: the Lean tab's "Provide liquidity" panel (vault 17/18/20, as v16).
+- **Board, Portfolio, volume, fills log, watchdog**: lean accounts and records included
+  (`app/src/leanConfig.ts`, `api/_lean.ts`; fills in `deploy/logs/fills-<net>-lean.jsonl`).
+- **X1 home**: the Trade tab is the lean desk; the v16 desk is the "v16" tab.
+
 ## Not yet on lean
 
-Maker quotes (the 0.2 s instant lane), Solana devnet, and the mainnet rule for sponsored gas
-(gas as a debt repaid at withdrawal; testnet tops keys up for free). Forced close goes through
-`LeanLiquidate` instead of v16's `RequestClose`.
+Solana devnet, and the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
+testnet tops keys up for free). Forced close goes through `LeanLiquidate` instead of v16's
+`RequestClose`.

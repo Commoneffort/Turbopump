@@ -160,7 +160,7 @@ export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: stri
         ) : (
           <div className="lean-side">
             <Account me={me} snap={snap} eq={eq} mm={mm} legMarkets={legMarkets} record={record} send={send} busy={busy} />
-            <Ticket me={me} k={k} snap={snap} size={size} open={open} legMarkets={legMarkets} send={send} busy={busy} />
+            <Ticket me={me} k={k} snap={snap} size={size} open={open} legMarkets={legMarkets} record={record} send={send} busy={busy} />
           </div>
         )}
       </div>
@@ -205,13 +205,22 @@ function Account({ me, snap, eq, mm, legMarkets, record, send, busy }: P & { eq:
   );
 }
 
-function Ticket({ me, k, snap, size, open, legMarkets, send, busy }: P & { k: L.LeanVaultKeys; size: bigint; open: bigint; legMarkets: PublicKey[] }) {
+function Ticket({ me, k, snap, size, open, legMarkets, record, send, busy }: P & { k: L.LeanVaultKeys; size: bigint; open: bigint; legMarkets: PublicKey[]; record: PublicKey[] }) {
   const [amt, setAmt] = useState("0.001");
   const others = legMarkets.filter(x => !x.equals(k.market));
   // With one-click on, the browser's trading key signs (no wallet popup); else the wallet.
-  const req = (s: bigint, reduce: boolean, label: string) => snap.key
+  const queue = (s: bigint, reduce: boolean, label: string) => snap.key
     ? send(label, [L.requestAs(snap.key.publicKey, me, k, s, reduce, others)], { key: snap.key })
     : send(label, [L.request(me, k, s, reduce, others)]);
+  // First a maker's quote (the instant lane: filled in the slot it lands in, at the quoted price);
+  // when none is offered, the queue (filled at the next median, a few seconds).
+  const req = async (s: bigint, reduce: boolean, label: string) => {
+    const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${L.traderAddress(DEX, me).toBase58()}&size=${s}&life=${snap.key ? 6 : 20}`)
+      .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
+    if (!q?.signature) return queue(s, reduce, label);
+    const actor = snap.key?.publicKey ?? me;
+    return send(`${label} at $${fmt(Number(q.price) / E6, 2)} (instant)`, L.takeQuote(actor, me, DEX, q, others, record), snap.key ? { key: snap.key } : undefined);
+  };
   return (
     <section className="card">
       <h2>Trade</h2>
