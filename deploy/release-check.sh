@@ -27,8 +27,8 @@ echo "tests: pass"
 build() { # network features out
   rm -rf "$3"
   log=$(mktemp)
-  cargo build-sbf --tools-version v1.53 --features "$2" --sbf-out-dir "$3" >"$log" 2>&1
-  (cd router && cargo build-sbf --tools-version v1.53 --features "$2" --sbf-out-dir "../$3" >>"$log" 2>&1)
+  cargo build-sbf --tools-version v1.53 $ARCH --features "$2" --sbf-out-dir "$3" >"$log" 2>&1
+  (cd router && cargo build-sbf --tools-version v1.53 $ARCH --features "$2" --sbf-out-dir "../$3" >>"$log" 2>&1)
   # A stack frame over SBF's 4 KB only warns, and the program overwrites its own values at run
   # time: never a release.
   if grep -E "overflows the maximum allowed frame|overwrites values in the frame" "$log" | sort -u | head -5 | grep .; then
@@ -37,7 +37,8 @@ build() { # network features out
   rm -f "$log"
 }
 for net in devnet x1; do
-  case $net in devnet) F=devnet ;; x1) F=devnet,x1 ;; esac
+  # Solana devnet no longer takes new sBPF v0 uploads (2026-12-06): its builds are v2.
+  case $net in devnet) F=devnet; ARCH="--arch v2" ;; x1) F=devnet,x1; ARCH= ;; esac
   # A fresh build twice: the build cache is cleared for our two crates in between.
   build $net $F target/release-a-$net
   cargo clean -p percolator-vault >/dev/null 2>&1 || true
