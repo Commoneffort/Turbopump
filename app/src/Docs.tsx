@@ -115,8 +115,8 @@ export default function Docs() {
         <h2 id="lean">The Lean engine (v2, since December 2026)</h2>
         <p>
           Percolator now has a second engine: <b>Lean v2</b>, Anatoly Yakovenko's rewrite of the risk engine in Lean 4, a language
-          made for proving programs correct. Since 6 December 2026 the <b>Trade</b> tab {X1 ? "here" : "on X1 testnet"} runs on it, with
-          our router and vaults on top (Solana devnet cannot run it yet: it does not support the program format the Lean engine is built for), unchanged in what they promise: a queued trade still fills at the first price published after
+          made for proving programs correct. Since 6 December 2026 the <b>Trade</b> tab runs on it, on X1 testnet and on Solana devnet alike, with
+          our router and vaults on top, unchanged in what they promise: a queued trade still fills at the first price published after
           it was asked for, and nobody can trade against a vault at a price they already know. The older engine (v16) keeps running
           under the <b>v16</b> tab until its positions are closed; everything else on this page describes v16 unless it says Lean.
         </p>
@@ -860,7 +860,7 @@ deposit:     shares = assets × (S' + 1000) / (NAV_high' + 1)       (rounded dow
             <tr><td>Instant trades (maker quotes)</td><td>No</td><td>Yes, about 0.8 s from click to confirmed</td></tr>
             <tr><td>One-click trading</td><td>No</td><td>Yes</td></tr>
             <tr><td>Markets</td><td>One</td><td>One (five on 6–7 November 2026)</td></tr>
-            <tr><td>Lean v2 engine</td><td>Not yet: the Lean engine is built for Solana's newest program format (sBPF v3), which devnet does not run yet</td><td>Yes, since 6 December 2026: the Trade tab (BTC, ETH, SOL); the older engine is under the v16 tab</td></tr>
+            <tr><td>Lean v2 engine</td><td>Yes, since 6 December 2026: the Trade tab (BTC, ETH, SOL); fills are slower over the public devnet connection</td><td>Yes, since 6 December 2026: the Trade tab (BTC, ETH, SOL); the older engine is under the v16 tab</td></tr>
           </tbody>
         </table>
 

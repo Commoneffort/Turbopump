@@ -12,7 +12,10 @@ running() { [ -f "deploy/logs/$1.pid" ] && kill -0 -- "-$(cat "deploy/logs/$1.pi
 stop() { if running $1; then kill -- "-$(cat deploy/logs/$1.pid)"; echo "$1 stopped"; fi; rm -f deploy/logs/$1.pid; }
 case "$1" in
   start)
-    if ! running devnet-executor; then
+    # The v16 market's executor and fills log are paused on devnet since 2026-12-06 (DEVNET_V16=1
+    # starts them): its keeper is off (see below), its fills failed, and their requests used up
+    # this server's share of the public devnet RPC, which the lean keeper needs.
+    if [ -n "$DEVNET_V16" ] && ! running devnet-executor; then
       (cd app && RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/devnet-executor.pid; while :; do npx tsx scripts/executor.ts; echo "$(date -u +%T) restart: devnet-executor exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/executor.log 2>&1 < /dev/null &)
     fi
     # A backup executor with a wallet of its own (see deploy/x1-services.sh): it starts once
@@ -28,7 +31,7 @@ case "$1" in
       (cd app && NETWORK=devnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/devnet-watchdog.pid; while :; do npx tsx scripts/watchdog.ts; echo "$(date -u +%T) restart: devnet-watchdog exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/devnet-watchdog.log 2>&1 < /dev/null &)
     fi
     # Every fill of every account, kept for the weekly payouts (scripts/fills-log.ts).
-    if ! running devnet-fills-log; then
+    if [ -n "$DEVNET_V16" ] && ! running devnet-fills-log; then
       (cd app && NETWORK=devnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/devnet-fills-log.pid; while :; do npx tsx scripts/fills-log.ts; echo "$(date -u +%T) restart: devnet-fills-log exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/devnet-fills-log.log 2>&1 < /dev/null &)
     fi
     # (Off since 2026-12-06: deploy/devnet-tool, built 2026-10-20, can no longer decode the devnet

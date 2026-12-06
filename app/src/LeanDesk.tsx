@@ -12,9 +12,10 @@ import * as L from "./lean";
 import Chart from "./Chart";
 import { Send, Stat, fmt, short } from "./shared";
 import { TradingKey, createTradingKey, forgetTradingKey, loadTradingKey } from "./tradingKey";
-import LEAN_X1 from "./x1-testnet.lean.json";
+import { LEAN } from "./leanConfig";
 
-const CFG = LEAN_X1 as { mint: string; dex: string; vaults: { symbol: string; feed: string; market: string; vault: string }[] };
+// (A network without lean markets shows a note instead of the desk: see below.)
+const CFG = LEAN ?? { mint: PublicKey.default.toBase58(), dex: PublicKey.default.toBase58(), vaults: [] };
 const DEX = new PublicKey(CFG.dex);
 const MINT = new PublicKey(CFG.mint);
 const ORDER_SLOTS = 8;
@@ -113,7 +114,7 @@ export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: stri
     return () => { live = false; };
   }, [connection, k, me?.toBase58(), tick, poll]);
 
-  if (!C.X1) return <div className="desk-msg">The lean engine runs on X1 testnet only for now: switch the network at the top right.</div>;
+  if (!LEAN) return <div className="desk-msg">No lean markets on this network yet: switch the network at the top right.</div>;
   if (!snap) return <div className="desk-msg">{err ? `Could not read the lean market: ${err}` : "Loading the lean market…"}</div>;
 
   const m = snap.market;

@@ -6,7 +6,7 @@
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { networkOf } from "./_config.js";
 import { makeLeanQuote, makeQuote, type Maker } from "./_maker.js";
-import { LEAN_X1 } from "./_lean.js";
+import { leanOf } from "./_lean.js";
 
 let conns: Record<string, Connection> = {};
 
@@ -15,11 +15,11 @@ export default async function handler(req: any, res: any) {
   const x1 = req?.query?.network === "x1-testnet";
   const net = networkOf(req);
   const secret = process.env[x1 ? "MAKER_SECRET_X1" : "MAKER_SECRET"], portfolio = process.env[x1 ? "MAKER_PORTFOLIO_X1" : "MAKER_PORTFOLIO"];
-  if (x1 && req.query.lean && secret) {
+  if (req.query.lean && secret) {
     try {
       const conn = (conns[net.rpc] ??= new Connection(net.rpc, "processed"));
       const kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(secret)));
-      const q = await makeLeanQuote(conn, kp, LEAN_X1.vaults, new PublicKey(String(req.query.lean)), new PublicKey(String(req.query.trader)), BigInt(String(req.query.size)), req.query.life ? Number(req.query.life) : undefined);
+      const q = await makeLeanQuote(conn, kp, leanOf(req?.query?.network).vaults, new PublicKey(String(req.query.lean)), new PublicKey(String(req.query.trader)), BigInt(String(req.query.size)), req.query.life ? Number(req.query.life) : undefined);
       return res.status(200).json(q);
     } catch (e: any) {
       return res.status(404).json({ error: String(e?.message ?? e).replace(/https?:\/\/\S+/g, "the RPC") });

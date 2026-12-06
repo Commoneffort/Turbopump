@@ -18,6 +18,10 @@ fi
 # The site (only app/ is uploaded to Vercel) carries a copy of each lean config.
 for f in deploy/*.lean.json; do
   cmp -s "$f" "app/src/$(basename "$f")" || { echo "app/src/$(basename "$f") differs from $f: copy it (cp $f app/src/)"; exit 1; }
+  # (and the server functions' own copy of the addresses, app/api/_lean.ts)
+  for v in $(grep -o '"vault": *"[^"]*"' "$f" | cut -d'"' -f4); do
+    grep -q "$v" app/api/_lean.ts || { echo "lean vault $v of $f is missing from app/api/_lean.ts"; exit 1; }
+  done
 done
 COMMIT=$(git rev-parse HEAD)
 echo "release check of $COMMIT"

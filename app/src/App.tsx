@@ -16,6 +16,7 @@ import PortfolioPage from "./Portfolio";
 import StrategiesPage from "./Strategies";
 import SpotDesk from "./Spot";
 import LeanDesk from "./LeanDesk";
+import { LEAN } from "./leanConfig";
 import { TraderPage, TradersPage } from "./Traders";
 import { TraderModalHost } from "./TraderIntel";
 import { Card, Faucet, Icon, Send, Stat, Toast, ago, explorer, fmt, px, short, units, usd, useCards } from "./shared";
@@ -190,9 +191,10 @@ export default function App() {
   }, [refresh]);
 
   const spot = page === "spot" || page === "swap";
-  // On X1 the home page is the lean v2 desk (2026-12-06); the v16 desk stays at #/trade (and its
-  // /trade/<symbol> links) for accounts still open there.
-  const leanHome = C.X1 && page === "";
+  // Where a network has lean markets (X1 testnet and Solana devnet, 2026-12-06) the home page is
+  // the lean v2 desk; the v16 desk stays at #/trade (and its /trade/<symbol> links) for accounts
+  // still open there.
+  const leanHome = !!LEAN && page === "";
   const desk = spot || (!leanHome && (page === "" || page === "trade" || page === "m"));
   const tab = (on: boolean) => (on ? "tab active" : "tab");
 
@@ -203,8 +205,8 @@ export default function App() {
           <img className="brand-logo" src={logo} alt="Turbopump" width={142} height={16} />
         </a>
         <nav className="tabs">
-          <a className={tab(C.X1 ? leanHome || page === "lean" : desk && !spot)} href="#/">Trade</a>
-          {C.X1 && <a className={tab(desk && !spot)} href="#/trade" title="The v16 engine: for positions still open there">v16</a>}
+          <a className={tab(LEAN ? leanHome || page === "lean" : desk && !spot)} href="#/">Trade</a>
+          {!!LEAN && <a className={tab(desk && !spot)} href="#/trade" title="The v16 engine: for positions still open there">v16</a>}
           <a className={tab(spot)} href="#/spot">Spot</a>
           <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>
           <a className={tab(page === "portfolio")} href="#/portfolio">Portfolio</a>

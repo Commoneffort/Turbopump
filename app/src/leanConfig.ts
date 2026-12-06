@@ -1,11 +1,13 @@
-// The lean v2 markets of this network (app/src/<network>.lean.json, a copy of deploy/<network>.lean.json kept equal by deploy/release-check.sh; X1 testnet only so far), shared by
+// The lean v2 markets of this network (app/src/<network>.lean.json, a copy of deploy/<network>.lean.json kept equal by deploy/release-check.sh; X1 testnet and Solana devnet), shared by
 // the pages that show lean accounts beside v16 ones.
 import { PublicKey } from "@solana/web3.js";
 import * as C from "./chain";
 import LEAN_X1 from "./x1-testnet.lean.json";
+import LEAN_DEVNET from "./devnet.lean.json";
 
 export type LeanConfig = { mint: string; dex: string; vaults: { symbol: string; feed: string; market: string; vault: string }[] };
-export const LEAN: LeanConfig | undefined = C.X1 ? (LEAN_X1 as LeanConfig) : undefined;
+const BY_NETWORK: Record<string, LeanConfig> = { "x1-testnet": LEAN_X1 as LeanConfig, devnet: LEAN_DEVNET as LeanConfig };
+export const LEAN: LeanConfig | undefined = BY_NETWORK[C.NETWORK]?.vaults.length ? BY_NETWORK[C.NETWORK] : undefined;
 export const LEAN_DEX: PublicKey | undefined = LEAN ? new PublicKey(LEAN.dex) : undefined;
 export const isLeanDex = (k: PublicKey | string | undefined) => !!LEAN && !!k && k.toString() === LEAN.dex;
 

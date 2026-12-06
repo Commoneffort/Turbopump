@@ -138,14 +138,26 @@ shield, maker quotes) into `deploy/logs/lean-soak.log`; the watchdog alerts on a
 No-team-participation test, 2026-12-06: our keeper stopped, a keeper on a brand-new key over the
 public RPC (as "Run the keeper yourself" above) passed the market, record and orders drills.
 
+## Solana devnet (since 2026-12-06)
+
+- Engine `E3ZM3KmZ…` uploaded with `app/scripts/write-buffer.ts` and a raw DeployWithMaxDataLen
+  (solana-cli 3.0 cannot read sBPF v3). Devnet takes new uploads only as v3 (our v0 and v2 builds
+  were refused), so the devnet vault and router are v3 builds (`deploy/upgrade-program.sh`, checked
+  by `./test.sh` on v3 too) and the upgrade itself goes through `app/scripts/upgrade-raw.ts`.
+- `InitReporterSet` ran on devnet (the two team keys, quorum 1). A lean market's price is the
+  reporters' median on the Solana build as well; the devnet lean keeper posts the seat-1 key's
+  price (`keys/witness-keypair.json`, `LEAN_POST_KEY`) with each median it takes.
+- Service: `devnet-lean-keeper` in `deploy/devnet-services.sh` (slower polls, public RPC). The v16
+  executor, keeper and fills log are off on devnet (`DEVNET_V16=1` / `DEVNET_V16_KEEPER=1`): the
+  v16 keeper binary could no longer decode the market, and their requests used up this server's
+  share of the public devnet RPC.
+- Drill (2026-12-06): market drill passed over the public RPC (fills in 20 to 45 s) and over the
+  Helius upload key (8 s). Setup: `NETWORK=devnet KEYPAIR=~/.config/solana/percolator-test/deployer.json
+  LEAN_POST_KEY=../keys/witness-keypair.json FEEDS=BTC,ETH,SOL SEED_USDC=300 npx tsx scripts/lean-setup.ts`.
+- Not yet on devnet: maker quotes (the maker is not set up there) and the hourly soak.
+
 ## Not yet on lean
 
-Solana devnet: the engine is sBPF v3 only (lean-svm compiles to v3, and the proofs are about that
-bytecode); devnet's SBPFv3 feature (`BUwGLeF3Lxyfv1J1wY8biFHBB2hrk2QhbNftQf3VV3cC`) was inactive on
-2026-12-06 and the upload was refused ("sbpf_version ... not enabled"). Our vault and router v0
-builds were refused too (current devnet validators no longer take new v0 uploads with the
-EM_SBPF machine type); the live devnet copies are unchanged. The keeper can post a seated
-reporter's price itself (`LEAN_POST_KEY`), which is what devnet will need once it runs lean.
 Also not yet: the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
 testnet tops keys up for free). Forced close goes through `LeanLiquidate` instead of v16's
 `RequestClose`.

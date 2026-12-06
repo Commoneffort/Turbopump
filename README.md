@@ -15,7 +15,7 @@ See [docs/SPEED-FORK.md](docs/SPEED-FORK.md) for how the X1 numbers were measure
 
 Nobody holds a key over any of it: every parameter is fixed when a vault is created, and every maintenance step can be run by anyone.
 
-**Status:** live on Solana devnet and X1 testnet, unaudited. Do not use with real funds. On X1 the Trade tab runs on the Lean v2 engine; the v16 desk is under the "v16" tab. Solana devnet stays on v16 (it cannot run the Lean engine yet).
+**Status:** live on Solana devnet and X1 testnet, unaudited. Do not use with real funds. On both networks the Trade tab runs on the Lean v2 engine (X1 testnet and Solana devnet since 2026-12-06); the v16 desk is under the "v16" tab.
 
 > **This branch includes the speed work** (built on branch `speed/2026-11`, merged into `master` on 2026-11-08), live on X1 testnet since 2026-11-06; Solana devnet still runs the version before it. It needs our fork of the Percolator engine, which leaves upstream's settlement rules (see Tests for the repositories to check out). The last version before it is tagged `pre-speed-fork-2026-11-05`; see [docs/SPEED-FORK.md](docs/SPEED-FORK.md) for what changes and how to roll back.
 
@@ -40,7 +40,7 @@ Percolator now has a second engine, **Lean v2**: Anatoly Yakovenko's rewrite of 
 
 **Checked.** `lean-tests/` runs the vault and router against the real Lean engine binary in LiteSVM (20 tests, part of `./test.sh` when the Lean build and toolchain 1.97.1 are present). Live: `deploy/lean-soak.sh` runs four drills every hour on X1 testnet (a queued trade, a track-record round trip, orders and the shield, a buy and sell on maker quotes) and the watchdog alerts on a failure; it also checks that the Lean dex holds the tokens its accounts are worth.
 
-**Not on Solana devnet yet.** The Lean engine is compiled to Solana's newest program format (sBPF v3), and its proofs are about that compiled code. Solana devnet does not run that format yet (its SBPFv3 feature, `BUwGLeF3Lxyfv1J1wY8biFHBB2hrk2QhbNftQf3VV3cC`, was inactive on 2026-12-06, and the upload was refused), so devnet stays on v16 until Solana switches it on.
+**On Solana devnet too** (since 2026-12-06): the same engine (`E3ZM3KmZuW2s6fn4cp9mnv3vKdKxsK9RDYwV2Kmqvwze`) with BTC, ETH and SOL vaults (`deploy/devnet.lean.json`). Devnet now takes new programs only in Solana's newest format (sBPF v3), the one the Lean engine is compiled to: our vault and router are built for it there (`--arch v3`), and since solana-cli 3.0 cannot read that format, uploads finish with a plain loader transaction (`app/scripts/upgrade-raw.ts`). On Solana a price is the reporters' median, not Pyth, for a Lean market: the devnet keeper posts its own reporter key's price with each median it takes (`LEAN_POST_KEY`). Over the public devnet RPC a fill takes 20 to 45 s (8 s over a faster RPC).
 
 **Run the keeper yourself** (any funded key; it pays only fees and earns request bonds and liquidation fees):
 
