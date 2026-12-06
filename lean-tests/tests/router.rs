@@ -686,3 +686,119 @@ fn liquidation_shield_on_a_lean_account() {
     ix_bad.accounts[2] = r(&t.trader);
     assert!(v.e.send(&[ix_bad], &[&exec]).is_err(), "another portfolio");
 }
+
+const R_OPEN_STATS: u8 = 15;
+const R_REFRESH_RECORD: u8 = 35;
+
+fn stats_addr(v: &V, t: &T) -> Address {
+    pda(&[b"stats", v.e.dex.as_ref(), t.wallet.pubkey().as_ref()], &ROUTER_ID)
+}
+fn snap_addr(v: &V, t: &T) -> Address {
+    pda(&[b"lean_snap", v.e.dex.as_ref(), t.wallet.pubkey().as_ref()], &ROUTER_ID)
+}
+/// (start_equity, deposited, withdrawn, trades, last_pnl) of a track record.
+fn record(v: &V, t: &T) -> (i64, u64, u64, u32, i64) {
+    let d = v.e.svm.get_account(&stats_addr(v, t)).expect("record").data;
+    let i = |o: usize| i64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    let u = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    (i(88), u(96), u(104), u32::from_le_bytes(d[128..132].try_into().unwrap()), i(144))
+}
+/// Request → advance → fill naming `extra` (the record) after the fill's own accounts.
+fn trade_rec(v: &mut V, t: &T, size: i128, price: u64, executor: &Keypair, extra: &[Address]) {
+    request(v, t, size, false).expect("LeanRequest");
+    let s = v.e.slot() + 8;
+    v.e.set_slot(s);
+    advance(v, price).expect("Advance");
+    for _ in 0..50 {
+        v.e.next_slot();
+        match fill_x(v, t, executor, extra) {
+            Ok(_) if gone(v, &request_addr(v, &t.wallet.pubkey(), false)) => return,
+            Ok(_) => {}
+            Err(e) if e.contains("Custom(") => continue,
+            Err(e) => panic!("fill: {e}"),
+        }
+    }
+    panic!("fill never converged");
+}
+
+#[test]
+fn track_record_on_a_lean_account() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 100 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    let payer = v.e.payer.pubkey();
+    let (stats, snap) = (stats_addr(&v, &t), snap_addr(&v, &t));
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&payer), w(&t.trader), r(&t.wallet.pubkey()), w(&stats), r(&v.e.dex), r(&t.portfolio), r(&SYSTEM), w(&snap)],
+        data: vec![R_OPEN_STATS],
+    };
+    v.e.send(&[ix], &[]).expect("OpenStats on a lean account");
+    assert_eq!(record(&v, &t).0, 100 * S as i64, "starts from its equity");
+
+    // Long 9 at 100, booked.
+    trade_rec(&mut v, &t, 9 * S as i128, 100 * S, &exec, &[stats, snap]);
+    let (_, dep, _, trades, pnl0) = record(&v, &t);
+    assert_eq!((dep, trades), (0, 1));
+    assert!(pnl0 <= 0 && pnl0 > -2 * S as i64, "only the trading fee (15 bps of 900): {pnl0}");
+
+    // 50 put in straight through the engine (past the router), then the price rises to 105.
+    v.e.fund(&t.portfolio, &t.wallet, 50 * S);
+    walk_mark(&mut v, 105 * S);
+    // A fill that leaves the record out is refused (it would leave the snapshot behind).
+    request(&mut v, &t, -(9 * S as i128), false).expect("LeanRequest");
+    let s0 = v.e.slot() + 8;
+    v.e.set_slot(s0);
+    advance(&mut v, 105 * S).expect("Advance");
+    v.e.next_slot();
+    let e = fill(&mut v, &t, &exec).expect_err("fill without the record");
+    assert!(e.contains("Custom("), "{e}");
+    // Named: the deposit is booked as deposited, the 45 of the move as profit.
+    for _ in 0..50 {
+        v.e.next_slot();
+        match fill_x(&mut v, &t, &exec, &[stats, snap]) {
+            Ok(_) if gone(&v, &request_addr(&v, &t.wallet.pubkey(), false)) => break,
+            Ok(_) => {}
+            Err(e) if e.contains("Custom(") => continue,
+            Err(e) => panic!("fill: {e}"),
+        }
+    }
+    assert_eq!(position(&v, &t.portfolio), 0);
+    let (_, dep, _, trades, pnl) = record(&v, &t);
+    assert!((50 * S..=50 * S + 16).contains(&dep), "the engine deposit is a deposit: {dep}");
+    assert!(pnl - pnl0 > 43 * S as i64 && pnl - pnl0 <= 45 * S as i64, "the move made 45, less the closing fee: {pnl} from {pnl0}");
+    assert_eq!(trades, 2);
+
+    // Another 30 in through the engine; anyone's refresh books it, profit unchanged.
+    v.e.fund(&t.portfolio, &t.wallet, 30 * S);
+    let refresh = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![r(&t.trader), r(&t.portfolio), r(&v.e.dex), r(&v.market), w(&stats), w(&snap), r(&v.market)],
+        data: vec![R_REFRESH_RECORD],
+    };
+    v.e.send(&[refresh], &[]).expect("RefreshRecord");
+    let (_, dep2, _, _, pnl2) = record(&v, &t);
+    assert!((dep + 30 * S..=dep + 30 * S + 16).contains(&dep2), "{dep2}");
+    assert_eq!(pnl2, pnl, "a deposit is not profit");
+
+    // Withdrawing 60: booked as withdrawn, profit unchanged.
+    let to = v.e.token_account(&t.wallet.pubkey(), 0);
+    let wd = |v: &V, amount: u64, extra: &[Address]| Instruction {
+        program_id: ROUTER_ID,
+        accounts: [
+            vec![s(&t.wallet.pubkey()), r(&t.trader), w(&t.portfolio), w(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), w(&v.market)],
+            extra.iter().map(w).collect(),
+        ]
+        .concat(),
+        data: [vec![R_LEAN_WITHDRAW], amount.to_le_bytes().to_vec()].concat(),
+    };
+    let ix = wd(&v, 60 * S, &[]);
+    assert!(v.e.send(&[ix], &[&t.wallet]).is_err(), "withdrawal without the record");
+    let ix = wd(&v, 60 * S, &[stats, snap]);
+    v.e.send(&[ix], &[&t.wallet]).expect("LeanWithdraw with the record");
+    let (_, _, out, _, pnl3) = record(&v, &t);
+    assert_eq!(out, 60 * S);
+    assert_eq!(pnl3, pnl, "a withdrawal is not a loss");
+    assert_eq!(v.e.token_balance(&to), 60 * S);
+}

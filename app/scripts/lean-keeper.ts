@@ -115,10 +115,12 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
           await send(`settle ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.settle(payer.publicKey, r.wallet, k, mint, v.epoch)]);
         } else if (r.kind === 0 || r.kind === 2 || r.kind === 3) {
           // A trader's own request, a standing order's (with the order), or a copy's.
-          const [pa] = await read([L.traderPortfolio(dex, r.wallet)]);
+          const [pa, snap] = await read([L.traderPortfolio(dex, r.wallet), L.snapAddress(dex, r.wallet)]);
           const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
           const order = r.kind === 2 ? L.orderAddress(k.vault, r.wallet, r.orderIndex) : undefined;
-          await send(`fill ${r.id} size ${r.size}${order ? ` (order ${r.orderIndex})` : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order)]);
+          // A wallet with a track record: the fill must name it (and books the trade in it).
+          const record = snap ? L.recordAccounts(dex, r.wallet) : [];
+          await send(`fill ${r.id} size ${r.size}${order ? ` (order ${r.orderIndex})` : ""}${snap ? " +record" : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order, record)]);
         }
       } else if (slot > BigInt(e.target) + GRACE_SLOTS) {
         const trader = r.kind === 1 ? k.book : L.traderAddress(dex, r.wallet);

@@ -114,6 +114,9 @@ pub(crate) fn book_flow_of(program_id: &Pubkey, t: &TraderState, accounts: &[Acc
 /// it has one: what it owes counts against it).
 #[inline(never)]
 pub(crate) fn refresh_record(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    if crate::lean_core::is_lean_dex(acc(accounts, 2)?) {
+        return crate::lean_record::refresh(program_id, accounts);
+    }
     let trader_ai = acc(accounts, 0)?;
     let portfolio = acc(accounts, 1)?;
     let market = acc(accounts, 2)?;
@@ -180,6 +183,9 @@ pub(crate) fn open_stats(program_id: &Pubkey, accounts: &[AccountInfo]) -> Progr
     if t.sub != 0 {
         return Err(RouterError::Isolated.into());
     }
+    if crate::lean_core::is_lean_dex(market) {
+        return crate::lean_record::open(program_id, accounts, &mut t);
+    }
     key_is(market, &t.market)?;
     key_is(portfolio, &t.portfolio)?;
     // The wallet's record of values (account 7, whether or not it exists): its isolated
@@ -232,11 +238,20 @@ pub(crate) fn book_flow(program_id: &Pubkey, t: &TraderState, stats_ai: Result<&
 /// is the wallet's, isolated accounts included.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_fill(program_id: &Pubkey, stats_ai: &AccountInfo, t: &TraderState, portfolio: &AccountInfo, asset: u16, traded: i128, price: u64, owed: u64, others: i128) {
+    let Ok(eq) = equity(portfolio) else { return };
+    record_with(program_id, stats_ai, t, eq, asset, traded, price, owed, others)
+}
+
+/// `record_fill` at a given equity (the account's value, however its engine counts it: a lean
+/// account's comes from `lean_record`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn record_with(program_id: &Pubkey, stats_ai: &AccountInfo, t: &TraderState, eq: i128, asset: u16, traded: i128, price: u64, owed: u64, others: i128) {
     if !stats_ai.is_writable || *stats_ai.key != stats_address(program_id, &t.market, &t.wallet).0 || (t.sub == 0 && t.has_stats == 0) {
         return;
     }
     let Ok(mut s) = load::<Stats>(stats_ai, program_id, STATS_MAGIC) else { return };
-    let (Ok(eq), Ok(clock)) = (equity(portfolio), Clock::get()) else { return };
+    let Ok(clock) = Clock::get() else { return };
     let now = clock.unix_timestamp;
     let pnl = clamp_i64(eq - owed as i128 + others - s.start_equity as i128 - s.deposited as i128 + s.withdrawn as i128);
     let today = (now / 86_400).max(0) as u32;

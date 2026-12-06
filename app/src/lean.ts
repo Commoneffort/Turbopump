@@ -219,9 +219,10 @@ export const engineDeposit = (dex: PublicKey, mint: PublicKey, portfolio: Public
 export const openAccount = (wallet: PublicKey, dex: PublicKey) =>
   rix([s(wallet), w(traderAddress(dex, wallet)), w(traderPortfolio(dex, wallet)), w(dex), r(LEAN_PROGRAM), r(SystemProgram.programId)], Buffer.from([R_LEAN_OPEN_ACCOUNT]));
 /** LeanWithdraw to the wallet's own token account; `legMarkets` = every market the account holds. */
-export const withdraw = (wallet: PublicKey, dex: PublicKey, mint: PublicKey, to: PublicKey, amount: bigint, legMarkets: PublicKey[]) =>
+/** `record`: the wallet's track record (`recordAccounts`), required once it has one. */
+export const withdraw = (wallet: PublicKey, dex: PublicKey, mint: PublicKey, to: PublicKey, amount: bigint, legMarkets: PublicKey[], record: PublicKey[] = []) =>
   rix([s(wallet), r(traderAddress(dex, wallet)), w(traderPortfolio(dex, wallet)), w(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
-    ...legMarkets.map(w)], Buffer.concat([Buffer.from([R_LEAN_WITHDRAW]), u64le(amount)]));
+    ...legMarkets.map(w), ...record.map(w)], Buffer.concat([Buffer.from([R_LEAN_WITHDRAW]), u64le(amount)]));
 /** LeanRequest (`size` + buys); `others` = the markets of the account's other legs. */
 export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[]) =>
   rix([s(wallet), w(traderAddress(k.dex, wallet)), r(k.vault), w(k.book), w(requestAddress(k.vault, wallet, false)), r(k.market),
@@ -232,11 +233,12 @@ export const advance = (k: LeanVaultKeys) =>
   rix([r(routerAuthority()), r(k.vault), w(k.book), w(k.market), r(k.report), r(VAULT_PROGRAM), r(LEAN_PROGRAM), r(k.oracle)],
     Buffer.concat([Buffer.from([R_ADVANCE]), Buffer.alloc(16)]));
 /** LeanFill of `wallet`'s request; `others` = the markets of its other legs; `order` = the
- *  standing order that queued it (a request of kind 2). */
-export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], order?: PublicKey) =>
+ *  standing order that queued it (a request of kind 2); `record` = the wallet's track record
+ *  (`recordAccounts`), required once it has one. */
+export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], order?: PublicKey, record: PublicKey[] = []) =>
   rix([s(executor), w(requestAddress(k.vault, wallet, false)), w(traderAddress(k.dex, wallet)), w(wallet), w(k.book), w(k.vault), w(k.dex), w(k.market),
     w(traderPortfolio(k.dex, wallet)), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM),
-    ...(order ? [w(order)] : []), ...others.map(w)],
+    ...(order ? [w(order)] : []), ...others.map(w), ...record.map(w)],
     Buffer.from([R_LEAN_FILL]));
 export const requestSettle = (payer: PublicKey, k: LeanVaultKeys) =>
   rix([s(payer), w(k.vault), w(k.book), w(requestAddress(k.vault, payer, true)), r(SystemProgram.programId), r(routerAuthority()), r(VAULT_PROGRAM)],
@@ -342,3 +344,27 @@ export const removeShield = (wallet: PublicKey, dex: PublicKey) => rix([s(wallet
 export const triggerShield = (payer: PublicKey, dex: PublicKey, mint: PublicKey, wallet: PublicKey, source: PublicKey, legMarkets: PublicKey[]) =>
   rix([s(payer), w(shieldAddress(dex, wallet)), r(traderAddress(dex, wallet)), w(source), w(dex), w(traderPortfolio(dex, wallet)), r(mint),
     w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM), ...legMarkets.map(r)], Buffer.from([R_TRIGGER_SHIELD]));
+
+// ---- track records (router OpenStats 15 / RefreshRecord 35, lean branch) ----
+// A lean record counts profit from trading only: money put in through the engine (past the
+// router) is found against the router's snapshot of the account and booked as deposited.
+export const R_OPEN_STATS = 15, R_REFRESH_RECORD = 35;
+export const statsAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("stats"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
+export const snapAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("lean_snap"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
+/** What a fill or withdrawal of a wallet with a track record must name. */
+export const recordAccounts = (dex: PublicKey, wallet: PublicKey) => [statsAddress(dex, wallet), snapAddress(dex, wallet)];
+/** Opens `wallet`'s track record (anyone pays); `legMarkets` = every market it holds. */
+export const openStats = (payer: PublicKey, dex: PublicKey, wallet: PublicKey, legMarkets: PublicKey[]) =>
+  rix([s(payer), w(traderAddress(dex, wallet)), r(wallet), w(statsAddress(dex, wallet)), r(dex), r(traderPortfolio(dex, wallet)), r(SystemProgram.programId),
+    w(snapAddress(dex, wallet)), ...legMarkets.map(r)], Buffer.from([R_OPEN_STATS]));
+/** Brings a record to the account's value now (anyone); `legMarkets` = the markets of its legs
+ *  now and at its last snapshot. */
+export const refreshRecord = (dex: PublicKey, wallet: PublicKey, legMarkets: PublicKey[]) =>
+  rix([r(traderAddress(dex, wallet)), r(traderPortfolio(dex, wallet)), r(dex), r(SystemProgram.programId), w(statsAddress(dex, wallet)), w(snapAddress(dex, wallet)),
+    ...legMarkets.map(r)], Buffer.from([R_REFRESH_RECORD]));
+export function decodeStats(d: Buffer) {
+  const i = (o: number) => d.readBigInt64LE(o), u = (o: number) => d.readBigUInt64LE(o);
+  return { startTime: Number(i(80)), startEquity: i(88), deposited: u(96), withdrawn: u(104), volume: u(112) + (u(120) << 64n),
+    trades: d.readUInt32LE(128), daysUp: d.readUInt16LE(132), daysDown: d.readUInt16LE(134), lastTime: Number(i(136)), pnl: i(144),
+    peakPnl: i(160), maxDrawdown: u(168) };
+}

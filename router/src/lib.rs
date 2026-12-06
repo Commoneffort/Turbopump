@@ -721,6 +721,7 @@ pub mod shield;
 pub mod liqtape;
 pub mod reporters;
 pub mod lean_core;
+pub mod lean_record;
 
 // ---- accounts ----
 

@@ -312,13 +312,16 @@ pub fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> P
     }
     let trailing = &accounts[9..];
     refresh_other_legs(dex, portfolio, engine, trailing, &Pubkey::default())?;
+    // The track record (named after the legs' markets): booked as a withdrawal, not a loss.
+    crate::lean_record::before(program_id, accounts, &t, portfolio)?;
     let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
     let legs = pv.leg_markets();
     let mut infos = vec![dex.clone(), portfolio.clone(), trader_ai.clone(), to.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()];
     for k in &legs {
         infos.push(trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?.clone());
     }
-    invoke_signed(&lean::withdraw(dex.key, mint.key, portfolio.key, trader_ai.key, to.key, amount, &legs), &infos, &[trader_seeds!(t)])
+    invoke_signed(&lean::withdraw(dex.key, mint.key, portfolio.key, trader_ai.key, to.key, amount, &legs), &infos, &[trader_seeds!(t)])?;
+    crate::lean_record::after(program_id, accounts, &t, portfolio, 0, 0, amount)
 }
 
 /// LeanRequest: queues a trade of `size` (+ buys) on a lean vault's market, to fill at the first
@@ -508,6 +511,9 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let m = lean_market(market)?;
     let trailing = accounts.get(first_leg..).unwrap_or(&[]);
     refresh_other_legs(dex, portfolio, engine, trailing, market.key)?;
+    // The track record, when named after the legs' markets (lean_record): what came in outside
+    // trading since the account's last action is booked as deposited, before the trade.
+    crate::lean_record::before(program_id, accounts, &t, portfolio)?;
     let before = held(portfolio, market.key, &m)?;
     let mut size = r.size;
     if let Some(o) = &order {
@@ -547,6 +553,7 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         trade_through_vault(accounts, trailing, abump, &t, size, dial, reduces)?;
     }
     let traded = held(portfolio, market.key, &lean_market(market)?)? - before;
+    crate::lean_record::after(program_id, accounts, &t, portfolio, traded, b.mark_price, 0)?;
     msg!("fill {} {} {}", { r.id }, traded, { b.mark_price });
     book_remove(book_ai, &mut b, r.id)?;
     store_book(book_ai, &b)?;
