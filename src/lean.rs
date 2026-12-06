@@ -319,6 +319,16 @@ impl MarketView {
         let step = self.max_step(slot);
         if target > self.mark { self.mark.saturating_add(step).min(target) } else { self.mark.saturating_sub(step).max(target) }
     }
+    /// What a push to `price` at `slot` leaves of the engine's step clamp for funding (the engine
+    /// requires move + funding <= the step, unrounded; 0 on an empty market, which takes none).
+    pub fn room(&self, slot: u64, price: u64) -> u64 {
+        if self.snaps() {
+            return 0;
+        }
+        let bps = if slot == self.last_oracle_slot + 1 && self.max_move_bps > 1 { self.max_move_bps / 2 } else { self.max_move_bps };
+        let allowed = (self.mark as u128 * bps as u128 / BPS_DEN as u128) as u64;
+        allowed.saturating_sub(self.mark.abs_diff(price))
+    }
     /// With no open interest the engine sets any price at once; otherwise it is clamped.
     pub fn snaps(&self) -> bool {
         self.oi_long == 0 && self.oi_short == 0
@@ -539,12 +549,18 @@ pub fn create_market(dex: &Pubkey, market: &Pubkey, mint: &Pubkey, oracle_auth: 
     ix(vec![w(dex), w(market), r(mint), r(oracle_auth), s(creator)], d)
 }
 
-/// `UpdateOracle`: one step per slot, clamped (see `MarketView::max_step`). Funding stays 0 (our
-/// markets are created with funding off).
+/// `UpdateOracle`: one step per slot, clamped (see `MarketView::max_step`), with no funding.
 pub fn update_oracle(market: &Pubkey, oracle_auth: &Pubkey, price: u64) -> Instruction {
+    update_oracle_funded(market, oracle_auth, price, 0, 0)
+}
+/// `UpdateOracle` with funding from the oracle authority (our markets have built-in funding off,
+/// so the engine takes it from the push): `sign` 0 = longs pay, `amount` in e6 of price per unit;
+/// price move + amount must fit the step (see `MarketView::room`), and it must be 0 on an empty
+/// market.
+pub fn update_oracle_funded(market: &Pubkey, oracle_auth: &Pubkey, price: u64, sign: u8, amount: u64) -> Instruction {
     let mut d = with_u64(op::UPDATE_ORACLE, price);
-    d.push(0);
-    d.extend_from_slice(&0u64.to_le_bytes());
+    d.push(sign);
+    d.extend_from_slice(&amount.to_le_bytes());
     ix(vec![w(market), s(oracle_auth)], d)
 }
 

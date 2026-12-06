@@ -802,3 +802,63 @@ fn track_record_on_a_lean_account() {
     assert_eq!(pnl3, pnl, "a withdrawal is not a loss");
     assert_eq!(v.e.token_balance(&to), 60 * S);
 }
+
+/// Equity of a lean portfolio holding (at most) the vault's market.
+fn equity_of(v: &V, pfl: &Address) -> i128 {
+    let m = v.e.market(&v.market);
+    lean::equity(&v.e.portfolio(pfl), &[(v.market, m)]).unwrap()
+}
+
+#[test]
+fn the_crowded_side_pays_a_holding_fee_as_funding() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    // A long the vault takes the other side of (30% of its 200-unit limit; the first 10% is
+    // free): the vault short, traders net long.
+    trade(&mut v, &t, 60 * S as i128, 100 * S, &exec);
+    let held = position(&v, &t.portfolio);
+    assert!(held > 0);
+    let (e0, l0, k0) = (equity_of(&v, &t.portfolio), equity_of(&v, &v.lp), v.e.market(&v.market).k_long);
+
+    // An hour at the same price: the router does not push an unchanged price, so the keeper's
+    // heartbeat does, and funds all the time since the last push (the vault's use of its limit
+    // sets the rate).
+    let s0 = v.e.slot() + 9_000;
+    v.e.set_slot(s0);
+    heartbeat(&mut v, 100 * S).expect("heartbeat (price unchanged)");
+    let m = v.e.market(&v.market);
+    assert_eq!(m.mark, 100 * S, "the price did not move");
+    assert!(m.k_long < k0, "longs paid: K long fell");
+    let (e1, l1) = (equity_of(&v, &t.portfolio), equity_of(&v, &v.lp));
+    let paid = e0 - e1;
+    let max = held * 100 / 10_000; // at most 0.01% of the position's value an hour (e6)
+    println!("long {held}: paid {paid} (cap {max}); vault +{}", l1 - l0);
+    assert!(paid > 0 && paid <= max + 1, "a holding fee, at most the cap: {paid}");
+    // At `used` of the 200-unit limit: (used - 10%) / 90% of the top rate (0.01% an hour), for
+    // an hour on what is held at $100 (the vault's fill cap may have cut the trade).
+    let used = held * 10_000 / (200 * S as i128);
+    assert!(used > 1_000, "past the free 10%: {used}");
+    let expect = held * 100 * (used - 1_000) / 9_000 / 10_000;
+    assert!((paid - expect).abs() <= expect / 100 + 2, "{paid} vs {expect}");
+    assert!((l1 - l0 - paid).abs() <= 2, "what the long paid, the vault (short) received");
+
+    // A flat market takes no funding (the engine requires 0 there): close, then time passes.
+    trade(&mut v, &t, -held, 100 * S, &exec);
+    let s1 = v.e.slot() + 9_000;
+    v.e.set_slot(s1);
+    heartbeat(&mut v, 100 * S).expect("heartbeat on a flat market");
+}
+
+const V_HEARTBEAT: u8 = 52;
+/// The vault's heartbeat: the reporters' median at `price`, pushed (with funding due).
+fn heartbeat(v: &mut V, price: u64) -> Result<u64, String> {
+    v.report(price);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![r(&v.vault), w(&v.market), r(&v.oracle), r(&v.report), r(&lean::LEAN_PROGRAM_ID)],
+        data: vec![V_HEARTBEAT],
+    };
+    v.e.send(&[ix], &[])
+}

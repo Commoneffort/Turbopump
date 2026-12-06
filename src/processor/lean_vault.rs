@@ -354,9 +354,20 @@ fn active_lean(program_id: &Pubkey, vault_ai: &AccountInfo, market: &AccountInfo
     Ok((v, x))
 }
 
-fn push<'a>(vault_key: &Pubkey, x: &state::LeanExt, market: &AccountInfo<'a>, oracle: &AccountInfo<'a>, engine: &AccountInfo<'a>, price: u64) -> ProgramResult {
+/// Pushes `price` with the holding fee due since the last push as funding (`math::lean_funding`:
+/// the crowded side pays, at the v16 carry rate for the vault's use of its position limit).
+fn push<'a>(vault_key: &Pubkey, v: &VaultState, x: &state::LeanExt, market: &AccountInfo<'a>, oracle: &AccountInfo<'a>, engine: &AccountInfo<'a>, price: u64) -> ProgramResult {
+    let m = lean::market_view(&market.try_borrow_data()?)?;
+    let slot = Clock::get()?.slot;
+    let limit = math::nav_cap(v.last_nav, v.position_nav_bps, m.mark);
+    let (sign, amount) = math::lean_funding(v.inventory, limit, m.mark, slot.saturating_sub(m.last_oracle_slot), m.room(slot, price));
+    if amount > 0 {
+        msg!("funding {} {} (vault {} of limit {})", if sign == 0 { "longs pay" } else { "shorts pay" }, amount, { v.inventory }, limit);
+    } else if v.inventory != 0 {
+        msg!("no funding: vault {} of limit {}, room {}", { v.inventory }, limit, m.room(slot, price));
+    }
     invoke_signed(
-        &lean::update_oracle(market.key, oracle.key, price),
+        &lean::update_oracle_funded(market.key, oracle.key, price, sign, amount),
         &[market.clone(), oracle.clone(), engine.clone()],
         &[&[SEED_LEAN_ORACLE, vault_key.as_ref(), &[x.oracle_bump]]],
     )
@@ -377,9 +388,9 @@ pub fn lean_push_mark(program_id: &Pubkey, accounts: &[AccountInfo], price: u64)
     router_signed(router)?;
     writable(market)?;
     engine_is(engine)?;
-    let (_, x) = active_lean(program_id, vault_ai, market)?;
+    let (v, x) = active_lean(program_id, vault_ai, market)?;
     key_is(oracle, &oracle_address(program_id, vault_ai.key).0)?;
-    push(vault_ai.key, &x, market, oracle, engine, price)
+    push(vault_ai.key, &v, &x, market, oracle, engine, price)
 }
 
 /// LeanHeartbeat: anyone keeps a quiet market's price alive with the router's current median (one
@@ -404,7 +415,7 @@ pub fn lean_heartbeat(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
     }
     let price = current_median(report, &v.oracle_feeds[0], now)?;
     // One step toward it (the engine refuses a larger move; the next heartbeat goes on).
-    push(vault_ai.key, &x, market, oracle, engine, m.next_step(now, price))
+    push(vault_ai.key, &v, &x, market, oracle, engine, m.next_step(now, price))
 }
 
 /// LeanTrade: the router fills a trader against the vault at the market's mark plus the vault's
@@ -484,7 +495,10 @@ pub fn lean_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
         }
     }
     let buys = size > 0;
-    let exec = math::quote_price(m.mark, buys, v.spread_bps)?;
+    // The side fee: a fill that makes the vault's position bigger pays `SIDE_FEE_BPS` more spread
+    // (as v16's router ledger charged it on the growing part; the vault keeps it in the price).
+    let grows_now = after.unsigned_abs() > before.unsigned_abs();
+    let exec = math::quote_price(m.mark, buys, v.spread_bps.saturating_add(if grows_now { math::SIDE_FEE_BPS } else { 0 }))?;
     let (buyer, buyer_owner, seller, seller_owner) =
         if buys { (trader.key, trader_owner.key, lp.key, lp_owner.key) } else { (lp.key, lp_owner.key, trader.key, trader_owner.key) };
     let others: Vec<Pubkey> = accounts[9..].iter().map(|a| *a.key).collect();

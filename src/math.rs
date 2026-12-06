@@ -114,6 +114,39 @@ pub fn fill_caps(nav: u64, position_bps: u16, fill_bps: u16, price_e6: u64, inve
 
 /// A size cap (in position units) worth `bps` of `nav` in notional at `price_e6`:
 /// `nav * bps / 10_000` collateral atoms, divided by atoms per unit. Rounded down.
+/// The lean holding fee (2026-12-06): the router's v16 `carry` rate, paid as the engine's funding
+/// (a K shift: the crowded side pays the other, chiefly the vault). The rate at the vault's whole
+/// position limit: 0.01% of the position's value an hour (e12 per second).
+pub const HOLD_MAX_E12: u128 = 27_778;
+/// Below this share (bps) of the vault's limit, nobody pays.
+pub const HOLD_FREE_BPS: u128 = 1_000;
+/// Extra spread (bps) on the part of a trade that makes the vault's position bigger.
+pub const SIDE_FEE_BPS: u16 = 5;
+/// Slot length assumed for funding time (ms): X1 and Solana target 400.
+pub const FUNDING_SLOT_MS: u128 = 400;
+/// Longest stretch funded in one push (s): a market quiet longer pays only this much.
+pub const FUNDING_MAX_SECS: u128 = 3_600;
+
+/// Funding for one push of a lean market: `(sign, amount)` in the engine's terms (sign 0: longs
+/// pay; amount: e6 of price per unit of position). `inventory`: the vault's position (+ long);
+/// `limit`: its position limit (units); `slots`: since the market's last push; `room`: what the
+/// engine's step clamp leaves after this push's price move (funding beyond it is dropped).
+pub fn lean_funding(inventory: i128, limit: u128, price_e6: u64, slots: u64, room: u64) -> (u8, u64) {
+    if inventory == 0 || limit == 0 || room == 0 {
+        return (0, 0);
+    }
+    let used = (inventory.unsigned_abs().saturating_mul(BPS) / limit).min(BPS);
+    if used <= HOLD_FREE_BPS {
+        return (0, 0);
+    }
+    let rate = HOLD_MAX_E12 * (used - HOLD_FREE_BPS) / (BPS - HOLD_FREE_BPS);
+    let ms = (slots as u128 * FUNDING_SLOT_MS).min(FUNDING_MAX_SECS * 1_000);
+    // e6 price x e12-per-second rate x ms: / 1e12 (rate) / 1e3 (ms).
+    let amount = (price_e6 as u128).saturating_mul(rate).saturating_mul(ms) / 1_000_000_000_000_000;
+    // The vault short: traders are net long, and longs pay (sign 0).
+    (if inventory < 0 { 0 } else { 1 }, amount.min(room as u128) as u64)
+}
+
 pub fn nav_cap(nav: u64, bps: u16, price_e6: u64) -> u128 {
     if price_e6 == 0 {
         return 0;
