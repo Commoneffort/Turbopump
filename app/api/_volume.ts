@@ -4,11 +4,14 @@
 import { PublicKey } from "@solana/web3.js";
 import { ROUTER } from "./_config.js";
 import { b58, openVaults, rpc, transactions } from "./_execution.js";
+import { leanVolume24h } from "./_lean.js";
 
 export type Volume = {
   network: string; at: number;
   /** By symbol: dollars traded (both sides counted once), fills that traded, and the hours covered (less than 24 for a market younger than a day). */
   markets: Record<string, { volume: number; trades: number; hours: number }>;
+  /** The lean v2 markets (X1 only), by symbol, counted the same way. */
+  lean?: Record<string, { volume: number; trades: number; hours: number }>;
 };
 
 export async function volume24h(o: { rpc: string; market: string; network: string; x1: boolean }): Promise<Volume> {
@@ -45,5 +48,6 @@ export async function volume24h(o: { rpc: string; market: string; network: strin
     }
   }
   for (const m of Object.values(out)) m.volume = Math.round(m.volume * 100) / 100;
-  return { network: o.network, at: now, markets: out };
+  const lean = o.x1 ? await leanVolume24h(o.rpc).catch(() => undefined) : undefined;
+  return { network: o.network, at: now, markets: out, ...(lean ? { lean } : {}) };
 }

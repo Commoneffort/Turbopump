@@ -104,6 +104,8 @@ export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: stri
   const [snap, setSnap] = useState<Snap>();
   const [err, setErr] = useState<string>();
   const [poll, setPoll] = useState(0);
+  const [vol, setVol] = useState<Record<string, { volume: number; trades: number }>>();
+  useEffect(() => { fetch(`/api/volume?network=${C.NETWORK}`).then(r => r.json()).then(j => setVol(j.lean)).catch(() => {}); }, []);
   useEffect(() => { const t = setInterval(() => document.hidden || setPoll(p => p + 1), 2_000); return () => clearInterval(t); }, []);
   useEffect(() => {
     let live = true;
@@ -144,6 +146,7 @@ export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: stri
             <Stat label="Open interest" value={`${qty(m.oiLong)} long / ${qty(m.oiShort)} short`} />
             <Stat label="Margin" value={`${Number(m.imBps) / 100}% to open, ${Number(m.mmBps) / 100}% to keep`} />
             <Stat label="Trade fee" value={`${Number(m.tradeFeeBps) / 100}%`} />
+            {vol?.[entry.symbol] && <Stat label="24h volume" value={`$${fmt(vol[entry.symbol].volume, 0)}`} sub={`${vol[entry.symbol].trades} trades`} />}
           </div>
         </section>
         {!me ? (

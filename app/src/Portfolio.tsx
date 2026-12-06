@@ -10,6 +10,7 @@ import * as S from "./social";
 import { heldEverywhere, realizedAll, Held } from "./Desk";
 import { Gauge, PnlChart, Ring, openTrader, positionsOf, useMarket } from "./TraderIntel";
 import { Lean, useBoard } from "./Traders";
+import LeanSummary from "./LeanSummary";
 import { Card, fmt, num, priceDp, useAccounts, useCards, useDeepFills, useFillsBySub, useVault, useWalletFills } from "./shared";
 
 const money = (x: number, dp?: number) => {
@@ -59,7 +60,8 @@ function Inner({ markets, tick, go }: { markets: Card[]; tick: number; go: (to: 
   if (!state.trader && !accounts.length) return (
     <main className="pf">
       <h1>Portfolio</h1>
-      <div className="card pf-empty"><p>This wallet has no trading account yet. Make your first trade and your portfolio fills in here.</p><button className="btn primary" onClick={() => go("/")}>Trade</button></div>
+      {publicKey && <LeanSummary me={publicKey} tick={tick} go={go} />}
+      <div className="card pf-empty"><p>This wallet has no trading account on the v16 engine yet. Make your first trade and your portfolio fills in here.</p><button className="btn primary" onClick={() => go("/")}>Trade</button></div>
     </main>
   );
 
@@ -125,6 +127,8 @@ function Inner({ markets, tick, go }: { markets: Card[]; tick: number; go: (to: 
           <div className="health-bar"><i className={used > 75 ? "bad" : ""} style={{ width: `${used}%` }} /></div>
         </div>
       </section>
+
+      {publicKey && <LeanSummary me={publicKey} tick={tick} go={go} />}
 
       <div className="pf-row pf-row-a">
         <section className="card pf-card">
