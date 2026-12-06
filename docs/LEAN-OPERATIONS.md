@@ -78,8 +78,23 @@ The page is a convenience. `app/src/lean.ts` builds every instruction above from
 with no server involved; the Rust builders are in `src/lean.rs` (engine) and the tests in
 `lean-tests/tests/` show each flow end to end against the real engine binary.
 
+## On lean since 2026-12-06
+
+- **Standing orders**: stop, take-profit, trailing stop, limit, grid, TWAP (`PlaceOrder` /
+  `CancelOrder` / `TriggerOrder`). Cross, ratio and liquidation orders read v16 data and are
+  refused on lean. The keeper triggers them and keeps the book's mark fresh (every 15 s while
+  orders or shields wait, 60 s with open positions). Live drill: `scripts/lean-drill-orders.ts`.
+- **Copy trading**: leader and follower main accounts on the same dex (`SetCopy` / `TriggerCopy`).
+- **Liquidation shield**: steps of the wallet's own approved USDC into its account near the
+  maintenance floor (`SetShield` / `TriggerShield`).
+- **Track records** (`OpenStats` / `RefreshRecord`): profit counts trading only. The router keeps a
+  snapshot (`["lean_snap", dex, wallet]`) of equity and each leg's basis and K at the last
+  action; money that arrived outside trading (an engine deposit, a shield step) is booked as
+  deposited. Once a wallet has a record, every `LeanFill` and `LeanWithdraw` of it must name the
+  record and snapshot (`L.recordAccounts`) or it is refused; the keeper does this. Live drill:
+  `scripts/lean-drill-record.ts`.
+
 ## Not yet on lean
 
-Standing orders, copy trading, shield, the carry/fee ledger, track records, maker quotes,
-sponsored gas and isolated sub-accounts still run on v16 only. Forced close goes through
-`LeanLiquidate` instead of v16's `RequestClose`.
+The carry/fee ledger, maker quotes (instant lane), sponsored gas and isolated sub-accounts still
+run on v16 only. Forced close goes through `LeanLiquidate` instead of v16's `RequestClose`.
