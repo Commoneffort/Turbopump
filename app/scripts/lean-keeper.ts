@@ -34,6 +34,11 @@ const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
 const POLL_MS = Number(process.env.POLL_MS ?? 300);
 const LIQ_SCAN_MS = Number(process.env.LIQ_SCAN_MS ?? 10_000);
 const GRACE_SLOTS = 250n;
+const SLOT_SECS = 0.4;
+const ORDER_MARK_SECS = Number(process.env.ORDER_MARK_SECS ?? 15);
+const HELD_MARK_SECS = Number(process.env.HELD_MARK_SECS ?? 60);
+/** Vaults with standing orders or shields waiting (from the last scans): their mark is kept fresh. */
+const watched = new Set<string>();
 const HARVEST_MIN = 1_000_000n; // 1 USDC of accrued rewards
 const TOPUP_BELOW_BPS = 4_000n;
 const dex = new PublicKey(cfg.dex);
@@ -122,6 +127,16 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
     }
   }
 
+  // 1b. The mark: standing orders and shields are judged at the book's mark, and the lean market
+  // follows it, so with nothing queued it is refreshed (median aggregated + advance, one
+  // transaction): every ORDER_MARK_SECS on a vault with orders or shields waiting, every
+  // HELD_MARK_SECS on a market with positions (as the v16 executor does).
+  if (!book.entries.length) {
+    const age = Number(slot - BigInt(book.markPublish)) * SLOT_SECS;
+    const due = watched.has(k.vault.toBase58()) ? ORDER_MARK_SECS : m.oiLong + m.oiShort > 0n ? HELD_MARK_SECS : Infinity;
+    if (age > due) await send(`refresh mark ${k.feedHex.slice(0, 6)} (${Math.round(age)} s old)`, [C.aggregatePrice(payer.publicKey, k.feedHex), L.advance(k)]);
+  }
+
   // 2. The epoch.
   const over = slot >= v.epochStart + v.epochLen;
   if (over && (v.pendingDeposit > 0n || v.pendingWithdraw > 0n)) {
@@ -165,6 +180,7 @@ async function scanOrders() {
   for (const k of keys) {
     const accts = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
       { memcmp: { offset: 0, bytes: bs58(L.ORDER_MAGIC) } }, { memcmp: { offset: 8, bytes: k.vault.toBase58() } }] });
+    if (accts.length) watched.add(k.vault.toBase58()); else watched.delete(k.vault.toBase58());
     for (const a of accts) {
       const o = L.decodeOrder(a.account.data);
       if (o.queuedId !== 0n) continue;
@@ -207,6 +223,8 @@ async function scanShields() {
   for (const a of shields) {
     const sh = L.decodeShield(a.account.data);
     if (sh.used >= sh.maxTotal) continue;
+    // A shield watches every market its account holds: their marks are kept fresh.
+    for (const kk of keys) watched.add(kk.vault.toBase58());
     const [pa] = await read([L.traderPortfolio(dex, sh.wallet)]);
     if (!pa) continue;
     const legs = L.decodePortfolio(pa.data).legs.map(l => l.market);
