@@ -1,0 +1,309 @@
+// The lean desk (#/lean, X1 testnet): trading on the lean v2 engine through the router, with
+// everything ported to it so far: account, money in/out, buy/sell (delayed price, filled by the
+// public keeper), standing orders, liquidation shield, copy trading and the track record.
+// It reads the chain directly (the lean accounts are not in /api/state's copy).
+import { useEffect, useMemo, useState } from "react";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { createApproveInstruction, createRevokeInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import * as C from "./chain";
+import * as L from "./lean";
+import Chart from "./Chart";
+import { Send, Stat, fmt, short } from "./shared";
+import LEAN_X1 from "../../deploy/x1-testnet.lean.json";
+
+const CFG = LEAN_X1 as { mint: string; dex: string; vaults: { symbol: string; feed: string; market: string; vault: string }[] };
+const DEX = new PublicKey(CFG.dex);
+const MINT = new PublicKey(CFG.mint);
+const ORDER_SLOTS = 8;
+const E6 = 1e6;
+const usd6 = (x: bigint, dp = 2) => `${x < 0n ? "-" : ""}$${fmt(Math.abs(Number(x)) / E6, dp)}`;
+const qty = (x: bigint) => fmt(Number(x) / E6, 4).replace(/\.?0+$/, "") || "0";
+const toE6 = (s: string) => BigInt(Math.round(Number(s || 0) * E6));
+const ORDER_NAMES = ["Stop", "Take-profit", "Trailing stop", "Limit", "TWAP", "Grid"];
+
+type Snap = {
+  market: L.LeanMarket;
+  markets: Map<string, L.LeanMarket>;
+  portfolio?: L.LeanPortfolio;
+  hasTrader: boolean;
+  walletUsdc: bigint;
+  pending?: ReturnType<typeof L.decodeRequest>;
+  orders: ReturnType<typeof L.decodeOrder>[];
+  shield?: ReturnType<typeof L.decodeShield>;
+  copy?: ReturnType<typeof L.decodeCopy>;
+  stats?: ReturnType<typeof L.decodeStats>;
+  hasRecord: boolean;
+};
+
+async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Promise<Snap> {
+  const keys = [k.market];
+  if (me) {
+    keys.push(L.traderAddress(DEX, me), L.traderPortfolio(DEX, me), getAssociatedTokenAddressSync(MINT, me), L.requestAddress(k.vault, me, false),
+      L.shieldAddress(DEX, me), L.copyAddress(DEX, me), L.statsAddress(DEX, me), L.snapAddress(DEX, me));
+    for (let i = 0; i < ORDER_SLOTS; i++) keys.push(L.orderAddress(k.vault, me, i));
+  }
+  const a = await conn.getMultipleAccountsInfo(keys, "confirmed");
+  const market = L.decodeMarket(a[0]!.data);
+  const markets = new Map([[k.market.toBase58(), market]]);
+  if (!me) return { market, markets, hasTrader: false, walletUsdc: 0n, orders: [], hasRecord: false };
+  const portfolio = a[2] ? L.decodePortfolio(a[2].data) : undefined;
+  // Markets of other legs (one market on this desk today; read any others so equity is whole).
+  const extra = (portfolio?.legs ?? []).map(l => l.market).filter(m => !markets.has(m.toBase58()));
+  if (extra.length) (await conn.getMultipleAccountsInfo(extra, "confirmed")).forEach((x, i) => x && markets.set(extra[i].toBase58(), L.decodeMarket(x.data)));
+  const tok = a[3]?.data;
+  return {
+    market, markets, portfolio,
+    hasTrader: !!a[1],
+    walletUsdc: tok && tok.length >= 72 ? Buffer.from(tok).readBigUInt64LE(64) : 0n,
+    pending: a[4] ? L.decodeRequest(a[4].data) : undefined,
+    shield: a[5] ? L.decodeShield(a[5].data) : undefined,
+    copy: a[6] ? L.decodeCopy(a[6].data) : undefined,
+    stats: a[7] ? L.decodeStats(Buffer.from(a[7].data)) : undefined,
+    hasRecord: !!a[8],
+    orders: a.slice(9).flatMap(x => (x ? [L.decodeOrder(x.data)] : [])),
+  };
+}
+
+export default function LeanDesk({ send, busy, tick }: { send: Send; busy?: string; tick: number }) {
+  const { connection } = useConnection();
+  const { publicKey: me } = useWallet();
+  const entry = CFG.vaults[0];
+  const k = useMemo(() => L.leanVaultKeys(DEX, entry.feed, new PublicKey(entry.market)), [entry.feed, entry.market]);
+  const [snap, setSnap] = useState<Snap>();
+  const [err, setErr] = useState<string>();
+  const [poll, setPoll] = useState(0);
+  useEffect(() => { const t = setInterval(() => document.hidden || setPoll(p => p + 1), 2_000); return () => clearInterval(t); }, []);
+  useEffect(() => {
+    let live = true;
+    readAll(connection, k, me ?? undefined).then(s => { if (live) { setSnap(s); setErr(undefined); } }).catch(e => live && setErr(String(e?.message ?? e)));
+    return () => { live = false; };
+  }, [connection, k, me?.toBase58(), tick, poll]);
+
+  if (!C.X1) return <div className="desk-msg">The lean engine runs on X1 testnet only for now: switch the network at the top right.</div>;
+  if (!snap) return <div className="desk-msg">{err ? `Could not read the lean market: ${err}` : "Loading the lean market…"}</div>;
+
+  const m = snap.market;
+  const mark = Number(m.mark) / E6;
+  const leg = snap.portfolio?.legs.find(l => l.market.equals(k.market));
+  const size = leg ? L.legSize(leg, m) : 0n;
+  const eq = snap.portfolio ? L.equity(snap.portfolio, snap.markets) : 0n;
+  const mm = snap.portfolio ? L.maintenance(snap.portfolio, snap.markets) : 0n;
+  const open = leg ? L.legPnl(leg, m) : 0n;
+  const legMarkets = snap.portfolio?.legs.map(l => l.market) ?? [];
+  const record = snap.hasRecord && me ? L.recordAccounts(DEX, me) : [];
+
+  return (
+    <main className="page wide lean-desk">
+      <h1>{entry.symbol} perpetual <span className="muted small">lean v2 engine · X1 testnet</span></h1>
+      <p className="muted small">
+        Orders here settle on the lean v2 engine. A trade is filled at the reporters' median a moment after you ask (no one can trade ahead of you), by the
+        public keeper — anyone may run one (<code>scripts/lean-keeper.ts</code>). Each request carries a refundable deposit in XNT (0.1% of its size, at most 5).
+      </p>
+      <div className="lean-grid">
+        <section className="card lean-chart">
+          <Chart symbol={entry.symbol} price={mark} lines={[
+            ...snap.orders.map(o => ({ price: Number(o.trigger) / E6, title: ORDER_NAMES[o.kind] ?? "order", color: "#8a8f98" })).filter(l => l.price > 0 && snap.orders.length < 6),
+          ]} />
+          <div className="lean-stats">
+            <Stat label="Mark" value={`$${fmt(mark, 2)}`} />
+            <Stat label="Open interest" value={`${qty(m.oiLong)} long / ${qty(m.oiShort)} short`} />
+            <Stat label="Margin" value={`${Number(m.imBps) / 100}% to open, ${Number(m.mmBps) / 100}% to keep`} />
+            <Stat label="Trade fee" value={`${Number(m.tradeFeeBps) / 100}%`} />
+          </div>
+        </section>
+        {!me ? (
+          <section className="card"><p>Connect a wallet to trade.</p><div className="connect"><WalletMultiButton /></div></section>
+        ) : !snap.hasTrader ? (
+          <section className="card">
+            <h2>Open a lean trading account</h2>
+            <p className="muted small">One account per wallet on this engine, shared by all its markets (cross margin). Rent is about 0.01 XNT.</p>
+            <button className="btn primary" disabled={!!busy} onClick={() => send("Open lean account", [L.openAccount(me, DEX)])}>Open account</button>
+          </section>
+        ) : (
+          <div className="lean-side">
+            <Account me={me} snap={snap} eq={eq} mm={mm} legMarkets={legMarkets} record={record} send={send} busy={busy} />
+            <Ticket me={me} k={k} snap={snap} size={size} open={open} legMarkets={legMarkets} send={send} busy={busy} />
+          </div>
+        )}
+      </div>
+      {me && snap.hasTrader && (
+        <div className="lean-grid lower">
+          <Orders me={me} k={k} snap={snap} size={size} send={send} busy={busy} />
+          <Shield me={me} snap={snap} send={send} busy={busy} />
+          <Copy me={me} snap={snap} send={send} busy={busy} />
+          <Record me={me} snap={snap} legMarkets={legMarkets} send={send} busy={busy} />
+        </div>
+      )}
+    </main>
+  );
+}
+
+type P = { me: PublicKey; snap: Snap; send: Send; busy?: string };
+
+function Account({ me, snap, eq, mm, legMarkets, record, send, busy }: P & { eq: bigint; mm: bigint; legMarkets: PublicKey[]; record: PublicKey[] }) {
+  const [amt, setAmt] = useState("");
+  const ata = getAssociatedTokenAddressSync(MINT, me);
+  const free = snap.portfolio?.capital ?? 0n;
+  const health = mm > 0n ? Number(eq) / Number(mm) : Infinity;
+  return (
+    <section className="card">
+      <h2>Account</h2>
+      <div className="lean-stats">
+        <Stat label="Equity" value={usd6(eq)} sub={mm > 0n ? `keep above ${usd6(mm)} (${health === Infinity ? "" : `${fmt(health, 1)}×`})` : "no position"} />
+        <Stat label="Free collateral" value={usd6(free)} />
+        <Stat label="Wallet USDC" value={usd6(snap.walletUsdc)} />
+      </div>
+      <div className="lean-row">
+        <input className="mono" inputMode="decimal" placeholder="USDC" value={amt} onChange={e => setAmt(e.target.value)} />
+        <button className="btn primary" disabled={!!busy || !(Number(amt) > 0)} onClick={() => send(`Deposit ${amt} USDC`, [L.engineDeposit(DEX, MINT, L.traderPortfolio(DEX, me), me, ata, toE6(amt))])}>Deposit</button>
+        <button className="btn" disabled={!!busy || !(Number(amt) > 0) || !!snap.pending} title={snap.pending ? "Wait for your request to fill" : ""}
+          onClick={() => send(`Withdraw ${amt} USDC`, [L.withdraw(me, DEX, MINT, ata, toE6(amt), legMarkets, record)])}>Withdraw</button>
+        <button className="btn quiet" disabled={!!busy || free === 0n} onClick={() => setAmt(String(Number(free) / E6))}>max</button>
+      </div>
+    </section>
+  );
+}
+
+function Ticket({ me, k, snap, size, open, legMarkets, send, busy }: P & { k: L.LeanVaultKeys; size: bigint; open: bigint; legMarkets: PublicKey[] }) {
+  const [amt, setAmt] = useState("0.001");
+  const others = legMarkets.filter(x => !x.equals(k.market));
+  const req = (s: bigint, reduce: boolean, label: string) => send(label, [L.request(me, k, s, reduce, others)]);
+  return (
+    <section className="card">
+      <h2>Trade</h2>
+      <div className="lean-stats">
+        <Stat label="Position" value={size === 0n ? "flat" : `${size > 0n ? "long" : "short"} ${qty(size < 0n ? -size : size)}`} sub={size === 0n ? undefined : `open PnL ${usd6(open)}`} />
+      </div>
+      {snap.pending ? (
+        <p className="small">Waiting for the keeper: {snap.pending.size > 0n ? "buy" : "sell"} {qty(snap.pending.size < 0n ? -snap.pending.size : snap.pending.size)}
+          {snap.pending.kind === 2 ? " (a standing order)" : snap.pending.kind === 3 ? " (copy)" : ""}… usually a few seconds.</p>
+      ) : (
+        <>
+          <div className="lean-row">
+            <input className="mono" inputMode="decimal" value={amt} onChange={e => setAmt(e.target.value)} aria-label="Size" />
+            <button className="btn primary up" disabled={!!busy || !(Number(amt) > 0)} onClick={() => req(toE6(amt), false, `Buy ${amt}`)}>Buy</button>
+            <button className="btn primary down" disabled={!!busy || !(Number(amt) > 0)} onClick={() => req(-toE6(amt), false, `Sell ${amt}`)}>Sell</button>
+          </div>
+          {size !== 0n && <button className="btn" disabled={!!busy} onClick={() => req(-size, true, "Close position")}>Close position</button>}
+        </>
+      )}
+    </section>
+  );
+}
+
+function Orders({ me, k, snap, size, send, busy }: P & { k: L.LeanVaultKeys; size: bigint }) {
+  const [kind, setKind] = useState(L.ORDER_STOP);
+  const [price, setPrice] = useState("");
+  const [amt, setAmt] = useState("");
+  const free = [...Array(ORDER_SLOTS).keys()].find(i => !snap.orders.some(o => o.index === i));
+  const closing = kind === L.ORDER_STOP || kind === L.ORDER_TAKE;
+  const place = () => {
+    if (free === undefined) return;
+    const s = closing ? 0n : toE6(amt);
+    send(`${ORDER_NAMES[kind]} at $${price}`, [L.placeOrder(me, k, free, kind, s, toE6(price), { reduceOnly: closing })]);
+  };
+  return (
+    <section className="card">
+      <h2>Standing orders</h2>
+      <p className="muted small">Stops and take-profits close the whole position when the mark crosses the price; a limit order buys (size +) or sells (size −) at that price or better.</p>
+      <div className="lean-row">
+        <select value={kind} onChange={e => setKind(Number(e.target.value))}>
+          <option value={L.ORDER_STOP}>Stop</option><option value={L.ORDER_TAKE}>Take-profit</option><option value={L.ORDER_LIMIT}>Limit</option>
+        </select>
+        <input className="mono" inputMode="decimal" placeholder="price" value={price} onChange={e => setPrice(e.target.value)} />
+        {!closing && <input className="mono" inputMode="decimal" placeholder="size (+ buy, − sell)" value={amt} onChange={e => setAmt(e.target.value)} />}
+        <button className="btn primary" disabled={!!busy || !(Number(price) > 0) || free === undefined || (closing ? size === 0n : !Number(amt))} onClick={place}>Place</button>
+      </div>
+      {snap.orders.length > 0 && (
+        <table className="tbl"><tbody>
+          {snap.orders.map(o => (
+            <tr key={o.index}>
+              <td>{ORDER_NAMES[o.kind] ?? `kind ${o.kind}`}</td>
+              <td className="r mono">{usd6(o.trigger)}</td>
+              <td className="r mono">{o.size === 0n ? "whole position" : qty(o.size)}</td>
+              <td className="muted small">{o.queuedId ? "triggered" : "waiting"}</td>
+              <td className="r"><button className="btn quiet" disabled={!!busy || !!o.queuedId} onClick={() => send("Cancel order", [L.cancelOrder(me, L.orderAddress(k.vault, me, o.index))])}>cancel</button></td>
+            </tr>
+          ))}
+        </tbody></table>
+      )}
+    </section>
+  );
+}
+
+function Shield({ me, snap, send, busy }: P) {
+  const [step, setStep] = useState("10");
+  const [max, setMax] = useState("50");
+  const ata = getAssociatedTokenAddressSync(MINT, me);
+  const sh = snap.shield;
+  return (
+    <section className="card">
+      <h2>Liquidation shield</h2>
+      <p className="muted small">When your account nears liquidation, the keeper moves steps of your own wallet USDC into it — only into your account, never more than the total you allow.</p>
+      {sh ? (
+        <>
+          <p className="small">On: steps of {usd6(sh.step)}, at most {usd6(sh.maxTotal)}, used {usd6(sh.used)}, acts within {sh.triggerBps / 100}% of the maintenance floor.</p>
+          <button className="btn" disabled={!!busy} onClick={() => send("Remove shield", [L.removeShield(me, DEX), createRevokeInstruction(ata, me)])}>Remove</button>
+        </>
+      ) : (
+        <div className="lean-row">
+          <input className="mono" inputMode="decimal" placeholder="step USDC" value={step} onChange={e => setStep(e.target.value)} />
+          <input className="mono" inputMode="decimal" placeholder="total USDC" value={max} onChange={e => setMax(e.target.value)} />
+          <button className="btn primary" disabled={!!busy || !(Number(step) > 0) || !(Number(max) >= Number(step))}
+            onClick={() => send("Set shield", [createApproveInstruction(ata, L.shieldAddress(DEX, me), me, toE6(max)), L.setShield(me, DEX, toE6(step), toE6(max), 2_000)])}>Turn on</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Copy({ me, snap, send, busy }: P) {
+  const [leader, setLeader] = useState("");
+  const [ratio, setRatio] = useState("100");
+  const valid = (() => { try { return !new PublicKey(leader).equals(me); } catch { return false; } })();
+  return (
+    <section className="card">
+      <h2>Copy a trader</h2>
+      {snap.copy ? (
+        <>
+          <p className="small">Copying <span className="mono">{short(snap.copy.leader)}</span> at {snap.copy.ratioBps / 100}% of its leverage.</p>
+          <button className="btn" disabled={!!busy} onClick={() => send("Stop copying", [L.stopCopy(me, DEX)])}>Stop</button>
+        </>
+      ) : (
+        <>
+          <p className="muted small">Your account follows the leader's leverage on this engine. Starting costs 10 {C.COIN} burned + 10 to the leader.</p>
+          <div className="lean-row">
+            <input className="mono" placeholder="leader wallet" value={leader} onChange={e => setLeader(e.target.value.trim())} />
+            <input className="mono" inputMode="numeric" placeholder="%" value={ratio} onChange={e => setRatio(e.target.value)} style={{ width: "5em" }} />
+            <button className="btn primary" disabled={!!busy || !valid || !(Number(ratio) > 0)}
+              onClick={() => send("Copy trader", [L.setCopy(me, DEX, new PublicKey(leader), Math.round(Number(ratio) * 100))])}>Copy</button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Record({ me, snap, legMarkets, send, busy }: P & { legMarkets: PublicKey[] }) {
+  const s = snap.stats;
+  return (
+    <section className="card">
+      <h2>Track record</h2>
+      {s ? (
+        <div className="lean-stats">
+          <Stat label="Profit" value={usd6(s.pnl)} sub={`since ${new Date(s.startTime * 1000).toLocaleDateString()}`} />
+          <Stat label="Trades" value={String(s.trades)} sub={`${s.daysUp} days up, ${s.daysDown} down`} />
+          <Stat label="Worst drop" value={usd6(s.maxDrawdown)} />
+          <Stat label="Paid in / out" value={`${usd6(s.deposited, 0)} / ${usd6(s.withdrawn, 0)}`} />
+        </div>
+      ) : (
+        <>
+          <p className="muted small">A public record of your trading profit. Only trading counts: money you put in, by any route, is booked as a deposit.</p>
+          <button className="btn primary" disabled={!!busy || !!snap.pending} onClick={() => send("Open track record", [L.openStats(me, DEX, me, legMarkets)])}>Start my record</button>
+        </>
+      )}
+    </section>
+  );
+}

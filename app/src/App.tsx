@@ -15,6 +15,7 @@ import ExecutionPage from "./Execution";
 import PortfolioPage from "./Portfolio";
 import StrategiesPage from "./Strategies";
 import SpotDesk from "./Spot";
+import LeanDesk from "./LeanDesk";
 import { TraderPage, TradersPage } from "./Traders";
 import { TraderModalHost } from "./TraderIntel";
 import { Card, Faucet, Icon, Send, Stat, Toast, ago, explorer, fmt, px, short, units, usd, useCards } from "./shared";
@@ -201,6 +202,7 @@ export default function App() {
         <nav className="tabs">
           <a className={tab(desk && !spot)} href="#/">Trade</a>
           <a className={tab(spot)} href="#/spot">Spot</a>
+          {C.X1 && <a className={tab(page === "lean")} href="#/lean">Lean</a>}
           <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>
           <a className={tab(page === "portfolio")} href="#/portfolio">Portfolio</a>
           <a className={tab(page === "strategies")} href="#/strategies">Strategies</a>
@@ -230,7 +232,9 @@ export default function App() {
               Wallet" when installed), or the burner wallet; you need a little test XNT for fees ("Get test USDC" sends some). See <a href="#/health">Health</a> for live solvency.
             </p>
           )}
-          {page === "health" ? (
+          {page === "lean" ? (
+            <LeanDesk send={send} busy={busy} tick={tick} />
+          ) : page === "health" ? (
             <HealthPage tick={tick} />
           ) : page === "portfolio" ? (
             <PortfolioPage tick={tick} go={go} />
