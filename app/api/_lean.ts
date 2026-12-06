@@ -7,9 +7,9 @@ import { b58, rpc, transactions } from "./_execution.js";
 export const LEAN_X1 = {
   dex: "DGcgcdNvDP8KU21VKsHQbFuVp5dDmNN5oxBdVjs4rTY6",
   vaults: [
-    { symbol: "BTC", vault: "3VKjhbsgqKe2Y7Vv1EUrYvtMCZMf9ZCbWrbaUJ2g8PSo", market: "AcJKvGJBcyeEy5LQwUFNbo8PXDbkqhqeu8wgPGSvhghA" },
-    { symbol: "ETH", vault: "9q7i3tyqbGJHchMXmdSRhGBwf1Xgo34uUC6uzbEozxuF", market: "B5bsQW72XW7RdFdp4wphsXpWKrbF8RYrnC8q8jaE5jMv" },
-    { symbol: "SOL", vault: "H64AasmtXpmqytCM7HYPNJQcHxKDXHPrpkvUhC5Z7KXA", market: "2S1ifhjUMbBr6bckBGS9dmk9K8gtqwxDDyYBkwhTqK4D" },
+    { symbol: "BTC", vault: "3VKjhbsgqKe2Y7Vv1EUrYvtMCZMf9ZCbWrbaUJ2g8PSo", market: "AcJKvGJBcyeEy5LQwUFNbo8PXDbkqhqeu8wgPGSvhghA", feed: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43" },
+    { symbol: "ETH", vault: "9q7i3tyqbGJHchMXmdSRhGBwf1Xgo34uUC6uzbEozxuF", market: "B5bsQW72XW7RdFdp4wphsXpWKrbF8RYrnC8q8jaE5jMv", feed: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace" },
+    { symbol: "SOL", vault: "H64AasmtXpmqytCM7HYPNJQcHxKDXHPrpkvUhC5Z7KXA", market: "2S1ifhjUMbBr6bckBGS9dmk9K8gtqwxDDyYBkwhTqK4D", feed: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d" },
   ],
 };
 /** Router LeanFill (the vault is its 6th account: index 5). */

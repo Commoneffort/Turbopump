@@ -159,18 +159,25 @@ export const LEAN_MAX_DRIFT_BPS = () => env("MAKER_LEAN_MAX_DRIFT_BPS", 60);
 export type LeanQuoteOut = { lean: true; maker: string; wallet: string; portfolio: string; owner: string; market: string; trader: string; asset: number; size: string; price: string; expiry: string; id: string; signature: string; symbol: string; spreadBps: number };
 
 /** A quote on the lean `market` (one of `markets`) for the trading account `trader`. */
-export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { symbol: string; market: string }[], market: PublicKey, trader: PublicKey, size: bigint, life = QUOTE_SLOTS()): Promise<LeanQuoteOut> {
+export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { symbol: string; market: string; feed: string }[], market: PublicKey, trader: PublicKey, size: bigint, life = QUOTE_SLOTS()): Promise<LeanQuoteOut> {
   life = Math.max(3, Math.min(MAX_LIFE(), Math.round(life)));
   if (size === 0n) throw new Error("no size");
   const entry = markets.find(x => x.market === market.toBase58());
   if (!entry) throw new Error("not a lean market");
   const maker = makerAccount(kp.publicKey, market);
   const pf = leanMakerPortfolio(maker);
-  const [[ma, pa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf], "processed"), conn.getSlot("processed")]);
+  const report = PublicKey.findProgramAddressSync([Buffer.from("report"), Buffer.from(entry.feed, "hex")], new PublicKey(ROUTER))[0];
+  const [[ma, pa, ra], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, report], "processed"), conn.getSlot("processed")]);
   if (!ma || !pa) throw new Error("no maker on this lean market");
   const md = new Uint8Array(ma.data), pd = new Uint8Array(pa.data);
   const asset = Number(u64(md, 8)), mark = Number(u64(md, 80)) / 1e6;
-  const ref = await priceOf(entry.symbol);
+  // The exchanges' price; when that service fails, the reporters' median on chain (price at 40,
+  // posted slot at 72), if posted within the last 10 slots (the vault program's own rule).
+  const ref = await priceOf(entry.symbol).catch(e => {
+    const rd = ra ? new Uint8Array(ra.data) : undefined;
+    if (!rd || rd.length < 88 || slot - Number(u64(rd, 72)) > 10) throw e;
+    return Number(u64(rd, 40)) / 1e6;
+  });
   if (mark > 0 && Math.abs(ref - mark) / mark * 10_000 > LEAN_MAX_DRIFT_BPS()) throw new Error("the lean mark is too far from the exchanges' price for a quote");
   const notional = (Math.abs(Number(size)) / 1e6) * ref;
   if (notional > MAX_NOTIONAL()) throw new Error("too large for a quote");
