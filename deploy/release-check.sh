@@ -37,8 +37,8 @@ build() { # network features out
   rm -f "$log"
 }
 for net in devnet x1; do
-  # Solana devnet no longer takes new sBPF v0 uploads (2026-12-06): its builds are v2.
-  case $net in devnet) F=devnet; ARCH="--arch v2" ;; x1) F=devnet,x1; ARCH= ;; esac
+  # Solana devnet no longer takes new sBPF v0 uploads (2026-12-06): its builds are v3.
+  case $net in devnet) F=devnet; ARCH="--arch v3" ;; x1) F=devnet,x1; ARCH= ;; esac
   # A fresh build twice: the build cache is cleared for our two crates in between.
   build $net $F target/release-a-$net
   cargo clean -p percolator-vault >/dev/null 2>&1 || true

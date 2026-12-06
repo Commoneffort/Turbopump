@@ -35,14 +35,15 @@ if rustup toolchain list | grep -q '^1.97.1' && [ -f "${LEAN_SO:-../_spike_lean_
   (cd lean-tests && cargo +1.97.1 test "$@")
   # The router's lean paths on the Solana build too (Solana devnet runs it).
   (cd lean-tests && LEAN_ROUTER_BUILD=solana cargo +1.97.1 test --test router "$@")
-  # Solana devnet takes our programs only as sBPF v2 (deploy/upgrade-program.sh builds them so): the
-  # same lean tests on v2 builds of both programs (the main suite's LiteSVM 0.1 cannot load v2).
+  # Solana devnet takes our programs only as sBPF v3 (deploy/upgrade-program.sh builds them so): the
+  # same lean tests on v3 builds of both programs (the main suite's LiteSVM 0.1 cannot load v3).
   for d in deploy deploy-x1-test; do mkdir -p target/$d-v0 && cp target/$d/percolator_vault.so target/$d/percolator_router.so target/$d-v0/; done
-  SBF_ARCH=v2 sbf . "" target/deploy; SBF_ARCH=v2 sbf router "" target/deploy
-  SBF_ARCH=v2 sbf . "--features x1" target/deploy-x1-test; SBF_ARCH=v2 sbf router "--features x1" target/deploy-x1-test
+  SBF_ARCH=v3 sbf . "" target/deploy; SBF_ARCH=v3 sbf router "" target/deploy
+  SBF_ARCH=v3 sbf . "--features x1" target/deploy-x1-test; SBF_ARCH=v3 sbf router "--features x1" target/deploy-x1-test
   if ! (cd lean-tests && cargo +1.97.1 test "$@"); then failed=1; fi
+  if ! (cd lean-tests && LEAN_ROUTER_BUILD=solana cargo +1.97.1 test --test router "$@"); then failed=1; fi
   for d in deploy deploy-x1-test; do cp target/$d-v0/*.so target/$d/; done
-  [ -z "$failed" ] || { echo "lean tests failed on the sBPF v2 builds"; exit 1; }
+  [ -z "$failed" ] || { echo "lean tests failed on the sBPF v3 builds"; exit 1; }
 else
   echo "lean-tests skipped: needs toolchain 1.97.1 and the lean binary (LEAN_SO)"
 fi
