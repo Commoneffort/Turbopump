@@ -107,9 +107,13 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
   portfolio and request address (`["isolated", dex, wallet, sub]`).
 - **Trading page**: the Lean tab (`#/lean`, X1 only, `app/src/LeanDesk.tsx`).
 
-Engine behaviour to know: the vault's spread is taken from an account's *free* capital (equity
-less the margin locked per leg). An account at or below maintenance cannot close with a spread
-fill; it is liquidated (`LeanLiquidate`) instead.
+Engine behaviour to know: a side that pays a spread (the vault's price differs from the mark)
+must meet *initial* margin on whatever it still holds after that trade step. A full close leaves
+nothing, so it always passes, but when the vault holds less than a trader closes, the engine nets
+the fill as a reduce and then a hand-off, and the trader is checked in between. So the vault
+prices a trader's close that flips its position at the mark, without spread (`lean_trade`); any
+losing account can then always close itself, even below maintenance. A *partial* close by an
+account below initial margin on what it keeps is still refused (the engine's rule).
 
 ## Not yet on lean
 

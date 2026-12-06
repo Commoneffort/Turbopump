@@ -982,9 +982,7 @@ fn an_isolated_lean_account_keeps_its_own_position_and_money() {
     assert_eq!(position(&v, &main.portfolio), -(2 * S as i128), "the main account's own short");
     assert_eq!(position(&v, &iso.portfolio), 4 * S as i128);
 
-    // The isolated account's loss is its own: the price falls 5% (the long loses 20 of its 50;
-    // the engine takes the vault's spread from free capital, so a close needs a margin above
-    // maintenance: below it the account is liquidated instead).
+    // The isolated account's loss is its own: the price falls 5% (the long loses 20 of its 50).
     let (m0, i0) = (equity_of(&v, &main.portfolio), equity_of(&v, &iso.portfolio));
     walk_mark(&mut v, 95 * S);
     let (m1, i1) = (equity_of(&v, &main.portfolio), equity_of(&v, &iso.portfolio));
@@ -1007,4 +1005,24 @@ fn an_isolated_lean_account_keeps_its_own_position_and_money() {
     v.e.send(&[ix], &[&iso.wallet]).expect("withdraw the isolated account");
     assert_eq!(v.e.token_balance(&to), free);
     assert_eq!(position(&v, &main.portfolio), -(2 * S as i128), "the main account still short");
+}
+
+#[test]
+fn a_losing_account_can_always_close_even_when_the_vault_flips() {
+    // The wallet's main account short 2 and its isolated account long 4: the vault is short only
+    // 2, so the isolated account's close flips it (a reduce of 2, then a hand-off of 2).
+    for price in [95u64, 92, 91, 90] {
+        let (mut v, _, _, _) = setup();
+        let main = open_trader(&mut v, 200 * S);
+        let iso = open_isolated(&mut v, &main, 1, 50 * S);
+        let exec = Keypair::new();
+        v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+        trade(&mut v, &iso, 4 * S as i128, 100 * S, &exec);
+        trade(&mut v, &main, -(2 * S as i128), 100 * S, &exec);
+        walk_mark(&mut v, price * S);
+        // At $90 the account is below maintenance (9.2 vs 12.6): it can still close itself.
+        trade(&mut v, &iso, -(4 * S as i128), price * S, &exec);
+        assert_eq!(position(&v, &iso.portfolio), 0, "closed at {price}");
+        assert_eq!(position(&v, &main.portfolio), -(2 * S as i128));
+    }
 }

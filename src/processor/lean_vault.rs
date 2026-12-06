@@ -498,7 +498,19 @@ pub fn lean_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     // The side fee: a fill that makes the vault's position bigger pays `SIDE_FEE_BPS` more spread
     // (as v16's router ledger charged it on the growing part; the vault keeps it in the price).
     let grows_now = after.unsigned_abs() > before.unsigned_abs();
-    let exec = math::quote_price(m.mark, buys, v.spread_bps.saturating_add(if grows_now { math::SIDE_FEE_BPS } else { 0 }))?;
+    // A trader's close that flips the vault's position (the vault holds less than is closed) is
+    // priced at the mark, without spread. The engine nets it as a reduce of what the vault holds
+    // then a hand-off of the rest, and a side paying a spread must meet initial margin on what it
+    // still holds between the two: a losing account (even well above maintenance) would be
+    // refused its own full close. Without a spread the engine checks no margin on a close.
+    let trader_held = lean::portfolio_view(&trader.try_borrow_data()?)?.leg(market.key).map_or(0, |l| lean::leg_size(l, &m));
+    let trader_reduces = trader_held != 0 && (trader_held > 0) != buys && size.unsigned_abs() <= trader_held.unsigned_abs();
+    let flips = before != 0 && after != 0 && (before > 0) != (after > 0);
+    let exec = if trader_reduces && flips {
+        m.mark
+    } else {
+        math::quote_price(m.mark, buys, v.spread_bps.saturating_add(if grows_now { math::SIDE_FEE_BPS } else { 0 }))?
+    };
     let (buyer, buyer_owner, seller, seller_owner) =
         if buys { (trader.key, trader_owner.key, lp.key, lp_owner.key) } else { (lp.key, lp_owner.key, trader.key, trader_owner.key) };
     let others: Vec<Pubkey> = accounts[9..].iter().map(|a| *a.key).collect();
