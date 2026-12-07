@@ -4,7 +4,7 @@
 import { PublicKey } from "@solana/web3.js";
 import { ROUTER } from "./_config.js";
 import { b58, openVaults, rpc, transactions } from "./_execution.js";
-import { leanOf, leanVolume24h } from "./_lean.js";
+import { leanOf, leanVolume24h, makerWallet } from "./_lean.js";
 
 export type Volume = {
   network: string; at: number;
@@ -48,6 +48,6 @@ export async function volume24h(o: { rpc: string; market: string; network: strin
     }
   }
   for (const m of Object.values(out)) m.volume = Math.round(m.volume * 100) / 100;
-  const lean = await leanVolume24h(o.rpc, leanOf(o.network)).catch(() => undefined);
+  const lean = await leanVolume24h(o.rpc, leanOf(o.network), makerWallet(o.network)).catch(() => undefined);
   return { network: o.network, at: now, markets: out, ...(lean ? { lean } : {}) };
 }

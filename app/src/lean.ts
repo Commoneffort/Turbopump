@@ -400,8 +400,8 @@ export function leanMakerWithdraw(wallet: PublicKey, dex: PublicKey, mint: Publi
 export type LeanQuote = { maker: string; wallet: string; portfolio: string; owner: string; market: string; asset: number; size: string; price: string; expiry: string; id: string; signature: string };
 /** The Ed25519 check of the maker's signature, then LeanTakeQuote, for `actor` (the wallet or its
  *  trading key) on the account of `wallet` (main account). */
-export function takeQuote(actor: PublicKey, wallet: PublicKey, dex: PublicKey, q: LeanQuote, others: PublicKey[], record: PublicKey[] = []) {
-  const maker = new PublicKey(q.maker), market = new PublicKey(q.market), trader = traderAddress(dex, wallet);
+export function takeQuote(actor: PublicKey, wallet: PublicKey, dex: PublicKey, q: LeanQuote, others: PublicKey[], record: PublicKey[] = [], a: LeanAcct = mainAcct(dex, wallet)) {
+  const maker = new PublicKey(q.maker), market = new PublicKey(q.market), trader = a.trader;
   const size = BigInt(q.size), price = BigInt(q.price), expiry = BigInt(q.expiry), id = BigInt(q.id);
   const msg = Buffer.alloc(114);
   msg.write("TPQUOTE1", 0, "ascii");
@@ -424,7 +424,7 @@ export function takeQuote(actor: PublicKey, wallet: PublicKey, dex: PublicKey, q
   data.writeBigUInt64LE(id, 33);
   const session = actor.equals(wallet) ? [] : [w(sessionAddress(dex, wallet))];
   const take = new TransactionInstruction({ programId: ROUTER_PROGRAM, data,
-    keys: [s(actor), w(trader), w(traderPortfolio(dex, wallet)), w(dex), w(market), w(maker), w(new PublicKey(q.portfolio)), r(new PublicKey(q.owner)),
+    keys: [s(actor), w(trader), w(a.portfolio), w(dex), w(market), w(maker), w(new PublicKey(q.portfolio)), r(new PublicKey(q.owner)),
       r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM), r(INSTRUCTIONS_SYSVAR), ...others.map(w), ...record.map(w), ...session] });
   return [verify, take];
 }

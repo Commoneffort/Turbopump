@@ -53,12 +53,16 @@ async function state() {
 }
 const stats = async () => L.decodeStats((await read([rec[0]]))[0]!.data);
 async function trade(size: bigint, reduceOnly: boolean) {
+  if (size === 0n) throw new Error("nothing to trade (size 0)");
+  const before = (await state()).size;
   await send(`request ${Number(size) / 1e6} BTC`, [L.request(me, k, size, reduceOnly, [])]);
   const req = L.requestAddress(k.vault, me, false), start = Date.now();
   while ((await read([req]))[0]) {
     if (Date.now() - start > 120_000) throw new Error("not filled after 120 s");
     await new Promise(r => setTimeout(r, 400));
   }
+  // Gone without a fill: the keeper expired it (no new BTC price from the reporters in time).
+  if ((await state()).size === before) throw new Error(`request expired unfilled after ${((Date.now() - start) / 1000).toFixed(0)} s: no new BTC price in time`);
   log(`  filled by the keeper after ${((Date.now() - start) / 1000).toFixed(1)} s`);
 }
 

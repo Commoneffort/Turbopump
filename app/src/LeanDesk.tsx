@@ -18,10 +18,10 @@ import { T } from "./theme";
 import { Trade, useDayStats } from "./Chart";
 import { Cell, Charts } from "./Desk";
 import { CloseSlider } from "./PositionTools";
-import { PULSE, PULSE_BOARD_MS, Trades, Who, marketFills } from "./Pulse";
-import { marksFor, useBoard, useMe, useNotes, usePictures } from "./Traders";
+import { PULSE, PULSE_BOARD_MS, Trades, Who, Whale, marketFills } from "./Pulse";
+import { marksFor, nameOf, useBoard, useMe, useNotes, usePictures } from "./Traders";
 import { ColumnWidget, LiqLevel, LiqTable, LiquidationsView, Messages, TopTraders, VaultEvents, WidgetColumn, XFeed } from "./Widgets";
-import { Icon, Send, Stat, fmt, priceDp, short } from "./shared";
+import { Icon, Send, Stat, ago, fmt, priceDp, short } from "./shared";
 import { TradingKey, createTradingKey, forgetTradingKey, loadTradingKey } from "./tradingKey";
 import { LEAN, LEAN_ASSET_BASE, noteLeanMarket } from "./leanConfig";
 
@@ -221,6 +221,8 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
   const [err, setErr] = useState<string>();
   const [poll, setPoll] = useState(0);
   const [panel, setPanel] = useState<"trade" | "earn">("trade");
+  // A stop the size calculator asked for with a queued trade: set once the trade fills.
+  const [stopAfter, setStopAfter] = useState<{ market: string; trigger: bigint; until: number }>();
   const [wgHidden, setWgHidden] = useState(() => { try { return localStorage.getItem("pv:widgets-hidden") !== "0"; } catch { return true; } });
   const hideWidgets = (on: boolean) => { setWgHidden(on); try { localStorage.setItem("pv:widgets-hidden", on ? "1" : "0"); } catch { /* storage unavailable */ } };
   const [vol, setVol] = useState<Record<string, { volume: number; trades: number }>>();
@@ -249,11 +251,31 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
   const notes = useNotes(noteWallets, tick);
   const marks = useMemo(() => [...marksFor(board, leaders, asset, notes, copied), ...(self && !leaders.includes(self) ? marksFor(board, [self], asset, notes).filter(m => m.note) : [])].sort((a, b) => a.time - b.time),
     [board, leaders.join(","), asset, pictures, notes, copied, self]);
-  const tape = useMemo(() => marketFills(board, asset), [board, asset]);
+  const chainFills = useLeanFills();
+  const symNow = entry?.symbol;
+  // The tape: fills read from the chain (everybody's); the track records' fills until they load.
+  const tape = useMemo((): Whale[] => !chainFills ? marketFills(board, asset)
+    : chainFills.filter(f => f.symbol === symNow).map(f => {
+      const profile = board?.profiles.get(f.wallet);
+      return { key: f.sig + f.size, wallet: f.wallet, time: f.time, price: f.price, size: f.size, value: Math.abs(f.size * f.price), name: nameOf(f.wallet, profile), bot: false };
+    }), [chainFills, board, asset, symNow]);
   const mine = useMemo((): Trade[] => {
     if (!self) return [];
+    if (chainFills) return chainFills.filter(f => f.symbol === symNow && f.wallet === self).map(f => ({ key: f.sig + f.size, time: f.time, price: f.price, size: f.size }));
     return (board?.rows.find(r => r.wallet === self)?.stats?.fills ?? []).filter(f => f.asset === asset).map(f => ({ key: `r:${f.time}:${f.size}`, time: f.time, price: f.price, size: f.size }));
-  }, [board, self, asset]);
+  }, [board, self, asset, chainFills, symNow]);
+
+  useEffect(() => {
+    if (!stopAfter || !snap || !me || !k || busy) return;
+    if (Date.now() > stopAfter.until) { setStopAfter(undefined); return; }
+    const main = mainOf(snap), mk = snap.markets.get(stopAfter.market);
+    const leg = main.portfolio?.legs.find(l => l.market.toBase58() === stopAfter.market);
+    if (main.pending || !leg || !mk || L.legSize(leg, mk) === 0n || stopAfter.market !== k.market.toBase58()) return;
+    const slot = [...Array(ORDER_SLOTS).keys()].find(i => !snap.orders.some(o => o.acct.sub === 0 && o.index === i));
+    const t = stopAfter.trigger;
+    setStopAfter(undefined);
+    if (slot !== undefined) send(`Stop loss at $${fmt(Number(t) / E6, priceDp(Number(t) / E6))}`, [L.placeOrder(me, k, slot, L.ORDER_STOP, 0n, t)]);
+  }, [stopAfter, snap, busy]);
 
   if (!LEAN || !entry || !k) return <div className="desk-msg">No lean markets on this network yet: switch the network at the top right.</div>;
   if (!snap) return <div className="desk-msg">{err ? `Could not read the market: ${err}` : "Loading market…"}</div>;
@@ -281,8 +303,8 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
 
   const widgets: ColumnWidget[] = [
     { id: "crowd", accent: "#2BD67B", title: "Long / short", about: "How traders lean on this market", render: () => <LeanCrowd levels={levels} /> },
-    { id: "queue", accent: "#8B9BB4", title: "Queue", about: "Trades waiting a few seconds for their price", render: () => <LeanQueue snap={snap} sym={sym} board={board} go={goLean} /> },
-    { id: "trades", accent: "#5AA9FF", title: "Trades", about: "Fills on this market by traders with a track record, newest first", render: big => <Trades fills={tape} board={board} sym={sym} go={goLean} limit={big ? 300 : 40} /> },
+    { id: "queue", accent: "#8B9BB4", title: "Queue", about: "Trades waiting a few seconds for their price", render: () => <LeanQueue snap={snap} sym={sym} board={board} go={goLean} filled={tape} /> },
+    { id: "trades", accent: "#5AA9FF", title: "Trades", about: "Every fill on this market, newest first (read from the chain)", render: big => <Trades fills={tape} board={board} sym={sym} go={goLean} limit={big ? 300 : 40} /> },
     { id: "liqs", accent: "#FF8A1E", title: "Liquidations", about: "Where open positions would be liquidated, by price", render: big => (levels ? <LiquidationsView sym={sym} price={mark} levels={levels} board={board} big={big} /> : <div className="quiet">Loading…</div>) },
     { id: "positions", accent: "#F0B90B", title: "Open positions", about: "The largest positions on this market, with their liquidation prices", render: () => (!levels || !board ? <div className="quiet">Loading…</div> : !levels.length ? <div className="quiet">Nobody holds a position on {sym}.</div>
       : <LiqTable levels={[...levels].sort((a, b) => b.value - a.value)} board={board} dp={priceDp(mark)} sym={sym} />) },
@@ -290,6 +312,7 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
     { id: "top", accent: "#FFD614", title: "Top traders", about: "Most profit across all markets", render: big => <TopTraders board={board} go={goLean} big={big} /> },
     { id: "chat", accent: "#4FD1C5", title: "Messages", about: "What traders post about this market (public, on chain)", render: big => <Messages sym={sym} board={board} send={send} busy={busy} big={big} /> },
     { id: "x", accent: "#E7E9EA", title: "X FEED", about: "Latest posts from big, reputable crypto accounts on X", render: big => <XFeed sym={sym} big={big} /> },
+    { id: "calc", accent: "#FF6670", title: "Position size calculator", about: "How big a trade to make for the risk you choose", render: () => <LeanSizeCalc me={me ?? undefined} k={k} sym={sym} snap={snap} record={record} send={send} busy={busy} afterFill={t => setStopAfter({ market: k.market.toBase58(), trigger: t, until: Date.now() + 180_000 })} /> },
     { id: "vault", accent: "#7C8CF8", title: "Vault events", about: "Deposits, withdrawals and the vault's own trades", render: () => <VaultEvents vault={snap.vault} tick={tick} /> },
   ];
 
@@ -438,7 +461,7 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
     ...(!a.exists ? [L.openAccount(me, DEX, a.acct.sub)] : []),
     ...(topUp > 0 ? [L.engineDeposit(DEX, MINT, a.acct.portfolio, me, getAssociatedTokenAddressSync(MINT, me), BigInt(Math.round(topUp * E6)))] : []),
   ];
-  // A trade: a maker's quote first on the main account (filled at once at the quoted price), else
+  // A trade: a maker's quote first, on either account (filled at once at the quoted price), else
   // the queue (filled at the next median, a few seconds). The browser's trading key signs when it
   // can (nothing for the wallet to add: no note, no isolated top-up).
   const req = async (s: bigint, reduce: boolean, label: string) => {
@@ -446,10 +469,10 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
     const pre = prep();
     const byKey = !!snap.key && !pre.length && !noted.length;
     const done = (sig: unknown) => { if (sig) setNote(""); return sig; };
-    if (!iso) {
+    {
       const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${a.acct.trader.toBase58()}&size=${s}&life=${byKey ? 6 : 20}`)
         .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
-      if (q?.signature) return done(await send(`${label} at $${fmt(Number(q.price) / E6, 2)} (instant)`, [...L.takeQuote(byKey ? snap.key!.publicKey : me, me, DEX, q, others, record), ...noted], byKey ? { key: snap.key } : undefined));
+      if (q?.signature) return done(await send(`${label} at $${fmt(Number(q.price) / E6, 2)} (instant)`, [...pre, ...L.takeQuote(byKey ? snap.key!.publicKey : me, me, DEX, q, others, a.acct.sub ? [] : record, a.acct), ...noted], byKey ? { key: snap.key } : undefined));
     }
     return done(byKey
       ? await send(label, [L.requestAs(snap.key!.publicKey, me, k, s, reduce, others, a.acct)], { key: snap.key })
@@ -701,6 +724,96 @@ function Bottom({ me, k, sym, snap, positions, record, send, busy, go }: { me?: 
   );
 }
 
+/** Every lean fill on this network, read from the chain by /api/fills?lean=1 (queued fills and
+ *  maker quotes, anyone's, track record or not), every 15 s. */
+type ChainFill = { sig: string; time: number; symbol: string; wallet: string; size: number; price: number; quote: boolean };
+function useLeanFills(): ChainFill[] | undefined {
+  const [rows, setRows] = useState<ChainFill[]>();
+  useEffect(() => {
+    let live = true;
+    const read = () => fetch(`/api/fills?network=${C.NETWORK}&lean=1`).then(r => (r.ok ? r.json() : undefined)).then(j => { if (live && j?.fills) setRows(j.fills); }).catch(() => {});
+    read();
+    const t = setInterval(read, 15_000);
+    return () => { live = false; clearInterval(t); };
+  }, []);
+  return rows;
+}
+
+/** How big a position to open so that, if the stop-loss is hit, the loss is the share of the
+ *  account chosen: size = risk ÷ (|entry − stop| + the fee each way). Trades from the main
+ *  (cross) account: at a maker's quote with the stop in the same transaction, else through the
+ *  queue, with the stop set once the trade fills (`afterFill`). */
+function LeanSizeCalc({ me, k, sym, snap, record, send, busy, afterFill }: { me?: PublicKey; k: L.LeanVaultKeys; sym: string; snap: Snap; record: PublicKey[]; send: Send; busy?: string; afterFill: (trigger: bigint) => void }) {
+  const m = snap.market, mark = Number(m.mark) / E6, dp = priceDp(mark);
+  const main = mainOf(snap), pf = main.portfolio;
+  const equity = pf ? Number(L.equity(pf, snap.markets)) / E6 : 0;
+  const [account, setAccount] = useState(() => (equity > 0 ? equity.toFixed(2) : "1000"));
+  const [risk, setRisk] = useState("1");
+  const [entry, setEntry] = useState(mark.toFixed(dp));
+  const [stop, setStop] = useState((mark * 0.98).toFixed(dp));
+  const [withStop, setWithStop] = useState(true);
+  const A = Number(account), R = Number(risk) / 100, E = Number(entry), Sl = Number(stop);
+  const fee = Number(m.tradeFeeBps) / 10_000, mmr = Number(m.mmBps) / 10_000;
+  const ok = A > 0 && R > 0 && E > 0 && Sl > 0 && Sl !== E;
+  const long = Sl < E, atRisk = A * R;
+  const size = ok ? atRisk / (Math.abs(E - Sl) + fee * (E + Sl)) : 0;
+  const value = size * E, lev = A > 0 ? value / A : 0, maxLev = Number(m.imBps) > 0 ? 10_000 / Number(m.imBps) : 0;
+  // An account holding only this position is liquidated where its equity falls to the maintenance margin.
+  const liqRaw = ok && size > 0 ? (long ? (size * E - A) / (size * (1 - mmr)) : (A + size * E) / (size * (1 + mmr))) : undefined;
+  const liq = liqRaw !== undefined && liqRaw > 0 ? liqRaw : undefined;
+  const liqFirst = liq !== undefined && (long ? liq >= Sl : liq <= Sl);
+  const units = BigInt(Math.floor(size * E6)), s = long ? units : -units;
+  const held = pf ? pf.legs.find(l => l.market.equals(k.market)) : undefined;
+  const heldSize = held ? L.legSize(held, m) : 0n;
+  const slot = [...Array(ORDER_SLOTS).keys()].find(i => !snap.orders.some(o => o.acct.sub === 0 && o.index === i));
+  const free = freeOf(pf, snap.markets);
+  const why = !me ? "Connect a wallet to send it" : !main.exists ? "Open your trading account in the Trade panel first" : main.pending ? "A request of yours is still waiting to fill"
+    : units <= 0n ? "The size rounds to nothing" : lev > maxLev ? `Too much leverage for ${sym}` : liqFirst ? "It would be liquidated before the stop"
+    : heldSize !== 0n ? `Close your ${sym} position first (the stop would cover all of it)` : value * (1 / Math.max(maxLev, 1) + fee) > free ? "Not enough free collateral: deposit first"
+    : withStop && slot === undefined ? "No free order slot for the stop: cancel an order first" : undefined;
+  const go = async () => {
+    if (!me || why) return;
+    const trigger = BigInt(Math.round(Sl * E6));
+    const others = (pf?.legs ?? []).map(l => l.market).filter(x => !x.equals(k.market));
+    const label = `${long ? "Long" : "Short"} ${fmt(size, 4)} ${sym}${withStop ? ` with stop at ${fmt(Sl, dp)}` : ""}`;
+    const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${main.acct.trader.toBase58()}&size=${s}&life=20`)
+      .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
+    const stopIx = withStop && slot !== undefined ? [L.placeOrder(me, k, slot, L.ORDER_STOP, 0n, trigger)] : [];
+    if (q?.signature) return send(`${label} (instant)`, [...L.takeQuote(me, me, DEX, q, others, record), ...stopIx]);
+    const sig = await send(label, [L.request(me, k, s, false, others)]);
+    if (sig && withStop) afterFill(trigger);
+  };
+  return (
+    <div className="calc">
+      <div className="calc-in">
+        <label><span>Account size, $</span><input inputMode="decimal" value={account} onChange={e => setAccount(e.target.value)} /></label>
+        <label><span>Risk, %</span><input inputMode="decimal" value={risk} onChange={e => setRisk(e.target.value)} /></label>
+        <label><span>Entry price<button type="button" onClick={() => setEntry(mark.toFixed(dp))}>now</button></span><input inputMode="decimal" value={entry} onChange={e => setEntry(e.target.value)} /></label>
+        <label><span>Stop-loss price</span><input inputMode="decimal" value={stop} onChange={e => setStop(e.target.value)} /></label>
+      </div>
+      {ok ? (
+        <div className="calc-out">
+          <div><span>Direction</span><b className={long ? "up" : "down"}>{long ? "Long" : "Short"} (stop {long ? "below" : "above"} entry)</b></div>
+          <div><span>Money at risk</span><b className="mono">{money(atRisk, 2)}</b></div>
+          <div><span>Stop distance</span><b className="mono">{fmt(Math.abs(E - Sl) / E * 100, 2)}%</b></div>
+          <div><span>Position size</span><b className="mono">{fmt(size, 4)} {sym}</b></div>
+          <div><span>Position value</span><b className="mono">{money(value, 2)}</b></div>
+          <div><span>Leverage</span><b className={`mono ${lev > maxLev ? "down" : ""}`}>{fmt(lev, 2)}×{lev > maxLev ? ` (max ${fmt(maxLev, 0)}×)` : ""}</b></div>
+          <div><span>Liquidation, about</span><b className={`mono ${liqFirst ? "down" : ""}`}>{liq !== undefined ? fmt(liq, dp) : "none (under 1×)"}</b></div>
+          {liqFirst && <p className="calc-warn">The position would be liquidated before the stop is reached. Use a closer stop or a smaller risk.</p>}
+          <p className="muted small">Includes the {fmt(fee * 100, 2)}% fee each way. The liquidation price assumes this is the account's only position.</p>
+          <div className="calc-send">
+            <label className="check"><input type="checkbox" checked={withStop} onChange={e => setWithStop(e.target.checked)} />Also set the stop loss at {fmt(Sl, dp)}</label>
+            <button className={`submit ${long ? "up" : "down"}`} disabled={!!why || !!busy} onClick={go}>{busy ? `${busy}…` : `${long ? "Long" : "Short"} ${fmt(size, 4)} ${sym} now`}</button>
+            {why && <div className="why">{why}</div>}
+            {snap.copy && <p className="calc-warn">You are copying a trader: copying keeps your account in line with theirs, so this trade would be undone within seconds.</p>}
+          </div>
+        </div>
+      ) : <div className="quiet">Enter an account size, a risk, and a stop that differs from the entry.</div>}
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- lean widgets
 
 /** Long against short on this market: the value of every trader's longs and shorts (the vault,
@@ -720,16 +833,25 @@ function LeanCrowd({ levels }: { levels?: LiqLevel[] }) {
 }
 
 /** The trades waiting in this market's book for their price (filled at the next median). */
-function LeanQueue({ snap, sym, board, go }: { snap: Snap; sym: string; board?: ReturnType<typeof useBoard>["board"]; go: (to: string) => void }) {
+function LeanQueue({ snap, sym, board, go, filled }: { snap: Snap; sym: string; board?: ReturnType<typeof useBoard>["board"]; go: (to: string) => void; filled: Whale[] }) {
   const price = Number(snap.market.mark) / E6;
-  if (!snap.queue.length) return <div className="quiet">Nothing waiting: a trade fills a few seconds after it is asked for.</div>;
+  const recent = filled.slice(0, 8);
   return (
     <div className="tape">
+      {!snap.queue.length && <div className="quiet">Nothing waiting now: a trade fills a few seconds after it is asked for.</div>}
       {snap.queue.map(({ address, r }) => (
         <div key={address.toBase58()} className="tape-row">
           <Who wallet={r.wallet.toBase58()} board={board} go={go} />
           <span className={`mono ${r.size > 0n ? "up" : "down"}`}>{r.size > 0n ? "buy" : "sell"} {qty(abs(r.size))} {sym}</span>
           <span className="mono muted">{money(Math.abs(Number(r.size)) / E6 * price, 0)}{r.kind === 2 ? " · order" : r.kind === 3 ? " · copy" : ""}</span>
+        </div>
+      ))}
+      {recent.length > 0 && <div className="tape-sub muted small">Just filled</div>}
+      {recent.map(f => (
+        <div key={f.key} className="tape-row">
+          <Who wallet={f.wallet} board={board} go={go} />
+          <span className={`mono ${f.size > 0 ? "up" : "down"}`}>{f.size > 0 ? "bought" : "sold"} {qty(BigInt(Math.round(Math.abs(f.size) * E6)))} {sym}</span>
+          <span className="mono muted">{ago(Date.now() / 1000 - f.time)}</span>
         </div>
       ))}
     </div>
