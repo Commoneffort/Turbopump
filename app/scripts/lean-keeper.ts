@@ -144,8 +144,11 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
           await send(`fill ${r.id} size ${r.size}${acct.sub ? ` (isolated ${acct.sub})` : ""}${order ? ` (order ${r.orderIndex})` : ""}${record.length ? " +record" : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order, record, acct)]);
         }
       } else if (C.SLOT_TIME ? slot > BigInt(e.target) + GRACE_SLOTS : BigInt(Math.floor(Date.now() / 1000)) > BigInt(e.target) + BigInt(C.ROUTER_GRACE_SECS)) {
-        const trader = r.kind === 1 ? k.book : (acctFor(r.wallet, k.vault, e.request, "request") ?? L.mainAcct(dex, r.wallet)).trader;
-        await send(`expire ${r.id}`, [L.expire(payer.publicKey, e.request, trader, r.wallet, k.book)]);
+        const acct = r.kind === 1 ? undefined : acctFor(r.wallet, k.vault, e.request, "request") ?? L.mainAcct(dex, r.wallet);
+        const trader = acct ? acct.trader : k.book;
+        // A standing order's request names its order (kind 2), as the fill does.
+        const order = r.kind === 2 && acct ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
+        await send(`expire ${r.id}${order ? ` (order ${r.orderIndex})` : ""}`, [L.expire(payer.publicKey, e.request, trader, r.wallet, k.book, order)]);
       }
     }
   }

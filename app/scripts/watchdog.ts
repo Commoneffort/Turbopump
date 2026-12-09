@@ -273,6 +273,18 @@ async function lean(): Promise<string> {
   await problem("lean dex short", tokens + 1_000_000n < owed, `🚨 the lean dex holds ${usdc(tokens)} but its accounts are worth ${usdc(owed)}: short by ${usdc(owed - tokens)}.`);
   await problem("lean mark stale", stale.length > 0, `a lean market with open positions has an old mark: ${stale.join(", ")}. Check the lean keeper and the reporters.`);
   await problem("lean vault must get flat", flat.length > 0, `a lean vault cannot pay its leavers and only reduces until flat: ${flat.join(", ")}.`);
+  // A request still in a book 5 minutes past its price time: the keeper neither fills nor expires
+  // it, and every trade on that market waits behind it (2026-12-07: an order's request the keeper
+  // could not expire blocked BTC for 2.5 days).
+  const books = await conn.getMultipleAccountsInfo(vs.map(v => L.leanVaultKeys(dex, v.feed, new PublicKey(v.market)).book));
+  const nowS = Date.now() / 1000;
+  const stuck = vs.flatMap((v, i) => {
+    const b = books[i];
+    if (!b) return [];
+    const late = L.decodeBook(b.data).entries.map(e => (C.SLOT_TIME ? (slot - Number(e.target)) * C.SLOT_SECS : nowS - Number(e.target))).filter(s => s > 300);
+    return late.length ? [`${v.symbol} (${late.length} request${late.length > 1 ? "s" : ""}, oldest ${Math.round(Math.max(...late) / 60)} min past its price time)`] : [];
+  });
+  await problem("lean request stuck", stuck.length > 0, `a lean trade is stuck in the queue and blocks the market: ${stuck.join(", ")}. See deploy/logs/x1-lean-keeper.log for why it is neither filled nor expired.`);
   const kl = `${LOGS}/x1-lean-keeper.log`;
   const quiet = fs.existsSync(kl) ? (Date.now() - fs.statSync(kl).mtimeMs) / 1000 : Infinity;
   await problem("lean keeper silent", quiet > 900, `the lean keeper has written nothing for ${Math.round(quiet / 60)} min.`);

@@ -281,8 +281,10 @@ export function settle(executor: PublicKey, payer: PublicKey, k: LeanVaultKeys, 
   return rix([s(executor), w(requestAddress(k.vault, payer, true)), w(payer), w(k.book), r(routerAuthority()), ...roll, r(VAULT_PROGRAM), r(k.oracle)],
     Buffer.concat([Buffer.from([R_SETTLE]), u64le(0n)]));
 }
-export const expire = (caller: PublicKey, request: PublicKey, trader: PublicKey, wallet: PublicKey, book: PublicKey) =>
-  rix([s(caller), w(request), w(trader), w(wallet), w(book)], Buffer.from([R_EXPIRE]));
+/** Expires a request past its grace time. One a standing order queued must name that order
+ *  (`order`: the router clears its queued slice there), else the router refuses it. */
+export const expire = (caller: PublicKey, request: PublicKey, trader: PublicKey, wallet: PublicKey, book: PublicKey, order?: PublicKey) =>
+  rix([s(caller), w(request), w(trader), w(wallet), w(book), ...(order ? [w(order)] : [])], Buffer.from([R_EXPIRE]));
 
 // ---- standing orders (router place / cancel / trigger, tags 12-14) ----
 export const R_PLACE_ORDER = 12, R_CANCEL_ORDER = 13, R_TRIGGER_ORDER = 14;
