@@ -117,17 +117,22 @@ case "$1" in
     if [ -f deploy/x1-testnet.lean.json ] && ! running x1-lean-keeper; then
       (cd app && NETWORK=x1-testnet RPC=$RPC KEYPAIR=$KEY setsid sh -c 'echo $$ > ../deploy/logs/x1-lean-keeper.pid; while :; do npx tsx scripts/lean-keeper.ts; echo "$(date -u +%T) restart: x1-lean-keeper exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-lean-keeper.log 2>&1 < /dev/null &)
     fi
+    # Trading bots on the lean markets (scripts/lean-bots.ts): four test wallets trade BTC, ETH and
+    # SOL every few minutes (maker quotes and the queue), so the lean desk shows real trades.
+    if [ -f deploy/x1-testnet.lean.json ] && ! running x1-lean-bots; then
+      (cd app && NETWORK=x1-testnet RPC=$RPC KEYPAIR=$KEY setsid sh -c 'echo $$ > ../deploy/logs/x1-lean-bots.pid; while :; do npx tsx scripts/lean-bots.ts; echo "$(date -u +%T) restart: x1-lean-bots exited with status $?, starting them again in 30 s"; sleep 30; done' >> ../deploy/logs/x1-lean-bots.log 2>&1 < /dev/null &)
+    fi
     sleep 2
     "$0" status
     ;;
   stop)
-    for s in x1-rpc-relay price-service price-witness-source price-src-8093 price-src-8094 price-src-8095 x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper x1-lean-keeper $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
+    for s in x1-rpc-relay price-service price-witness-source price-src-8093 price-src-8094 price-src-8095 x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper x1-lean-keeper x1-lean-bots $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
       if running $s; then kill -- "-$(cat deploy/logs/$s.pid)"; echo "$s stopped"; fi
       rm -f deploy/logs/$s.pid
     done
     ;;
   status)
-    for s in x1-rpc-relay price-service price-witness-source price-src-8093 price-src-8094 price-src-8095 x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper x1-lean-keeper $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
+    for s in x1-rpc-relay price-service price-witness-source price-src-8093 price-src-8094 price-src-8095 x1-witness x1-alerts x1-watchdog x1-fills-log x1-executor x1-backup-executor x1-maker x1-maker-SOL x1-maker-BTC x1-maker-ETH x1-keeper x1-lean-keeper x1-lean-bots $(for MF in deploy/x1-testnet.m[0-9].json; do [ -f "$MF" ] && N=$(basename "$MF" .json | sed "s/.*\.m//") && echo x1-executor-m$N x1-keeper-m$N x1-maker-m$N; done); do
       if running $s; then echo "$s running (process group $(cat deploy/logs/$s.pid))"; else echo "$s not running"; fi
     done
     ;;
