@@ -3,7 +3,10 @@
 // current median), its work pool and its router book, and a seed deposit from the deploy wallet.
 // Writes deploy/<network>.lean.json for the keeper and the page. Idempotent: what exists is kept.
 //
-//   NETWORK=x1-testnet RPC=... KEYPAIR=... FEEDS=BTC SEED_USDC=400 npx tsx scripts/lean-setup.ts
+// BUFFER_USDC: tops each market's bad-debt buffer up to that much from the deploy wallet (a loss
+// that empties the buffer winds the market down; harvests keep it funded after that).
+//
+//   NETWORK=x1-testnet RPC=... KEYPAIR=... FEEDS=BTC SEED_USDC=400 BUFFER_USDC=50 npx tsx scripts/lean-setup.ts
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -22,6 +25,7 @@ const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
 const mint = C.MINT;
 const SYMBOLS = (process.env.FEEDS ?? "BTC").split(",").map(s => s.trim());
 const SEED = BigInt(Math.round(Number(process.env.SEED_USDC ?? 0) * 1e6));
+const BUFFER = BigInt(Math.round(Number(process.env.BUFFER_USDC ?? 0) * 1e6));
 const DEX_VAULT_RENT_FLOOR = 2_039_280n;
 
 async function send(label: string, ixs: TransactionInstruction[], signers: Keypair[] = []) {
@@ -114,6 +118,11 @@ async function main() {
     const keys = L.leanVaultKeys(dex, feed.id, new PublicKey(entry.market));
     if (!(await conn.getAccountInfo(keys.pool))) await send(`OpenWorkPool ${sym}`, [L.openWorkPool(payer.publicKey, keys)]);
     if (!(await conn.getAccountInfo(keys.book))) await send(`OpenBook ${sym}`, [L.openBook(payer.publicKey, keys)]);
+    if (BUFFER > 0n) {
+      const have = L.decodeMarket((await conn.getAccountInfo(keys.market))!.data).buffer;
+      if (have < BUFFER) await send(`buffer ${sym} +${Number(BUFFER - have) / 1e6} USDC`,
+        [L.engineDepositBuffer(dex, mint, keys.market, payer.publicKey, getAssociatedTokenAddressSync(mint, payer.publicKey), BUFFER - have)]);
+    }
     if (SEED > 0n) {
       const src = getAssociatedTokenAddressSync(mint, payer.publicKey);
       const data = Buffer.alloc(9);

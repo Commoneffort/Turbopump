@@ -28,8 +28,8 @@ sbf router "--features x1" target/deploy-x1-test
 cargo test --features x1 --test x1 --test swap --test reporters "$@"
 
 # The lean v2 engine path: the certified lean binary in LiteSVM 0.18 (needs toolchain 1.97.1 and
-# the lean build at ../_spike_lean_v2, or LEAN_SO). Skipped, with a note, where either is missing.
-if rustup toolchain list | grep -q '^1.97.1' && [ -f "${LEAN_SO:-../_spike_lean_v2/percolator-lean/build/percolator.so}" ]; then
+# the lean build at ../lean-engine (build-core.sh), or LEAN_SO). Skipped, with a note, where either is missing.
+if rustup toolchain list | grep -q '^1.97.1' && [ -f "${LEAN_SO:-../lean-engine/percolator-lean/build/percolator.so}" ]; then
   # The vault tests sign as the router through a test-only stand-in (lean-tests/router-stub).
   (cd lean-tests/router-stub && cargo build-sbf --tools-version v1.53 --sbf-out-dir ../target/stub >/dev/null 2>&1)
   (cd lean-tests && cargo +1.97.1 test "$@")

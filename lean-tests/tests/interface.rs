@@ -16,9 +16,12 @@ fn dex_and_market_layout() {
 
     let oracle = Keypair::new();
     let recipient = Keypair::new();
+    let (ins_auth, buf_auth) = (Keypair::new(), Keypair::new());
     let mut p = params(43_000 * S);
-    p.reward_bps = 2_500;
     p.reward_recipient = o(&recipient.pubkey());
+    p.max_front_bps = 1_234;
+    p.insurance_auth = o(&ins_auth.pubkey());
+    p.buffer_auth = o(&buf_auth.pubkey());
     let m = e.create_market(&oracle.pubkey(), &p);
     let v = e.market(&m);
     assert_eq!(v.status, lean::STATUS_ACTIVE);
@@ -28,7 +31,13 @@ fn dex_and_market_layout() {
     assert_eq!(v.mark, p.init_price);
     assert_eq!((v.im_bps, v.mm_bps, v.liq_fee_bps, v.trade_fee_bps), (p.im_bps, p.mm_bps, p.liq_fee_bps, p.trade_fee_bps));
     assert_eq!((v.max_move_bps, v.max_oi, v.max_staleness, v.min_mm), (p.max_move_bps, p.max_oi, p.max_staleness, p.min_mm));
-    assert_eq!((v.reward_bps, v.reward_recipient, v.funding_cfg), (p.reward_bps, p.reward_recipient, 0));
+    assert_eq!((v.reward_recipient, v.funding_cfg, v.buffer), (p.reward_recipient, 0, 0));
+    let d = e.data(&m);
+    assert_eq!(d.len(), lean::mkt_off::SIZE);
+    assert_eq!(u16::from_le_bytes(d[lean::mkt_off::MAX_FRONT_BPS..lean::mkt_off::MAX_FRONT_BPS + 2].try_into().unwrap()), 1_234);
+    assert_eq!(&d[lean::mkt_off::INSURANCE_AUTH..lean::mkt_off::INSURANCE_AUTH + 32], ins_auth.pubkey().as_ref());
+    assert_eq!(&d[lean::mkt_off::BUFFER_AUTH..lean::mkt_off::BUFFER_AUTH + 32], buf_auth.pubkey().as_ref());
+    assert_eq!(e.data(&e.dex).len(), lean::dex_off::SIZE);
     assert_eq!((v.adl_long, v.adl_short, v.k_long, v.k_short), (lean::ADL_ONE, lean::ADL_ONE, lean::K_ZERO, lean::K_ZERO));
     assert!(lean::is_lean_market_data(&e.data(&m)));
 
@@ -134,28 +143,27 @@ fn withdraw_with_and_without_legs() {
     assert!(err.contains(&format!("Custom({})", lean::err::INSUFFICIENT_MARGIN)) || err.contains("Custom("), "{err}");
 }
 
-/// Insurance receipts and trade-fee rewards: the vault's income paths.
+/// Trade fees (all to the reward recipient), insurance and the bad-debt buffer: the vault's
+/// income and backstop paths.
 #[test]
-fn insurance_and_rewards() {
+fn rewards_insurance_and_buffer() {
     let mut e = Env::new();
     let oracle = Keypair::new();
     let recipient = Keypair::new();
+    let buf_auth = Keypair::new();
     let mut p = params(100 * S);
-    p.reward_bps = 5_000;
     p.reward_recipient = o(&recipient.pubkey());
+    p.buffer_auth = o(&buf_auth.pubkey());
     let m = e.create_market(&oracle.pubkey(), &p);
 
     let lp = Keypair::new();
     let from = e.token_account(&lp.pubkey(), 10 * S);
-    let receipt = e.lean_account(lean::ins_off::SIZE);
-    e.send(&[lean::deposit_insurance(&o(&e.dex), &o(&e.mint), &o(&m), &o(&receipt), &o(&lp.pubkey()), &o(&from), 5 * S, false)], &[&lp]).unwrap();
-    let r = e.data(&receipt);
-    assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), lean::MAGIC_INSURANCE);
-    assert_eq!(&r[lean::ins_off::OWNER..lean::ins_off::OWNER + 32], lp.pubkey().as_ref());
-    assert_eq!(&r[lean::ins_off::MARKET..lean::ins_off::MARKET + 32], m.as_ref());
-    let shares = u64::from_le_bytes(r[lean::ins_off::SHARES..lean::ins_off::SHARES + 8].try_into().unwrap());
-    assert!(shares > 0);
+    e.send(&[lean::deposit_insurance(&o(&e.dex), &o(&e.mint), &o(&m), &o(&lp.pubkey()), &o(&from), 5 * S)], &[&lp]).unwrap();
     assert_eq!(e.market(&m).insurance, 5 * S);
+    e.send(&[lean::deposit_buffer(&o(&e.dex), &o(&e.mint), &o(&m), &o(&lp.pubkey()), &o(&from), 3 * S)], &[&lp]).unwrap();
+    assert_eq!(e.market(&m).buffer, 3 * S);
+    let tb = u64::from_le_bytes(e.data(&e.dex)[lean::dex_off::TOTAL_BUFFER..lean::dex_off::TOTAL_BUFFER + 8].try_into().unwrap());
+    assert_eq!(tb, 3 * S);
 
     let (alice, bob) = (Keypair::new(), Keypair::new());
     let (pa, pb) = (e.open_portfolio(&alice), e.open_portfolio(&bob));
@@ -165,18 +173,22 @@ fn insurance_and_rewards() {
     let open = lean::trade(&o(&e.dex), &o(&m), &o(&pa), &o(&alice.pubkey()), &o(&pb), &o(&bob.pubkey()), lean::mode::OPEN, 2 * S, 0);
     e.send(&[lean::update_oracle(&o(&m), &o(&oracle.pubkey()), 100 * S), open], &[&oracle, &alice, &bob]).unwrap();
     let mv = e.market(&m);
-    assert_eq!(mv.reward_accrued, 200_000, "half of the $0.40 fee (both sides)");
-    assert_eq!(mv.insurance, 5 * S + 200_000);
+    assert_eq!(mv.reward_accrued, 400_000, "the whole $0.40 fee (both sides)");
+    assert_eq!(mv.insurance, 5 * S, "insurance gets no fee");
 
     let to = e.token_account(&recipient.pubkey(), 0);
     e.send(&[lean::claim_reward(&o(&e.dex), &o(&e.mint), &o(&m), &o(&recipient.pubkey()), &o(&to), 0)], &[&recipient]).unwrap();
-    assert_eq!(e.token_balance(&to), 200_000);
+    assert_eq!(e.token_balance(&to), 400_000);
     assert_eq!(e.market(&m).reward_accrued, 0);
 
-    // Withdrawing insurance while the market has open interest waits for the cooldown (or is refused).
-    let back = e.token_account(&lp.pubkey(), 0);
-    let wi = lean::withdraw_insurance(&o(&e.dex), &o(&e.mint), &o(&m), &o(&receipt), &o(&lp.pubkey()), &o(&back), shares);
-    let _ = e.send(&[wi], &[&lp]);
+    // Only the buffer authority withdraws the buffer.
+    let back = e.token_account(&buf_auth.pubkey(), 0);
+    let stranger = Keypair::new();
+    let wrong = lean::withdraw_buffer(&o(&e.dex), &o(&e.mint), &o(&m), &o(&stranger.pubkey()), &o(&back), S);
+    e.send(&[wrong], &[&stranger]).unwrap_err();
+    let wb = lean::withdraw_buffer(&o(&e.dex), &o(&e.mint), &o(&m), &o(&buf_auth.pubkey()), &o(&back), S);
+    e.send(&[wb], &[&buf_auth]).unwrap();
+    assert_eq!((e.token_balance(&back), e.market(&m).buffer), (S, 2 * S));
 }
 
 /// A position below maintenance but solvent: anyone triggers it, a taker (here the vault's
@@ -220,4 +232,43 @@ fn liquidation_takeover_pays_the_liquidator() {
     assert_eq!(lean::position(&e.data(&pa), &o(&m), &e.data(&m)).unwrap(), 0);
     assert_eq!(lean::position(&e.data(&pv), &o(&m), &e.data(&m)).unwrap(), 2 * S as i128, "the vault holds the long now");
     assert_eq!((mv.oi_long, mv.oi_short), (2 * S, 2 * S), "a takeover keeps open interest as it was");
+}
+
+/// A bankrupt account's loss is paid from the market's bad-debt buffer while it lasts; a loss that
+/// empties it winds the market down at once (why our vaults keep it funded).
+#[test]
+fn bad_debt_draws_the_buffer_and_an_empty_one_winds_down() {
+    for funded in [true, false] {
+        let mut e = Env::new();
+        let oracle = Keypair::new();
+        let m = e.create_market(&oracle.pubkey(), &params(100 * S));
+        if funded {
+            let donor = Keypair::new();
+            let from = e.token_account(&donor.pubkey(), 50 * S);
+            e.send(&[lean::deposit_buffer(&o(&e.dex), &o(&e.mint), &o(&m), &o(&donor.pubkey()), &o(&from), 50 * S)], &[&donor]).unwrap();
+        }
+        let (alice, bob) = (Keypair::new(), Keypair::new());
+        let (pa, pb) = (e.open_portfolio(&alice), e.open_portfolio(&bob));
+        e.fund(&pa, &alice, 25 * S);
+        e.fund(&pb, &bob, 100 * S);
+        e.next_slot();
+        let open = lean::trade(&o(&e.dex), &o(&m), &o(&pa), &o(&alice.pubkey()), &o(&pb), &o(&bob.pubkey()), lean::mode::OPEN, 2 * S, 0);
+        e.send(&[lean::update_oracle(&o(&m), &o(&oracle.pubkey()), 100 * S), open], &[&oracle, &alice, &bob]).unwrap();
+        // Alice: equity 24.8 − 2(100 − p): bankrupt below ≈ $87.6.
+        e.walk(&m, &oracle, 85 * S);
+        let mv = e.market(&m);
+        assert!(lean::equity(&e.portfolio(&pa), &[(o(&m), mv)]).unwrap() < 0);
+        let keeper = Keypair::new();
+        let kt = e.token_account(&keeper.pubkey(), 0);
+        e.next_slot();
+        let liq = lean::liquidate_bankrupt(&o(&e.dex), &o(&e.mint), &o(&m), &o(&pa), &o(&kt), 0);
+        e.send(&[lean::update_oracle(&o(&m), &o(&oracle.pubkey()), 85 * S), liq], &[&oracle]).unwrap();
+        let mv = e.market(&m);
+        if funded {
+            assert_eq!(mv.status, lean::STATUS_ACTIVE, "the buffer covered it");
+            assert!(mv.buffer < 50 * S && mv.buffer > 0, "buffer {}", mv.buffer);
+        } else {
+            assert_eq!(mv.status, lean::STATUS_WINDDOWN, "no buffer: the market winds down");
+        }
+    }
 }

@@ -13,11 +13,13 @@ export const BURN = new PublicKey("1nc1nerator11111111111111111111111111111111")
 
 export const POS_SCALE = 1_000_000n;
 export const ADL_ONE = 1_000_000_000n;
+/** Extra precision of the K indices (percolator-lean 05ee246): PnL = basis × ΔK / (POS_SCALE × K_SCALE). */
+export const K_SCALE = 10_000n;
 export const SIDE_LONG = 1;
 export const SIDE_SHORT = 2;
-export const MARKET_LEN = 368;
+export const MARKET_LEN = 464;
 export const PORTFOLIO_LEN = 976;
-export const DEX_LEN = 128;
+export const DEX_LEN = 136;
 /** `VaultState` account + `LeanExt` (state.rs `LEAN_VAULT_ACCOUNT_LEN`). */
 export const LEAN_EXT_LEN = 152;
 
@@ -27,7 +29,7 @@ export const V_OPEN_LEAN_VAULT = 50, V_PUSH = 51, V_HEARTBEAT = 52, V_TRADE = 53
   V_REQUEST_WITHDRAW = 18, V_CLAIM = 20;
 export const R_OPEN_BOOK = 3, R_ADVANCE = 5, R_EXPIRE = 7, R_REQUEST_SETTLE = 9, R_SETTLE = 10,
   R_LEAN_OPEN_ACCOUNT = 60, R_LEAN_WITHDRAW = 61, R_LEAN_REQUEST = 62, R_LEAN_FILL = 64;
-const OP_DEPOSIT = 6;
+const OP_DEPOSIT = 6, OP_DEPOSIT_BUFFER = 24;
 
 // ---- addresses ----
 const pda = (seeds: (Buffer | Uint8Array)[], program: PublicKey) => PublicKey.findProgramAddressSync(seeds, program)[0];
@@ -92,7 +94,8 @@ const key = (d: Uint8Array, o: number) => new PublicKey(d.slice(o, o + 32));
 export type LeanMarket = {
   status: number; marketId: bigint; dex: PublicKey; oracleAuth: PublicKey; mark: bigint; lastOracleSlot: bigint; maxStaleness: bigint;
   imBps: bigint; mmBps: bigint; liqFeeBps: bigint; tradeFeeBps: bigint; maxMoveBps: bigint; maxOi: bigint; insurance: bigint;
-  oiLong: bigint; oiShort: bigint; adlLong: bigint; adlShort: bigint; kLong: bigint; kShort: bigint; minMm: bigint; rewardAccrued: bigint;
+  oiLong: bigint; oiShort: bigint; rawLong: bigint; rawShort: bigint; adlLong: bigint; adlShort: bigint; kLong: bigint; kShort: bigint;
+  minMm: bigint; rewardAccrued: bigint; buffer: bigint;
 };
 export function decodeMarket(d: Uint8Array): LeanMarket {
   if (d.length !== MARKET_LEN) throw new Error("not a lean market");
@@ -100,7 +103,8 @@ export function decodeMarket(d: Uint8Array): LeanMarket {
     status: u8(d, 4), marketId: u64(d, 8), dex: key(d, 16), oracleAuth: key(d, 48), mark: u64(d, 80), lastOracleSlot: u64(d, 88),
     maxStaleness: u64(d, 112), imBps: u64(d, 128), mmBps: u64(d, 136), liqFeeBps: u64(d, 144), tradeFeeBps: u64(d, 152),
     maxMoveBps: u64(d, 160), maxOi: u64(d, 168), insurance: u64(d, 184), oiLong: u64(d, 208), oiShort: u64(d, 216),
-    adlLong: u64(d, 240), adlShort: u64(d, 248), kLong: u64(d, 256), kShort: u64(d, 264), minMm: u64(d, 296), rewardAccrued: u64(d, 312),
+    rawLong: u64(d, 224), rawShort: u64(d, 232), adlLong: u64(d, 240), adlShort: u64(d, 248), kLong: u64(d, 256), kShort: u64(d, 264),
+    minMm: u64(d, 296), rewardAccrued: u64(d, 304), buffer: u64(d, 400),
   };
 }
 
@@ -117,10 +121,12 @@ export function decodePortfolio(d: Uint8Array): LeanPortfolio {
   return { dex: key(d, 24), owner: key(d, 56), capital: u64(d, 88), totalLockedMm: u64(d, 16), totalMm: u64(d, 96), totalIm: u64(d, 104), legs };
 }
 
-/** A leg's signed size (E6 units of the asset) after its side's ADL scaling. */
+/** A leg's signed size (E6 units of the asset) after its side's ADL scaling: the engine's
+ *  `legCloseCap`, basis × side OI / side basis (lean.rs `leg_size`). */
 export function legSize(l: LeanLeg, m: LeanMarket): bigint {
   if (l.rawBasis === 0n || (l.side !== SIDE_LONG && l.side !== SIDE_SHORT)) return 0n;
-  const q = (l.rawBasis * (l.side === SIDE_LONG ? m.adlLong : m.adlShort)) / ADL_ONE;
+  const [oi, raw] = l.side === SIDE_LONG ? [m.oiLong, m.rawLong] : [m.oiShort, m.rawShort];
+  const q = raw === 0n ? 0n : oi >= raw ? l.rawBasis : (l.rawBasis * oi) / raw;
   return l.side === SIDE_LONG ? q : -q;
 }
 /** A leg's PnL not yet settled (gain floored, loss rounded up, as the engine does). */
@@ -128,8 +134,9 @@ export function legPnl(l: LeanLeg, m: LeanMarket): bigint {
   let p = l.posPnl;
   if (l.rawBasis > 0n && (l.side === SIDE_LONG || l.side === SIDE_SHORT)) {
     const k = l.side === SIDE_LONG ? m.kLong : m.kShort;
-    if (k > l.entryK) p += (l.rawBasis * (k - l.entryK)) / POS_SCALE;
-    else if (l.entryK > k) p -= (l.rawBasis * (l.entryK - k) + POS_SCALE - 1n) / POS_SCALE;
+    const sc = POS_SCALE * K_SCALE;
+    if (k > l.entryK) p += (l.rawBasis * (k - l.entryK)) / sc;
+    else if (l.entryK > k) p -= (l.rawBasis * (l.entryK - k) + sc - 1n) / sc;
   }
   return p;
 }
@@ -157,7 +164,7 @@ export function maintenance(p: LeanPortfolio, markets: Map<string, LeanMarket>):
 }
 /** The price one oracle step at `slot` can set on the way to `target` (lean.rs `next_step`). */
 export function nextStep(m: LeanMarket, slot: bigint, target: bigint): bigint {
-  if (m.oiLong === 0n && m.oiShort === 0n) return target;
+  if (m.oiLong === 0n && m.oiShort === 0n && m.rawLong === 0n && m.rawShort === 0n) return target;
   const bps = slot === m.lastOracleSlot + 1n && m.maxMoveBps > 1n ? m.maxMoveBps / 2n : m.maxMoveBps;
   let step = (m.mark * bps) / 10_000n;
   if (step < 1n) step = 1n;
@@ -237,6 +244,12 @@ export const liquidate = (k: LeanVaultKeys, mint: PublicKey, victim: PublicKey, 
 export const engineDeposit = (dex: PublicKey, mint: PublicKey, portfolio: PublicKey, owner: PublicKey, from: PublicKey, amount: bigint) =>
   new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(portfolio), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
     data: Buffer.concat([Buffer.from([OP_DEPOSIT]), u64le(amount)]) });
+
+/** Engine DepositBuffer: anyone adds to a market's bad-debt buffer (`owner` signs for `from`).
+ *  Our markets' buffers have no withdraw authority: a gift that only ever pays bad debt. */
+export const engineDepositBuffer = (dex: PublicKey, mint: PublicKey, market: PublicKey, owner: PublicKey, from: PublicKey, amount: bigint) =>
+  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(market), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
+    data: Buffer.concat([Buffer.from([OP_DEPOSIT_BUFFER]), u64le(amount)]) });
 
 /** LeanOpenAccount: the wallet's main account, or with `sub` (1..255) one of its isolated accounts. */
 export const openAccount = (wallet: PublicKey, dex: PublicKey, sub = 0) => {

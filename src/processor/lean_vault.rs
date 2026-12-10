@@ -11,7 +11,8 @@
 //!   lets anyone wind down a market whose price is older than its `max_staleness`.
 //! - its trading account: a lean portfolio owned by `["lean_lp", vault]`. It trades only through
 //!   `LeanTrade`, which the router calls with the trader's side signed by the router.
-//! - the market's fee rewards: `reward_recipient` is the vault; `LeanHarvest` collects them.
+//! - the market's fee rewards: `reward_recipient` is the vault; `LeanHarvest` collects them and
+//!   gives `LEAN_BACKSTOP_BPS` of them to the market's bad-debt buffer (owned by no one).
 //!
 //! - the market's liquidations: a trader under maintenance is taken over by the vault
 //!   (`LeanLiquidate`, anyone, paid the engine's liquidation fee) through a second portfolio
@@ -43,14 +44,18 @@ pub const SEED_LEAN_LIQ_PORTFOLIO: &[u8] = b"lean_liqp";
 
 /// Lean trade fee (bps, charged to both sides by the engine).
 pub const LEAN_TRADE_FEE_BPS: u64 = 5;
-/// Share of the trade fee that accrues to the vault (`LeanHarvest`); the rest stays in the
-/// market's insurance for good (owned by no one, it only ever absorbs bad debt).
-pub const LEAN_REWARD_BPS: u64 = 8_000;
-/// Lean markets are created with the most staleness and exit window the engine allows: a quiet
-/// market is not wound down by a stranger for a missed price, and traders get a day to exit one
-/// that is.
+/// Share of the harvested trade fees `LeanHarvest` gives to the market's bad-debt buffer (the
+/// engine pays every fee to the vault since percolator-lean 05ee246). The buffer has no
+/// withdraw authority: owned by no one, it only ever absorbs bad debt, as the 20% of fees the
+/// market's insurance kept before. A loss that empties it winds the market down, so it is kept
+/// funded from the first harvest on.
+pub const LEAN_BACKSTOP_BPS: u64 = 2_000;
+/// Lean markets are created with the most staleness the engine allows: a quiet market is not
+/// wound down by a stranger for a missed price.
 pub const LEAN_MAX_STALENESS: u64 = lean::MAX_STALENESS;
-pub const LEAN_EXIT_WINDOW: u64 = lean::MAX_EXIT_WINDOW;
+/// The engine's cap on the funding a price push may carry, per 8 hours of the price: above the
+/// holding fee's highest rate (`math::HOLD_MAX_E12`, 1 bp an hour = 8 bps per 8 hours).
+pub const LEAN_FUNDING_MAX_8H_BPS: u16 = 10;
 /// Smallest maintenance requirement of a leg (0.1 USDC): the engine refuses 0 (dust griefing).
 pub const LEAN_MIN_MM: u64 = 100_000;
 /// A report is current enough to price a market for this many slots.
@@ -89,12 +94,17 @@ pub fn market_params(tier: u8, price: u64, vault: &Pubkey) -> lean::MarketParams
         trade_fee_bps: LEAN_TRADE_FEE_BPS,
         max_move_bps: lean::MarketParams::envelope_max_move(im, mm, liq, 1_500),
         max_oi,
-        exit_window: LEAN_EXIT_WINDOW,
         max_staleness: LEAN_MAX_STALENESS,
         min_mm: LEAN_MIN_MM,
-        reward_bps: LEAN_REWARD_BPS,
         reward_recipient: *vault,
-        funding_cfg: 0,
+        // The holding fee rides on price pushes as oracle funding (`lean_push_mark`); the engine
+        // takes it only with a funding config, capped at LEAN_FUNDING_MAX_8H_BPS per 8 hours.
+        funding_cfg: lean::MarketView::funding_cfg_max(LEAN_FUNDING_MAX_8H_BPS),
+        // No paying winners from insurance ahead of the losers' realized money (the market's
+        // insurance gets nothing from fees anymore; any donation simply stays).
+        max_front_bps: 0,
+        insurance_auth: Pubkey::default(),
+        buffer_auth: Pubkey::default(),
     }
 }
 
@@ -360,7 +370,7 @@ fn push<'a>(vault_key: &Pubkey, v: &VaultState, x: &state::LeanExt, market: &Acc
     let m = lean::market_view(&market.try_borrow_data()?)?;
     let slot = Clock::get()?.slot;
     let limit = math::nav_cap(v.last_nav, v.position_nav_bps, m.mark);
-    let (sign, amount) = math::lean_funding(v.inventory, limit, m.mark, slot.saturating_sub(m.last_oracle_slot), m.room(slot, price));
+    let (sign, amount) = math::lean_funding(v.inventory, limit, m.mark, slot.saturating_sub(m.last_oracle_slot), m.room(slot, price).min(m.funding_cap(slot)));
     if amount > 0 {
         msg!("funding {} {} (vault {} of limit {})", if sign == 0 { "longs pay" } else { "shorts pay" }, amount, { v.inventory }, limit);
     } else if v.inventory != 0 {
@@ -526,8 +536,13 @@ pub fn lean_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     state::store_vault(vault_ai, &v)
 }
 
-/// LeanHarvest: collects the fee rewards the market accrued to the vault into its buffer, and
-/// sets aside the opener's cut and the work pool's part as `HarvestFees` does. Anyone may call it.
+/// The part of `fees` (claimed from the engine) that goes to the market's bad-debt buffer.
+pub fn backstop_part(fees: u64) -> u64 {
+    (fees as u128 * LEAN_BACKSTOP_BPS as u128 / 10_000) as u64
+}
+
+/// LeanHarvest: collects the fee rewards the market accrued to the vault into its buffer, gives
+/// `LEAN_BACKSTOP_BPS` of them to the market's bad-debt buffer, and sets aside the opener's cut and the work pool's part as `HarvestFees` does. Anyone may call it.
 ///
 /// Accounts: 0 vault [w], 1 dex [w], 2 lean market [w], 3 buffer [w], 4 dex token vault [w],
 /// 5 collateral mint, 6 engine, 7 token program, 8 work pool [w].
@@ -564,7 +579,17 @@ pub fn lean_harvest(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRes
         &[dex.clone(), market.clone(), vault_ai.clone(), mint.clone(), dex_vault.clone(), buffer.clone(), token.clone(), engine.clone()],
         &[vault_seeds!(v, bump)],
     )?;
-    let received = sub(token_amount(buffer)?, before)?;
+    let claimed = sub(token_amount(buffer)?, before)?;
+    // The bad-debt buffer's part, straight back into the engine (no withdraw authority).
+    let backstop = backstop_part(claimed);
+    if backstop > 0 {
+        invoke_signed(
+            &lean::deposit_buffer(dex.key, mint.key, market.key, vault_ai.key, buffer.key, backstop),
+            &[dex.clone(), market.clone(), vault_ai.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()],
+            &[vault_seeds!(v, bump)],
+        )?;
+    }
+    let received = sub(claimed, backstop)?;
     v.total_fees_harvested = v.total_fees_harvested.saturating_add(received);
     let cut = opener_cut(&v, received);
     v.opener_fees_owed = add(v.opener_fees_owed, cut)?;
@@ -650,7 +675,7 @@ pub fn lean_roll_epoch(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     let deployed = collateral.saturating_sub(loss);
     let nav_low = add(cash, deployed)?;
     let unrealized = u64::try_from(pnl.max(0)).unwrap_or(u64::MAX);
-    let excess = m.reward_accrued;
+    let excess = m.reward_accrued - backstop_part(m.reward_accrued);
     let pending_fees = excess - opener_cut(&v, excess);
     let supply = mint_supply(share_mint)?;
     let w = v.pending_withdraw_shares;

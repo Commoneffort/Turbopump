@@ -2,8 +2,8 @@
 //! programs call (`lean::LEAN_PROGRAM_ID`), driven only through our own encoders in
 //! `percolator_vault::lean`, so every test also checks those encoders and readers.
 //!
-//! Binary: $LEAN_SO, default ../../_spike_lean_v2/percolator-lean/build/percolator.so (upstream
-//! 74d0e1b, SHA-256 0cc3ddc0…). Toolchain: `cargo +1.97.1 test` (LiteSVM 0.18 needs it).
+//! Binary: $LEAN_SO, default ../../lean-engine/percolator-lean/build/percolator.so (upstream
+//! 05ee246, SHA-256 663da39b…; see LEAN_ENGINE.md). Toolchain: `cargo +1.97.1 test` (LiteSVM 0.18 needs it).
 #![allow(dead_code)]
 use litesvm::LiteSVM;
 #[path = "../../../src/lean.rs"]
@@ -42,7 +42,7 @@ pub struct Env {
 }
 
 pub fn lean_so() -> Vec<u8> {
-    let p = std::env::var("LEAN_SO").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../_spike_lean_v2/percolator-lean/build/percolator.so").into());
+    let p = std::env::var("LEAN_SO").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../lean-engine/percolator-lean/build/percolator.so").into());
     std::fs::read(&p).unwrap_or_else(|e| panic!("lean binary {p}: {e}"))
 }
 
@@ -183,8 +183,9 @@ impl Env {
     }
 }
 
-/// Upstream boring-test market: $100, IM 10%, MM 5%, liq fee 1%, trade fee 10 bps, the largest
-/// move the envelope allows, exit window 10, staleness 50.
+/// Upstream boring-test market: $100, IM 10%, MM 5%, liq fee 1%, trade fee 10 bps (paid to a
+/// placeholder recipient: the engine requires one with a fee), the largest move the envelope
+/// allows, staleness 50.
 pub fn params(price: u64) -> MarketParams {
     MarketParams {
         init_price: price,
@@ -194,11 +195,12 @@ pub fn params(price: u64) -> MarketParams {
         trade_fee_bps: 10,
         max_move_bps: MarketParams::envelope_max_move(1000, 500, 100, 400),
         max_oi: 1_000 * S,
-        exit_window: 10,
         max_staleness: 50,
         min_mm: 1,
-        reward_bps: 0,
-        reward_recipient: OldKey::default(),
+        reward_recipient: OldKey::new_from_array([7; 32]),
         funding_cfg: 0,
+        max_front_bps: 0,
+        insurance_auth: OldKey::default(),
+        buffer_auth: OldKey::default(),
     }
 }

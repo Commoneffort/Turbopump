@@ -1,0 +1,6 @@
+# The percolator-lean engine we run, built unmodified from Yakovenko's repo (via our fork).
+# Change only by moving to a newer upstream commit: see LEAN_ENGINE.md.
+commit=05ee246
+upstream=https://github.com/aeyakovenko/percolator-lean.git
+fork=https://github.com/Commoneffort/percolator-lean.git
+sha256=663da39ba68278a2e0309420e6be791dd30f66dd930e521051f4e86f65eef82e

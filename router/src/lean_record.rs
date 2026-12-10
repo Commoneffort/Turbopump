@@ -7,7 +7,7 @@
 //! Here the router keeps, beside the record, a snapshot of the account as of its last action
 //! through the router: its equity and each leg's basis and the K index of its side. Between two
 //! actions, trading moves equity by exactly what the engine's K indices say (a leg's PnL is
-//! `basis × ΔK / POS_SCALE`, ADL and liquidation-driven K moves included). So at the next action
+//! `basis × ΔK / (POS_SCALE × K_SCALE)`, ADL and liquidation-driven K moves included). So at the next action
 //! the equity expected from trading alone is known, and:
 //!   - equity above it came from outside trading (an engine deposit, a shield's step): booked as
 //!     deposited, never as profit (nothing else raises an account's equity);
@@ -106,7 +106,7 @@ fn expected(program_id: &Pubkey, snap_ai: &AccountInfo, markets: &[(Pubkey, lean
         }
         let m = markets.iter().find(|(k, _)| *k == l.market).map(|(_, m)| m).ok_or(ProgramError::NotEnoughAccountKeys)?;
         let now = k_of(m, l.side);
-        let s = lean::POS_SCALE as u128;
+        let s = lean::POS_SCALE as u128 * lean::K_SCALE as u128;
         let held = basis_now(&l.market, l.side);
         if now >= l.k {
             e += (l.basis.min(held) as u128 * (now - l.k) as u128 / s) as i128;

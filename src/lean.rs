@@ -2,12 +2,12 @@
 //! the account layouts they read, and encoders for the instructions they call. The lean
 //! counterpart of `percolator.rs` (the Rust v16 engine), which stays for the markets still on it.
 //!
-//! Offsets are hardcoded from upstream `Percolator/Layout.lean` (percolator-lean 74d0e1b; the
-//! certified `percolator.so`, SHA-256 0cc3ddc0…). `lean-tests/` runs that exact binary in LiteSVM
+//! Offsets are hardcoded from upstream `Percolator/Layout.lean` (percolator-lean 05ee246, built
+//! unmodified from our fork github.com/Commoneffort/percolator-lean; see `LEAN_ENGINE.md`). `lean-tests/` runs that exact binary in LiteSVM
 //! and checks every offset and encoder here against it, so a layout change upstream fails those
 //! tests instead of being misread on chain.
 //!
-//! Shape (vs v16): one `Dex` per collateral mint (the shared vault of all its markets), one 368 B
+//! Shape (vs v16): one `Dex` per collateral mint (the shared vault of all its markets), one 464 B
 //! `Market` per asset, one 976 B `Portfolio` per account with up to 8 legs (one per market).
 //! Prices and sizes are E6. Every leg's PnL follows its side's cumulative `K` index.
 use solana_program::{
@@ -23,29 +23,30 @@ pub const LEAN_PROGRAM_ID: Pubkey = solana_program::pubkey!("E3ZM3KmZuW2s6fn4cp9
 
 pub const POS_SCALE: u64 = 1_000_000;
 pub const ADL_ONE: u64 = 1_000_000_000;
+/// Extra precision of the `K` indices: a leg's PnL is `basis × ΔK / (POS_SCALE × K_SCALE)`.
+pub const K_SCALE: u64 = 10_000;
 pub const BPS_DEN: u64 = 10_000;
 pub const K_ZERO: u64 = 0x4000_0000_0000_0000;
 pub const MAX_PRICE: u64 = 1_000_000_000_000;
 pub const MAX_OI: u64 = 10_000_000_000_000;
 pub const MAX_MKT_NOTIONAL: u64 = 100_000_000_000_000_000;
 pub const MAX_STALENESS: u64 = 9_000;
+/// Funding normalization window (8 hours at 400 ms a slot).
+pub const SLOTS_PER_8H: u64 = 72_000;
 pub const MIN_EXIT_WINDOW: u64 = 10;
 pub const MAX_EXIT_WINDOW: u64 = 216_000;
 pub const MAX_LEGS: usize = 8;
-pub const MIN_FIRST_INS_DEPOSIT: u64 = 1_000_000;
 /// The Solana rent `InitDex` insists on for its vault token account (X1's rent is lower).
 pub const DEX_VAULT_RENT_FLOOR: u64 = 2_039_280;
 
 pub const MAGIC_DEX: u32 = 0x5845_4450;
 pub const MAGIC_MARKET: u32 = 0x5054_4B4D;
 pub const MAGIC_PORTFOLIO: u32 = 0x4F4C_4650;
-pub const MAGIC_INSURANCE: u32 = 0x5253_4E49;
 pub const MAGIC_CLOSED: u32 = 0x4445_4144;
 
 pub const STATUS_ACTIVE: u8 = 0;
 pub const STATUS_WINDDOWN: u8 = 1;
 pub const STATUS_RESOLVED: u8 = 2;
-pub const STATUS_TOMBSTONED: u8 = 3;
 pub const SIDE_FLAT: u8 = 0;
 pub const SIDE_LONG: u8 = 1;
 pub const SIDE_SHORT: u8 = 2;
@@ -81,14 +82,14 @@ pub mod op {
     pub const LIQUIDATE: u8 = 12;
     pub const CLEAR_DEAD_LEG: u8 = 13;
     pub const START_WIND_DOWN: u8 = 14;
-    pub const FORCE_CLOSE_PAIR: u8 = 15;
     pub const RESOLVE_MARKET: u8 = 16;
     pub const CLAIM_RESOLVED: u8 = 17;
-    pub const TOMBSTONE_MARKET: u8 = 18;
     pub const CLOSE_ACCOUNT: u8 = 19;
     pub const CLAIM_REWARD: u8 = 21;
     pub const SET_PORTFOLIO_MATCHER: u8 = 22;
     pub const TRADE_WITH_MATCHER: u8 = 23;
+    pub const DEPOSIT_BUFFER: u8 = 24;
+    pub const WITHDRAW_BUFFER: u8 = 25;
 }
 
 /// `Trade` modes.
@@ -102,7 +103,7 @@ pub mod mode {
 }
 
 pub mod dex_off {
-    pub const SIZE: usize = 128;
+    pub const SIZE: usize = 136;
     pub const MAGIC: usize = 0;
     pub const VERSION: usize = 4;
     pub const VAULT_BUMP: usize = 5;
@@ -113,13 +114,16 @@ pub mod dex_off {
     pub const VAULT_BALANCE: usize = 88;
     pub const TOTAL_CAPITAL: usize = 96;
     pub const TOTAL_INSURANCE: usize = 104;
+    pub const TOTAL_RESIDUAL: usize = 112;
+    pub const TOTAL_REWARDS: usize = 120;
+    pub const TOTAL_BUFFER: usize = 128;
 }
 
 pub mod mkt_off {
-    pub const SIZE: usize = 368;
+    pub const SIZE: usize = 464;
     pub const MAGIC: usize = 0;
     pub const STATUS: usize = 4;
-    pub const DEFICIT_MODE: usize = 5;
+    pub const MAX_FRONT_BPS: usize = 6;
     pub const MARKET_ID: usize = 8;
     pub const DEX: usize = 16;
     pub const ORACLE_AUTH: usize = 48;
@@ -128,7 +132,6 @@ pub mod mkt_off {
     pub const WIND_DOWN_SLOT: usize = 96;
     pub const EXIT_WINDOW: usize = 104;
     pub const MAX_STALENESS: usize = 112;
-    pub const LAST_RAMP_SLOT: usize = 120;
     pub const IM_BPS: usize = 128;
     pub const MM_BPS: usize = 136;
     pub const LIQ_FEE_BPS: usize = 144;
@@ -138,7 +141,6 @@ pub mod mkt_off {
     pub const REALIZED_POOL: usize = 176;
     pub const INSURANCE: usize = 184;
     pub const TOTAL_POS_PNL: usize = 192;
-    pub const TOTAL_INS_SHARES: usize = 200;
     pub const OI_LONG: usize = 208;
     pub const OI_SHORT: usize = 216;
     pub const RAW_BASIS_LONG: usize = 224;
@@ -149,10 +151,17 @@ pub mod mkt_off {
     pub const K_SHORT: usize = 264;
     pub const ACTIVE_LEGS: usize = 288;
     pub const MIN_MM: usize = 296;
-    pub const REWARD_BPS: usize = 304;
-    pub const REWARD_ACCRUED: usize = 312;
-    pub const REWARD_RECIPIENT: usize = 320;
-    pub const FUNDING_CFG: usize = 352;
+    pub const REWARD_ACCRUED: usize = 304;
+    pub const REWARD_RECIPIENT: usize = 312;
+    pub const FUNDING_CFG: usize = 344;
+    pub const PREMIUM_EWMA: usize = 352;
+    pub const INS_FRONTED: usize = 360;
+    pub const INSURANCE_AUTH: usize = 368;
+    pub const BUFFER: usize = 400;
+    pub const BUFFER_AUTH: usize = 408;
+    pub const CUM_FRONTED: usize = 440;
+    pub const CUM_REPAID: usize = 448;
+    pub const CUM_BAD_DEBT_PAID: usize = 456;
 }
 
 pub mod pfl_off {
@@ -183,15 +192,6 @@ pub mod leg_off {
     pub const CACHED_IM: usize = 80;
     pub const LAST_REFRESH_SLOT: usize = 88;
     pub const LOCKED_MM: usize = 96;
-}
-
-pub mod ins_off {
-    pub const SIZE: usize = 88;
-    pub const MAGIC: usize = 0;
-    pub const MARKET_ID: usize = 8;
-    pub const OWNER: usize = 16;
-    pub const MARKET: usize = 48;
-    pub const SHARES: usize = 80;
 }
 
 fn bad() -> ProgramError {
@@ -233,14 +233,12 @@ pub fn is_lean_market_data(d: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarketView {
     pub status: u8,
-    pub deficit_mode: u8,
     pub market_id: u64,
     pub dex: Pubkey,
     pub oracle_auth: Pubkey,
     pub mark: u64,
     pub last_oracle_slot: u64,
     pub max_staleness: u64,
-    pub last_ramp_slot: u64,
     pub im_bps: u64,
     pub mm_bps: u64,
     pub liq_fee_bps: u64,
@@ -248,18 +246,21 @@ pub struct MarketView {
     pub max_move_bps: u64,
     pub max_oi: u64,
     pub insurance: u64,
-    pub total_ins_shares: u64,
     pub oi_long: u64,
     pub oi_short: u64,
+    pub raw_basis_long: u64,
+    pub raw_basis_short: u64,
     pub adl_long: u64,
     pub adl_short: u64,
     pub k_long: u64,
     pub k_short: u64,
     pub min_mm: u64,
-    pub reward_bps: u64,
     pub reward_accrued: u64,
     pub reward_recipient: Pubkey,
     pub funding_cfg: u64,
+    /// The market's bad-debt backstop: an uncovered loss is paid from it, and a loss that empties
+    /// it winds the market down at once.
+    pub buffer: u64,
 }
 
 pub fn market_view(d: &[u8]) -> Result<MarketView, ProgramError> {
@@ -269,14 +270,12 @@ pub fn market_view(d: &[u8]) -> Result<MarketView, ProgramError> {
     }
     Ok(MarketView {
         status: u8_at(d, STATUS)?,
-        deficit_mode: u8_at(d, DEFICIT_MODE)?,
         market_id: u64_at(d, MARKET_ID)?,
         dex: key_at(d, DEX)?,
         oracle_auth: key_at(d, ORACLE_AUTH)?,
         mark: u64_at(d, MARK_PRICE)?,
         last_oracle_slot: u64_at(d, LAST_ORACLE_SLOT)?,
         max_staleness: u64_at(d, MAX_STALENESS)?,
-        last_ramp_slot: u64_at(d, LAST_RAMP_SLOT)?,
         im_bps: u64_at(d, IM_BPS)?,
         mm_bps: u64_at(d, MM_BPS)?,
         liq_fee_bps: u64_at(d, LIQ_FEE_BPS)?,
@@ -284,18 +283,19 @@ pub fn market_view(d: &[u8]) -> Result<MarketView, ProgramError> {
         max_move_bps: u64_at(d, MAX_MOVE_BPS)?,
         max_oi: u64_at(d, MAX_OI)?,
         insurance: u64_at(d, INSURANCE)?,
-        total_ins_shares: u64_at(d, TOTAL_INS_SHARES)?,
         oi_long: u64_at(d, OI_LONG)?,
         oi_short: u64_at(d, OI_SHORT)?,
+        raw_basis_long: u64_at(d, RAW_BASIS_LONG)?,
+        raw_basis_short: u64_at(d, RAW_BASIS_SHORT)?,
         adl_long: u64_at(d, ADL_LONG)?,
         adl_short: u64_at(d, ADL_SHORT)?,
         k_long: u64_at(d, K_LONG)?,
         k_short: u64_at(d, K_SHORT)?,
         min_mm: u64_at(d, MIN_MM)?,
-        reward_bps: u64_at(d, REWARD_BPS)?,
         reward_accrued: u64_at(d, REWARD_ACCRUED)?,
         reward_recipient: key_at(d, REWARD_RECIPIENT)?,
         funding_cfg: u64_at(d, FUNDING_CFG)?,
+        buffer: u64_at(d, BUFFER)?,
     })
 }
 
@@ -329,9 +329,26 @@ impl MarketView {
         let allowed = (self.mark as u128 * bps as u128 / BPS_DEN as u128) as u64;
         allowed.saturating_sub(self.mark.abs_diff(price))
     }
-    /// With no open interest the engine sets any price at once; otherwise it is clamped.
+    /// The most funding a push at `slot` may carry by the market's funding config (0 when it is
+    /// off): `maxFund8hBps` of the mark per 8 hours since the last push (at most 80 hours), as the
+    /// engine's `handleUpdateOracle` computes it. The engine also requires move + funding within
+    /// the step (`room`); it refuses, rather than clamps, more.
+    pub fn funding_cap(&self, slot: u64) -> u64 {
+        if self.funding_cfg == 0 {
+            return 0;
+        }
+        let max_fund_e6 = ((self.funding_cfg >> 32) & 0xFFFF) as u128 * 100;
+        let dt = slot.saturating_sub(self.last_oracle_slot).min(SLOTS_PER_8H * 10) as u128;
+        (self.mark as u128 * (max_fund_e6 * dt) / (POS_SCALE as u128 * SLOTS_PER_8H as u128)).min(u64::MAX as u128) as u64
+    }
+    /// A funding config allowing oracle-supplied funding up to `max_8h_bps` of the price per 8 hours.
+    pub fn funding_cfg_max(max_8h_bps: u16) -> u64 {
+        (max_8h_bps as u64) << 32
+    }
+    /// An empty market (no open interest and no basis left on either side) takes any price at
+    /// once; otherwise the price is clamped.
     pub fn snaps(&self) -> bool {
-        self.oi_long == 0 && self.oi_short == 0
+        self.oi_long == 0 && self.oi_short == 0 && self.raw_basis_long == 0 && self.raw_basis_short == 0
     }
 }
 
@@ -418,13 +435,20 @@ impl PortfolioView {
     }
 }
 
-/// A leg's signed size in E6 units of the asset (+ long, − short), after the side's ADL scaling.
+/// A leg's signed size in E6 units of the asset (+ long, − short), after the side's ADL scaling:
+/// the engine's closeable quantity `⌊basis × oi_side / basis_side⌋` (`legCloseCap`).
 pub fn leg_size(leg: &Leg, m: &MarketView) -> i128 {
     if leg.side == SIDE_FLAT || leg.raw_basis == 0 {
         return 0;
     }
-    let adl = if leg.side == SIDE_LONG { m.adl_long } else { m.adl_short };
-    let q = (leg.raw_basis as u128 * adl as u128 / ADL_ONE as u128) as i128;
+    let (oi, raw) = if leg.side == SIDE_LONG { (m.oi_long, m.raw_basis_long) } else { (m.oi_short, m.raw_basis_short) };
+    let q = if raw == 0 {
+        0
+    } else if oi >= raw {
+        leg.raw_basis as i128
+    } else {
+        (leg.raw_basis as u128 * oi as u128 / raw as u128) as i128
+    };
     if leg.side == SIDE_LONG { q } else { -q }
 }
 
@@ -435,10 +459,11 @@ pub fn leg_pnl(leg: &Leg, m: &MarketView) -> i128 {
     if leg.side != SIDE_FLAT && leg.raw_basis > 0 {
         let k = if leg.side == SIDE_LONG { m.k_long } else { m.k_short };
         let raw = leg.raw_basis as u128;
+        let s = POS_SCALE as u128 * K_SCALE as u128;
         if k > leg.entry_k {
-            p += (raw * (k - leg.entry_k) as u128 / POS_SCALE as u128) as i128;
+            p += (raw * (k - leg.entry_k) as u128 / s) as i128;
         } else if leg.entry_k > k {
-            p -= ((raw * (leg.entry_k - k) as u128).div_ceil(POS_SCALE as u128)) as i128;
+            p -= ((raw * (leg.entry_k - k) as u128).div_ceil(s)) as i128;
         }
     }
     p
@@ -500,14 +525,19 @@ pub struct MarketParams {
     pub trade_fee_bps: u64,
     pub max_move_bps: u64,
     pub max_oi: u64,
-    pub exit_window: u64,
     pub max_staleness: u64,
     pub min_mm: u64,
-    /// Share of the trade fee (bps) that accrues to `reward_recipient` (the rest is insurance).
-    pub reward_bps: u64,
+    /// Receives the whole trade fee (required when `trade_fee_bps` > 0).
     pub reward_recipient: Pubkey,
     /// 0 = built-in funding off.
     pub funding_cfg: u64,
+    /// Cap (bps of the market's insurance) on paying winners from insurance before the losers'
+    /// money is realized; 0 = never.
+    pub max_front_bps: u16,
+    /// May withdraw the market's unencumbered insurance; zero = donations only.
+    pub insurance_auth: Pubkey,
+    /// May withdraw the bad-debt buffer; zero = donations only (swept at resolution).
+    pub buffer_auth: Pubkey,
 }
 
 impl MarketParams {
@@ -535,17 +565,16 @@ impl MarketParams {
 }
 
 pub fn create_market(dex: &Pubkey, market: &Pubkey, mint: &Pubkey, oracle_auth: &Pubkey, creator: &Pubkey, p: &MarketParams) -> Instruction {
+    // Bytes 57..65 (the exit window before 05ee246) are reserved: written as 0.
     let mut d = vec![op::CREATE_MARKET];
-    for v in [p.init_price, p.im_bps, p.mm_bps, p.liq_fee_bps, p.trade_fee_bps, p.max_move_bps, p.max_oi, p.exit_window, p.max_staleness, p.min_mm] {
+    for v in [p.init_price, p.im_bps, p.mm_bps, p.liq_fee_bps, p.trade_fee_bps, p.max_move_bps, p.max_oi, 0, p.max_staleness, p.min_mm] {
         d.extend_from_slice(&v.to_le_bytes());
     }
-    if p.reward_bps > 0 || p.funding_cfg != 0 {
-        d.extend_from_slice(&p.reward_bps.to_le_bytes());
-        d.extend_from_slice(p.reward_recipient.as_ref());
-    }
-    if p.funding_cfg != 0 {
-        d.extend_from_slice(&p.funding_cfg.to_le_bytes());
-    }
+    d.extend_from_slice(p.reward_recipient.as_ref());
+    d.extend_from_slice(&p.funding_cfg.to_le_bytes());
+    d.extend_from_slice(&p.max_front_bps.to_le_bytes());
+    d.extend_from_slice(p.insurance_auth.as_ref());
+    d.extend_from_slice(p.buffer_auth.as_ref());
     ix(vec![w(dex), w(market), r(mint), r(oracle_auth), s(creator)], d)
 }
 
@@ -620,23 +649,28 @@ pub fn liquidate_takeover(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, portfoli
 }
 
 /// `Liquidate` mode 0, a bankrupt account (shortfall > 0): closes it against the market's OI with
-/// the insurance draw and, past that, ADL. Permissionless; the fee goes to `liquidator_token`.
+/// the bad-debt buffer and, past that, ADL (or, once the buffer is empty, wind-down). Permissionless; the fee goes to `liquidator_token`.
 pub fn liquidate_bankrupt(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, portfolio: &Pubkey, liquidator_token: &Pubkey, qty: u64) -> Instruction {
     let mut d = vec![op::LIQUIDATE, 0];
     d.extend_from_slice(&qty.to_le_bytes());
     ix(vec![w(dex), w(market), w(portfolio), w(liquidator_token), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], d)
 }
 
-/// `DepositInsurance`: `receipt` is a fresh 88 B engine-owned account on the first deposit.
-#[allow(clippy::too_many_arguments)]
-pub fn deposit_insurance(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, receipt: &Pubkey, lp: &Pubkey, from: &Pubkey, amount: u64, donate: bool) -> Instruction {
-    let mut d = with_u64(op::DEPOSIT_INSURANCE, amount);
-    d.push(donate as u8);
-    ix(vec![w(dex), w(market), w(receipt), s(lp), w(from), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], d)
+/// `DepositInsurance`: anyone adds to the market's insurance.
+pub fn deposit_insurance(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, depositor: &Pubkey, from: &Pubkey, amount: u64) -> Instruction {
+    ix(vec![w(dex), w(market), s(depositor), w(from), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], with_u64(op::DEPOSIT_INSURANCE, amount))
 }
-
-pub fn withdraw_insurance(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, receipt: &Pubkey, lp: &Pubkey, to: &Pubkey, shares: u64) -> Instruction {
-    ix(vec![w(dex), w(market), w(receipt), s(lp), w(to), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], with_u64(op::WITHDRAW_INSURANCE, shares))
+/// `WithdrawInsurance`: the market's `insurance_auth` signs.
+pub fn withdraw_insurance(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, auth: &Pubkey, to: &Pubkey, amount: u64) -> Instruction {
+    ix(vec![w(dex), w(market), s(auth), w(to), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], with_u64(op::WITHDRAW_INSURANCE, amount))
+}
+/// `DepositBuffer`: anyone adds to the market's bad-debt buffer.
+pub fn deposit_buffer(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, depositor: &Pubkey, from: &Pubkey, amount: u64) -> Instruction {
+    ix(vec![w(dex), w(market), s(depositor), w(from), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], with_u64(op::DEPOSIT_BUFFER, amount))
+}
+/// `WithdrawBuffer`: the market's `buffer_auth` signs.
+pub fn withdraw_buffer(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, auth: &Pubkey, to: &Pubkey, amount: u64) -> Instruction {
+    ix(vec![w(dex), w(market), s(auth), w(to), r(mint), w(&dex_vault(dex).0), r(&spl_token_id())], with_u64(op::WITHDRAW_BUFFER, amount))
 }
 
 /// `ClaimReward`: the market's `reward_recipient` signs; `amount` 0 = everything accrued.
@@ -646,9 +680,6 @@ pub fn claim_reward(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, recipient: &Pu
 
 pub fn start_wind_down(market: &Pubkey, caller: &Pubkey) -> Instruction {
     ix(vec![w(market), s(caller)], vec![op::START_WIND_DOWN])
-}
-pub fn force_close_pair(dex: &Pubkey, market: &Pubkey, long_pfl: &Pubkey, short_pfl: &Pubkey) -> Instruction {
-    ix(vec![w(dex), w(market), w(long_pfl), w(short_pfl)], vec![op::FORCE_CLOSE_PAIR])
 }
 pub fn resolve_market(dex: &Pubkey, market: &Pubkey) -> Instruction {
     ix(vec![w(dex), w(market)], vec![op::RESOLVE_MARKET])
@@ -699,11 +730,11 @@ mod tests {
 
     #[test]
     fn pnl_follows_k_with_engine_rounding() {
-        let m = MarketView { status: 0, deficit_mode: 0, market_id: 1, dex: Pubkey::default(), oracle_auth: Pubkey::default(), mark: 0,
-            last_oracle_slot: 0, max_staleness: 0, last_ramp_slot: 0, im_bps: 0, mm_bps: 0, liq_fee_bps: 0, trade_fee_bps: 0,
-            max_move_bps: 0, max_oi: 0, insurance: 0, total_ins_shares: 0, oi_long: 0, oi_short: 0, adl_long: ADL_ONE / 2,
-            adl_short: ADL_ONE, k_long: K_ZERO + 3_000_001, k_short: K_ZERO - 3_000_001, min_mm: 0, reward_bps: 0, reward_accrued: 0,
-            reward_recipient: Pubkey::default(), funding_cfg: 0 };
+        let m = MarketView { status: 0, market_id: 1, dex: Pubkey::default(), oracle_auth: Pubkey::default(), mark: 0,
+            last_oracle_slot: 0, max_staleness: 0, im_bps: 0, mm_bps: 0, liq_fee_bps: 0, trade_fee_bps: 0,
+            max_move_bps: 0, max_oi: 0, insurance: 0, oi_long: 1_000_000, oi_short: 2_000_000, raw_basis_long: 2_000_000,
+            raw_basis_short: 2_000_000, adl_long: ADL_ONE / 2, adl_short: ADL_ONE, k_long: K_ZERO + 30_000_010_000,
+            k_short: K_ZERO - 30_000_010_000, min_mm: 0, reward_accrued: 0, reward_recipient: Pubkey::default(), funding_cfg: 0, buffer: 0 };
         let long = Leg { side: SIDE_LONG, raw_basis: 2_000_000, entry_k: K_ZERO, pos_pnl: 5, ..Leg::default() };
         let short = Leg { side: SIDE_SHORT, raw_basis: 2_000_000, entry_k: K_ZERO, ..Leg::default() };
         assert_eq!(leg_pnl(&long, &m), 5 + 6_000_002);

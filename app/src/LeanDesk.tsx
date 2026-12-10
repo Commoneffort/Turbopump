@@ -715,7 +715,7 @@ function Bottom({ me, k, sym, snap, positions, record, send, busy, go }: { me?: 
             <Stat label="Margin" value={`${Number(m.imBps) / 100}% to open`} sub={`${Number(m.mmBps) / 100}% to keep`} />
             <Stat label="Trade fee" value={`${Number(m.tradeFeeBps) / 100}%`} sub={`liquidation fee ${Number(m.liqFeeBps) / 100}%`} />
             <Stat label="Open interest" value={`${qty(m.oiLong)} long`} sub={`${qty(m.oiShort)} short, at most ${qty(m.maxOi)}`} />
-            <Stat label="Insurance" value={usd6(m.insurance)} />
+            <Stat label="Bad-debt buffer" value={usd6(m.buffer)} sub={m.status === 0 ? "pays losses beyond a trader's margin" : "market winding down"} />
             <Stat label="Largest price step" value={`${Number(m.maxMoveBps) / 100}%`} sub="per oracle update" />
           </div>
         )}

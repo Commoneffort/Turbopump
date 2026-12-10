@@ -30,8 +30,10 @@ fn open_wires_the_market_to_the_vault() {
     assert_eq!(&m[lean::mkt_off::REWARD_RECIPIENT..lean::mkt_off::REWARD_RECIPIENT + 32], v.vault.as_ref(), "rewards to the vault");
     assert_eq!((at(lean::mkt_off::IM_BPS), at(lean::mkt_off::MM_BPS), at(lean::mkt_off::LIQ_FEE_BPS)), (1_000, 600, 100), "default tier = the router's 10% / 6%");
     assert_eq!(at(lean::mkt_off::MARK_PRICE), PRICE);
-    assert_eq!(at(lean::mkt_off::REWARD_BPS), 8_000);
-    assert_eq!(at(lean::mkt_off::FUNDING_CFG), 0, "funding off");
+    assert_eq!(&m[lean::mkt_off::MAX_FRONT_BPS..lean::mkt_off::MAX_FRONT_BPS + 2], &[0, 0], "no insurance fronting");
+    assert_eq!(&m[lean::mkt_off::INSURANCE_AUTH..lean::mkt_off::INSURANCE_AUTH + 32], &[0; 32], "insurance owned by no one");
+    assert_eq!(&m[lean::mkt_off::BUFFER_AUTH..lean::mkt_off::BUFFER_AUTH + 32], &[0; 32], "bad-debt buffer owned by no one");
+    assert_eq!(at(lean::mkt_off::FUNDING_CFG), 10 << 32, "oracle funding (the holding fee), at most 10 bps per 8 hours");
     let lp = v.e.portfolio(&v.lp);
     assert_eq!(lp.owner, v.lp_owner);
     // Only one vault per (dex, feed).
@@ -99,13 +101,17 @@ fn deposit_roll_trade_harvest_withdraw() {
     // Too large for the vault's limits (2x NAV position, 0.5x NAV a fill): 60 units = $6,000.
     assert!(v.trade(&tp, &owner, 60 * S as i128).unwrap_err().contains("Custom(22051)"), "FillTooLarge");
 
-    // Harvest: rewards into the buffer, 10% of them into the work pool.
+    // Harvest: rewards into the vault's buffer, 20% of them on into the market's bad-debt buffer
+    // (and 10% of the vault's part into the work pool).
     let before = v.e.token_balance(&v.buffer);
     let reward = m.reward_accrued;
     let ix = v.harvest_ix();
     v.e.send(&[ix], &[]).expect("LeanHarvest");
-    assert_eq!(v.e.token_balance(&v.buffer), before + reward);
-    assert_eq!(v.e.market(&v.market).reward_accrued, 0);
+    let backstop = reward * 2_000 / 10_000;
+    assert!(backstop > 0);
+    assert_eq!(v.e.token_balance(&v.buffer), before + reward - backstop);
+    let m = v.e.market(&v.market);
+    assert_eq!((m.reward_accrued, m.buffer), (0, backstop));
     let ix = v.harvest_ix();
     assert!(v.e.send(&[ix], &[]).is_err(), "nothing left to harvest");
 

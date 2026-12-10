@@ -37,7 +37,7 @@ async function main() {
     const size = leg ? L.legSize(leg, m) : 0n;
     const book = ba ? L.decodeBook(ba.data) : null;
     console.log(`  ${v.symbol} vault ${k.vault.toBase58()}`);
-    console.log(`    market mark ${usd(m.mark)}, set ${slot - m.lastOracleSlot} slots ago (stale after ${m.maxStaleness}), OI long ${usd(m.oiLong)} short ${usd(m.oiShort)}, insurance ${usd(m.insurance)}, rewards ${usd(m.rewardAccrued)}`);
+    console.log(`    market mark ${usd(m.mark)}, set ${slot - m.lastOracleSlot} slots ago (stale after ${m.maxStaleness}), OI long ${usd(m.oiLong)} short ${usd(m.oiShort)}, insurance ${usd(m.insurance)}, bad-debt buffer ${usd(m.buffer)}, status ${m.status}, rewards ${usd(m.rewardAccrued)}`);
     console.log(`    LP collateral ${usd(lp.capital)}, position ${Number(size) / 1e6} ${v.symbol}${leg ? `, open PnL ${usd(L.legPnl(leg, m))}` : ""}`);
     console.log(`    epoch ${vs.epoch} (ends in ${vs.epochStart + vs.epochLen - slot} slots), NAV ${usd(vs.lastNav)}, pending in ${usd(vs.pendingDeposit)}, pending out ${vs.pendingWithdraw} shares${vs.needsFlat ? ", MUST GET FLAT" : ""}`);
     if (book) console.log(`    book: ${book.entries.length} queued, mark ${usd(book.markPrice)} at ${book.markPublish}`);
