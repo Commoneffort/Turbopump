@@ -5,21 +5,21 @@
     {
       "symbol": "BTC",
       "feed": "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
-      "market": "AcJKvGJBcyeEy5LQwUFNbo8PXDbkqhqeu8wgPGSvhghA",
-      "vault": "3VKjhbsgqKe2Y7Vv1EUrYvtMCZMf9ZCbWrbaUJ2g8PSo"
+      "market": "7HmnanP7ZBirwALZ5QrQNJ43XCzjwEFwgGstHcK5cKZA",
+      "vault": "CxTqXg5ym1pNQQa6qtNDwenyap9pmKiudWaQRvJuw1VY"
     },
     {
       "symbol": "ETH",
       "feed": "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
-      "market": "B5bsQW72XW7RdFdp4wphsXpWKrbF8RYrnC8q8jaE5jMv",
-      "vault": "9q7i3tyqbGJHchMXmdSRhGBwf1Xgo34uUC6uzbEozxuF"
+      "market": "H45GuDaMHfbTPH7omTn48eNQr2JHpVuSGNcst4r3asg1",
+      "vault": "n3PPv7XZpCvi4nA7xw83CWnyadP1KsAYSfjjv4Pe4ft"
     },
     {
       "symbol": "SOL",
       "feed": "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
-      "market": "2S1ifhjUMbBr6bckBGS9dmk9K8gtqwxDDyYBkwhTqK4D",
-      "vault": "H64AasmtXpmqytCM7HYPNJQcHxKDXHPrpkvUhC5Z7KXA"
+      "market": "Fdg55iVWHkdnPyHGmQmy4eVCAGhCsPXCVekQiQdxyFZK",
+      "vault": "4iLWV8EmcLwxHFqUQkjhbZe9SLhcvoefT8FNWsnRC6kA"
     }
   ],
-  "dex": "DGcgcdNvDP8KU21VKsHQbFuVp5dDmNN5oxBdVjs4rTY6"
+  "dex": "BXibm7edgP7oR9zoBnQpPhLHAFEXjfQtRgLJKcfMHDRs"
 }
