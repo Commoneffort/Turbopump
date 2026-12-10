@@ -290,3 +290,33 @@ fn the_reserve_tops_up_a_thin_lp() {
     assert_eq!(v.e.token_balance(&v.buffer), 0, "the whole reserve went in (want > cash)");
     assert_eq!(v.e.portfolio(&v.lp).capital, cap + cash);
 }
+
+/// Audit 2026-12-10: once a stale market is wound down (anyone may, after max_staleness), the vault
+/// cannot roll and the market cannot resolve while any leg stays open; ClearDeadLeg (permissionless,
+/// the keeper's `clearDeadLegs`) closes them, and the depositors are paid out.
+#[test]
+fn a_wound_down_market_pays_depositors_after_dead_legs_clear() {
+    let (mut v, lp_user, coll, shares) = funded();
+    let (owner, tp) = trader(&mut v, 1_000 * S);
+    v.trade(&tp, &owner, 10 * S as i128).expect("open");
+    let last = v.e.market(&v.market).last_oracle_slot;
+    v.e.set_slot(last + lean::MAX_STALENESS + 1);
+    let stranger = Keypair::new();
+    v.e.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    v.e.send(&[lean::start_wind_down(&o(&v.market), &o(&stranger.pubkey()))], &[&stranger]).expect("a stranger winds a stale market down");
+    assert_eq!(v.e.market(&v.market).status, lean::STATUS_WINDDOWN);
+    let all = v.e.token_balance(&shares);
+    request_withdraw(&mut v, &lp_user, &shares, all);
+    assert!(v.roll_by_router(1).is_err(), "no roll while the vault's leg is open");
+    let slot = v.e.slot() + lean::MAX_EXIT_WINDOW + 1;
+    v.e.set_slot(slot);
+    assert!(v.e.send(&[lean::resolve_market(&o(&v.e.dex), &o(&v.market))], &[]).is_err(), "no resolve with legs open");
+    for p in [tp, v.lp] {
+        v.e.send(&[lean::clear_dead_leg(&o(&v.e.dex), &o(&v.market), &o(&p), &[])], &[]).expect("clear dead leg");
+    }
+    v.e.send(&[lean::resolve_market(&o(&v.e.dex), &o(&v.market))], &[]).expect("resolve");
+    v.roll_by_router(1).expect("roll after resolution");
+    v.claim(&lp_user, 1, &coll, &shares).expect("claim");
+    assert!(v.e.token_balance(&coll) > 9_990 * S, "depositor paid: {}", v.e.token_balance(&coll));
+    assert!(v.e.portfolio(&tp).capital > 990 * S, "trader keeps its collateral");
+}

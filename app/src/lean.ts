@@ -29,7 +29,8 @@ export const V_OPEN_LEAN_VAULT = 50, V_PUSH = 51, V_HEARTBEAT = 52, V_TRADE = 53
   V_REQUEST_WITHDRAW = 18, V_CLAIM = 20;
 export const R_OPEN_BOOK = 3, R_ADVANCE = 5, R_EXPIRE = 7, R_REQUEST_SETTLE = 9, R_SETTLE = 10,
   R_LEAN_OPEN_ACCOUNT = 60, R_LEAN_WITHDRAW = 61, R_LEAN_REQUEST = 62, R_LEAN_FILL = 64;
-const OP_DEPOSIT = 6, OP_DEPOSIT_BUFFER = 24;
+const OP_DEPOSIT = 6, OP_DEPOSIT_BUFFER = 24, OP_CLEAR_DEAD_LEG = 13;
+export const STATUS_ACTIVE = 0, STATUS_WINDDOWN = 1, STATUS_RESOLVED = 2;
 
 // ---- addresses ----
 const pda = (seeds: (Buffer | Uint8Array)[], program: PublicKey) => PublicKey.findProgramAddressSync(seeds, program)[0];
@@ -250,6 +251,12 @@ export const engineDeposit = (dex: PublicKey, mint: PublicKey, portfolio: Public
 export const engineDepositBuffer = (dex: PublicKey, mint: PublicKey, market: PublicKey, owner: PublicKey, from: PublicKey, amount: bigint) =>
   new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(market), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
     data: Buffer.concat([Buffer.from([OP_DEPOSIT_BUFFER]), u64le(amount)]) });
+
+/** Engine ClearDeadLeg (permissionless): on a wound-down market, closes a portfolio's leg at the
+ *  mark so the market can resolve and the vault can roll its depositors out. `others`: the
+ *  portfolio's other leg markets (needed if the close leaves a shortfall). */
+export const clearDeadLeg = (dex: PublicKey, market: PublicKey, portfolio: PublicKey, others: PublicKey[] = []) =>
+  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(market), w(portfolio), ...others.map(r)], data: Buffer.from([OP_CLEAR_DEAD_LEG]) });
 
 /** LeanOpenAccount: the wallet's main account, or with `sub` (1..255) one of its isolated accounts. */
 export const openAccount = (wallet: PublicKey, dex: PublicKey, sub = 0) => {

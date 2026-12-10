@@ -681,6 +681,14 @@ pub fn claim_reward(dex: &Pubkey, mint: &Pubkey, market: &Pubkey, recipient: &Pu
 pub fn start_wind_down(market: &Pubkey, caller: &Pubkey) -> Instruction {
     ix(vec![w(market), s(caller)], vec![op::START_WIND_DOWN])
 }
+/// `ClearDeadLeg` (permissionless): on a wound-down market, closes a portfolio's leg at the mark
+/// (on an active one, only a leg whose side ADL wiped out). `others`: the portfolio's other leg
+/// markets, needed when the close leaves a shortfall.
+pub fn clear_dead_leg(dex: &Pubkey, market: &Pubkey, portfolio: &Pubkey, others: &[Pubkey]) -> Instruction {
+    let mut a = vec![w(dex), w(market), w(portfolio)];
+    a.extend(others.iter().map(r));
+    ix(a, vec![op::CLEAR_DEAD_LEG])
+}
 pub fn resolve_market(dex: &Pubkey, market: &Pubkey) -> Instruction {
     ix(vec![w(dex), w(market)], vec![op::RESOLVE_MARKET])
 }

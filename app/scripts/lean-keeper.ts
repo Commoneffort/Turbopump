@@ -280,6 +280,25 @@ async function scanLiquidations() {
   }
 }
 
+// A wound-down market (its price went older than max_staleness and anyone called StartWindDown)
+// cannot resolve, and our vault cannot roll its depositors out, while any portfolio still holds a
+// leg in it: close each such leg at the mark (ClearDeadLeg, permissionless). Checked each liq scan.
+let lastDead = 0;
+async function clearDeadLegs() {
+  if (Date.now() - lastDead < LIQ_SCAN_MS) return;
+  lastDead = Date.now();
+  const ms = await read(keys.map(k => k.market));
+  const dead = keys.filter((k, i) => ms[i] && L.decodeMarket(ms[i]!.data).status === L.STATUS_WINDDOWN);
+  if (!dead.length) return;
+  const accts = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: dex.toBase58() } }] });
+  for (const k of dead) for (const a of accts) {
+    const legs = L.decodePortfolio(a.account.data).legs.map(l => l.market);
+    if (!legs.some(m => m.equals(k.market))) continue;
+    await sendIfOk(`clear dead leg ${a.pubkey.toBase58().slice(0, 8)} on ${k.market.toBase58().slice(0, 6)}`,
+      [L.clearDeadLeg(dex, k.market, a.pubkey, legs.filter(m => !m.equals(k.market)))]);
+  }
+}
+
 // A rate-limited RPC can reject a request nobody awaits any more (a confirmation's subscription):
 // logged, not fatal.
 process.on("unhandledRejection", e => log("unhandled:", String((e as any)?.message ?? e).slice(0, 160)));
@@ -304,6 +323,7 @@ async function main() {
     await step("copies", scanCopies);
     await step("shields", scanShields);
     await step("liquidations", scanLiquidations);
+    await step("dead legs", clearDeadLegs);
     await new Promise(r => setTimeout(r, POLL_MS));
   }
 }
