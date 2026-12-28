@@ -69,7 +69,7 @@ fn open_trader(v: &mut V, amount: u64) -> T {
     let portfolio = pda(&[b"portfolio", dex.as_ref(), wallet.pubkey().as_ref()], &ROUTER_ID);
     let ix = Instruction {
         program_id: ROUTER_ID,
-        accounts: vec![s(&wallet.pubkey()), w(&trader), w(&portfolio), w(&dex), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
+        accounts: vec![s(&wallet.pubkey()), w(&trader), w(&portfolio), r(&dex), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
         data: vec![R_LEAN_OPEN_ACCOUNT],
     };
     v.e.send(&[ix], &[&wallet]).expect("LeanOpenAccount");
@@ -141,7 +141,7 @@ fn fill_x(v: &mut V, t: &T, executor: &Keypair, others: &[Address]) -> Result<u6
             w(&t.wallet.pubkey()),
             w(&book(v)),
             w(&v.vault),
-            w(&v.e.dex),
+            r(&v.e.dex),
             w(&v.market),
             w(&t.portfolio),
             w(&v.lp),
@@ -222,7 +222,7 @@ fn request_fill_close_withdraw() {
             s(&t.wallet.pubkey()),
             r(&t.trader),
             w(&t.portfolio),
-            w(&v.e.dex),
+            r(&v.e.dex),
             w(&to),
             r(&v.e.mint),
             w(&lean::dex_vault(&v.e.dex).0),
@@ -375,7 +375,7 @@ fn one_account_cross_margined_across_two_markets() {
             s(&t.wallet.pubkey()),
             r(&t.trader),
             w(&t.portfolio),
-            w(&v.e.dex),
+            r(&v.e.dex),
             w(&to),
             r(&v.e.mint),
             w(&lean::dex_vault(&v.e.dex).0),
@@ -464,7 +464,7 @@ fn fill_order(v: &mut V, t: &T, index: u8, price: u64, executor: &Keypair) {
                 w(&t.wallet.pubkey()),
                 w(&book(v)),
                 w(&v.vault),
-                w(&v.e.dex),
+                r(&v.e.dex),
                 w(&v.market),
                 w(&t.portfolio),
                 w(&v.lp),
@@ -677,7 +677,7 @@ fn liquidation_shield_on_a_lean_account() {
                 w(&shield),
                 r(&t.trader),
                 w(&src),
-                w(&dex),
+                r(&dex),
                 w(&t.portfolio),
                 r(&v.e.mint),
                 w(&lean::dex_vault(&dex).0),
@@ -701,7 +701,7 @@ fn liquidation_shield_on_a_lean_account() {
     let other = open_trader(&mut v, 10 * S);
     let mut ix_bad = Instruction {
         program_id: ROUTER_ID,
-        accounts: vec![s(&exec.pubkey()), w(&shield), r(&other.trader), w(&src), w(&dex), w(&other.portfolio), r(&v.e.mint), w(&lean::dex_vault(&dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
+        accounts: vec![s(&exec.pubkey()), w(&shield), r(&other.trader), w(&src), r(&dex), w(&other.portfolio), r(&v.e.mint), w(&lean::dex_vault(&dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
         data: vec![R_TRIGGER_SHIELD],
     };
     assert!(v.e.send(&[ix_bad.clone()], &[&exec]).is_err(), "another account");
@@ -814,7 +814,7 @@ fn track_record_on_a_lean_account() {
     let wd = |v: &V, amount: u64, extra: &[Address]| Instruction {
         program_id: ROUTER_ID,
         accounts: [
-            vec![s(&t.wallet.pubkey()), r(&t.trader), w(&t.portfolio), w(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), w(&v.market)],
+            vec![s(&t.wallet.pubkey()), r(&t.trader), w(&t.portfolio), r(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), w(&v.market)],
             extra.iter().map(w).collect(),
         ]
         .concat(),
@@ -836,46 +836,53 @@ fn equity_of(v: &V, pfl: &Address) -> i128 {
     lean::equity(&v.e.portfolio(pfl), &[(v.market, m)]).unwrap()
 }
 
+/// The engine charges the funding itself, from how far trades were from the mark: the vault's spread
+/// on one-way buying makes the longs pay (the vault, short, receives), fading once trading stops.
 #[test]
-fn the_crowded_side_pays_a_holding_fee_as_funding() {
+fn the_engine_charges_funding_from_the_premium() {
     let (mut v, _, _, _) = setup();
     let t = open_trader(&mut v, 1_000 * S);
     let exec = Keypair::new();
     v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
-    // A long the vault takes the other side of (30% of its 200-unit limit; the first 10% is
-    // free): the vault short, traders net long.
-    trade(&mut v, &t, 60 * S as i128, 100 * S, &exec);
+    trade(&mut v, &t, 40 * S as i128, 100 * S, &exec);
     let held = position(&v, &t.portfolio);
     assert!(held > 0);
-    let (e0, l0, k0) = (equity_of(&v, &t.portfolio), equity_of(&v, &v.lp), v.e.market(&v.market).k_long);
-
-    // An hour at the same price: the router does not push an unchanged price, so the keeper's
-    // heartbeat does, and funds all the time since the last push (the vault's use of its limit
-    // sets the rate).
+    let m0 = v.e.market(&v.market);
+    let (e0, l0) = (equity_of(&v, &t.portfolio), equity_of(&v, &v.lp));
+    println!("premium {} bps", (m0.premium as i128 - lean::PREM_ZERO as i128) as f64 / lean::PREM_BP as f64);
+    assert!(m0.premium > lean::PREM_ZERO, "bought above the mark");
     let s0 = v.e.slot() + 9_000;
     v.e.set_slot(s0);
     heartbeat(&mut v, 100 * S).expect("heartbeat (price unchanged)");
     let m = v.e.market(&v.market);
-    assert_eq!(m.mark, 100 * S, "the price did not move");
-    assert!(m.k_long < k0, "longs paid: K long fell");
-    let (e1, l1) = (equity_of(&v, &t.portfolio), equity_of(&v, &v.lp));
-    let paid = e0 - e1;
-    let max = held * 100 / 10_000; // at most 0.01% of the position's value an hour (e6)
-    println!("long {held}: paid {paid} (cap {max}); vault +{}", l1 - l0);
-    assert!(paid > 0 && paid <= max + 1, "a holding fee, at most the cap: {paid}");
-    // At `used` of the 200-unit limit: (used - 10%) / 90% of the top rate (0.01% an hour), for
-    // an hour on what is held at $100 (the vault's fill cap may have cut the trade).
-    let used = held * 10_000 / (200 * S as i128);
-    assert!(used > 1_000, "past the free 10%: {used}");
-    let expect = held * 100 * (used - 1_000) / 9_000 / 10_000;
-    assert!((paid - expect).abs() <= expect / 100 + 2, "{paid} vs {expect}");
-    assert!((l1 - l0 - paid).abs() <= 2, "what the long paid, the vault (short) received");
+    assert!(m.k_long < m0.k_long && m.k_short > m0.k_short, "longs paid shorts");
+    let (paid, got) = (e0 - equity_of(&v, &t.portfolio), equity_of(&v, &v.lp) - l0);
+    let cap = held * 100 * 10 / 10_000 * 9_000 / lean::SLOTS_PER_8H as i128;
+    println!("an hour of {held} long: paid {paid}, vault got {got}, at most {cap}");
+    assert!(paid > 0 && paid <= cap + 1, "within 10 bps per 8 hours: {paid}");
+    assert!(got <= paid && paid - got <= 2, "no more received than paid");
+}
 
-    // A flat market takes no funding (the engine requires 0 there): close, then time passes.
-    trade(&mut v, &t, -held, 100 * S, &exec);
-    let s1 = v.e.slot() + 9_000;
-    v.e.set_slot(s1);
-    heartbeat(&mut v, 100 * S).expect("heartbeat on a flat market");
+/// Money leaves, and positions grow, only at current prices: with the price 6 minutes old a
+/// withdrawal is refused until anyone brings the reporters' price in.
+#[test]
+fn an_old_price_holds_a_withdrawal_until_anyone_refreshes_it() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = Keypair::new();
+    v.e.svm.airdrop(&exec.pubkey(), 1_000_000_000).unwrap();
+    trade(&mut v, &t, 10 * S as i128, 100 * S, &exec);
+    let to = v.e.token_account(&t.wallet.pubkey(), 0);
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&t.wallet.pubkey()), r(&t.trader), w(&t.portfolio), r(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), w(&v.market)],
+        data: [vec![R_LEAN_WITHDRAW], S.to_le_bytes().to_vec()].concat(),
+    };
+    let late = v.e.slot() + 1_000;
+    v.e.set_slot(late);
+    assert!(v.e.send(&[ix.clone()], &[&t.wallet]).is_err(), "the price is too old");
+    heartbeat(&mut v, 99 * S).expect("anyone refreshes it");
+    v.e.send(&[ix], &[&t.wallet]).expect("then it goes");
 }
 
 const V_HEARTBEAT: u8 = 52;
@@ -968,7 +975,7 @@ fn open_isolated(v: &mut V, main: &T, sub: u8, amount: u64) -> T {
     let portfolio = pda(&[b"portfolio", trader.as_ref()], &ROUTER_ID);
     let ix = Instruction {
         program_id: ROUTER_ID,
-        accounts: vec![s(&wallet.pubkey()), w(&trader), w(&portfolio), w(&dex), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
+        accounts: vec![s(&wallet.pubkey()), w(&trader), w(&portfolio), r(&dex), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
         data: vec![R_LEAN_OPEN_ACCOUNT, sub],
     };
     v.e.send(&[ix], &[&wallet]).expect("LeanOpenAccount (isolated)");
@@ -995,7 +1002,8 @@ fn an_isolated_lean_account_keeps_its_own_position_and_money() {
     let (m0, i0) = (equity_of(&v, &main.portfolio), equity_of(&v, &iso.portfolio));
     walk_mark(&mut v, 95 * S);
     let (m1, i1) = (equity_of(&v, &main.portfolio), equity_of(&v, &iso.portfolio));
-    assert!(i1 <= i0 - 20 * S as i128 && m1 >= m0 + 10 * S as i128, "iso {i0}->{i1}, main {m0}->{m1}");
+    // (Within a few hundred atoms of funding.)
+    assert!((i1 - i0 + 20 * S as i128).abs() < 1_000 && (m1 - m0 - 10 * S as i128).abs() < 1_000, "iso {i0}->{i1}, main {m0}->{m1}");
 
     // Its money goes back to the wallet's own token account only, after closing.
     trade(&mut v, &iso, -(4 * S as i128), 95 * S, &exec);
@@ -1005,7 +1013,7 @@ fn an_isolated_lean_account_keeps_its_own_position_and_money() {
     let ix = Instruction {
         program_id: ROUTER_ID,
         accounts: [
-            vec![s(&iso.wallet.pubkey()), r(&iso.trader), w(&iso.portfolio), w(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
+            vec![s(&iso.wallet.pubkey()), r(&iso.trader), w(&iso.portfolio), r(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
             legs.iter().map(w).collect(),
         ]
         .concat(),
@@ -1058,7 +1066,7 @@ fn open_lean_maker(v: &mut V, amount: u64) -> Mk {
     let portfolio = pda(&[b"lean_mkr_pfl", account.as_ref()], &VAULT_ID);
     let ix = Instruction {
         program_id: VAULT_ID,
-        accounts: vec![s(&kp.pubkey()), w(&account), w(&v.e.dex), r(&v.market), w(&portfolio), r(&owner), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
+        accounts: vec![s(&kp.pubkey()), w(&account), r(&v.e.dex), r(&v.market), w(&portfolio), r(&owner), r(&lean::LEAN_PROGRAM_ID), r(&SYSTEM)],
         data: vec![V_LEAN_OPEN_MAKER],
     };
     v.e.send(&[ix], &[&kp]).expect("LeanOpenMaker");
@@ -1103,7 +1111,7 @@ fn take_quote(v: &mut V, t: &T, m: &Mk, signer: &Keypair, size: i128, price: u64
     let ix = Instruction {
         program_id: ROUTER_ID,
         accounts: vec![
-            s(&t.wallet.pubkey()), w(&t.trader), w(&t.portfolio), w(&v.e.dex), w(&v.market),
+            s(&t.wallet.pubkey()), w(&t.trader), w(&t.portfolio), r(&v.e.dex), w(&v.market),
             w(&m.account), w(&m.portfolio), r(&m.owner), r(&v.router_auth), r(&VAULT_ID), r(&lean::LEAN_PROGRAM_ID), r(&INSTRUCTIONS_SYSVAR),
         ],
         data: d,
@@ -1153,7 +1161,7 @@ fn a_lean_maker_quote_fills_at_once_at_its_price_and_only_once() {
         d.extend_from_slice(&amount.to_le_bytes());
         Instruction {
             program_id: VAULT_ID,
-            accounts: vec![s(&m.kp.pubkey()), r(&m.account), w(&v.e.dex), r(&v.e.mint), w(&m.portfolio), r(&m.owner), w(to), w(&dvlt), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), r(&v.market)],
+            accounts: vec![s(&m.kp.pubkey()), r(&m.account), r(&v.e.dex), r(&v.e.mint), w(&m.portfolio), r(&m.owner), w(to), w(&dvlt), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), w(&v.market)],
             data: d,
         }
     };

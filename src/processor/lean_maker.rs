@@ -40,7 +40,7 @@ fn load_boxed(ai: &AccountInfo, program_id: &Pubkey) -> Result<Box<MakerState>, 
 /// `LeanOpenMaker` (the maker's wallet signs and pays): the maker account for `wallet` on a lean
 /// market and its lean portfolio, owned by this program's address for it.
 ///
-/// Accounts: 0 wallet [s, w], 1 maker account [w], 2 dex [w], 3 lean market, 4 portfolio [w],
+/// Accounts: 0 wallet [s, w], 1 maker account [w], 2 dex, 3 lean market, 4 portfolio [w],
 /// 5 portfolio owner, 6 lean engine, 7 system program.
 pub fn lean_open_maker(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let wallet = acc(accounts, 0)?;
@@ -52,7 +52,7 @@ pub fn lean_open_maker(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     let engine = acc(accounts, 6)?;
     let system = acc(accounts, 7)?;
     signer(wallet)?;
-    for w in [wallet, maker_ai, dex, portfolio] {
+    for w in [wallet, maker_ai, portfolio] {
         writable(w)?;
     }
     key_is(engine, &lean::LEAN_PROGRAM_ID)?;
@@ -71,7 +71,7 @@ pub fn lean_open_maker(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     invoke_signed(
         &lean::init_portfolio(dex.key, portfolio.key, &ok),
         &[dex.clone(), portfolio.clone(), owner.clone(), engine.clone()],
-        &[&[SEED_LEAN_MAKER_OWNER, mk.as_ref(), &[obump]]],
+        &[&[SEED_LEAN_MAKER_OWNER, mk.as_ref(), &[obump]], &[SEED_LEAN_MAKER_PORTFOLIO, mk.as_ref(), &[pbump]]],
     )?;
     let mut m: Box<MakerState> = Box::new(bytemuck::Zeroable::zeroed());
     m.magic = MAKER_MAGIC;
@@ -88,9 +88,9 @@ pub fn lean_open_maker(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
 /// `LeanMakerWithdraw` (the maker's wallet signs): `amount` from the maker's lean portfolio to a
 /// token account of the wallet's own, as far as the engine allows (its margin).
 ///
-/// Accounts: 0 wallet [s], 1 maker account, 2 dex [w], 3 mint, 4 portfolio [w], 5 portfolio
+/// Accounts: 0 wallet [s], 1 maker account, 2 dex, 3 mint, 4 portfolio [w], 5 portfolio
 /// owner, 6 destination token account [w], 7 dex token vault [w], 8 token program, 9 lean engine,
-/// then the markets of the portfolio's legs. Data: amount (u64).
+/// then the markets of the portfolio's legs [w]. Data: amount (u64).
 pub fn lean_maker_withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> ProgramResult {
     let wallet = acc(accounts, 0)?;
     let maker_ai = acc(accounts, 1)?;
@@ -103,7 +103,7 @@ pub fn lean_maker_withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount
     let token = acc(accounts, 8)?;
     let engine = acc(accounts, 9)?;
     signer(wallet)?;
-    for w in [dex, portfolio, to, dex_vault] {
+    for w in [portfolio, to, dex_vault] {
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;
@@ -117,10 +117,16 @@ pub fn lean_maker_withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount
         return Err(VaultError::BadAccount.into());
     }
     let trailing = &accounts[10..];
+    // Money leaves only at a current price: settled at each market's price, none of them old.
+    lean_vault::refresh(dex, portfolio, engine, trailing)?;
     let legs = lean::portfolio_view(&portfolio.try_borrow_data()?)?.leg_markets();
     let mut infos = vec![dex.clone(), portfolio.clone(), owner.clone(), to.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()];
-    for k in &legs {
-        infos.push(trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?.clone());
+    lean_vault::push_markets(&mut infos, &legs, trailing)?;
+    let now = Clock::get()?.slot;
+    for a in &infos[8..] {
+        if !lean::market_view(&a.try_borrow_data()?)?.fresh_at(now, lean_vault::PRICE_MAX_AGE_SLOTS) {
+            return Err(VaultError::BadOracle.into());
+        }
     }
     let (_, obump) = owner_address(program_id, maker_ai.key);
     invoke_signed(
@@ -134,9 +140,10 @@ pub fn lean_maker_withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount
 /// trades one quote between the taker's portfolio (its owner signs through the router) and the
 /// maker's, `size` (+ = the taker buys) at `price`. The quote id is used up here.
 ///
-/// Accounts: 0 router authority [s], 1 maker account [w], 2 dex [w], 3 lean market [w], 4 taker
+/// Accounts: 0 router authority [s], 1 maker account [w], 2 dex, 3 lean market [w], 4 taker
 /// portfolio [w], 5 taker portfolio owner [s], 6 maker portfolio [w], 7 maker portfolio owner,
-/// 8 lean engine, then the markets of either portfolio's other legs. Data: size (i128), price
+/// 8 lean engine, then the markets of either portfolio's other legs [w]
+/// (both up to date in them). Data: size (i128), price
 /// (u64), quote id (u64).
 pub fn lean_quote_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     if data.len() != 32 {
@@ -156,7 +163,7 @@ pub fn lean_quote_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u
     let engine = acc(accounts, 8)?;
     router_signed(router)?;
     signer(taker_owner)?;
-    for w in [maker_ai, dex, market, taker, maker_pf] {
+    for w in [maker_ai, market, taker, maker_pf] {
         writable(w)?;
     }
     key_is(engine, &lean::LEAN_PROGRAM_ID)?;
@@ -170,14 +177,17 @@ pub fn lean_quote_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u
     maker::use_quote(&mut m, id)?;
     m.fills = m.fills.saturating_add(1);
     maker::store(maker_ai, &m)?;
-    let (long, long_owner, short, short_owner) =
+    let (buyer, buyer_owner, seller, seller_owner) =
         if size > 0 { (taker.key, taker_owner.key, maker_pf.key, maker_owner.key) } else { (maker_pf.key, maker_owner.key, taker.key, taker_owner.key) };
-    let others: Vec<Pubkey> = accounts[9..].iter().map(|a| *a.key).collect();
-    let mut infos = vec![dex.clone(), market.clone(), taker.clone(), taker_owner.clone(), maker_pf.clone(), maker_owner.clone(), engine.clone()];
-    infos.extend(accounts[9..].iter().cloned());
+    let markets = lean::markets_of(
+        &[&lean::portfolio_view(&taker.try_borrow_data()?)?, &lean::portfolio_view(&maker_pf.try_borrow_data()?)?],
+        Some((lean::market_view(&market.try_borrow_data()?)?.market_id, *market.key)),
+    );
+    let mut infos = vec![dex.clone(), taker.clone(), taker_owner.clone(), maker_pf.clone(), maker_owner.clone(), engine.clone()];
+    lean_vault::push_markets(&mut infos, &markets, accounts)?;
     let (_, obump) = owner_address(program_id, maker_ai.key);
     invoke_signed(
-        &lean::trade_with(dex.key, market.key, long, long_owner, short, short_owner, lean::mode::NET, size.unsigned_abs() as u64, price, &others),
+        &lean::trade(dex.key, market.key, buyer, buyer_owner, seller, seller_owner, size.unsigned_abs() as u64, price, (false, false), &markets),
         &infos,
         &[&[SEED_LEAN_MAKER_OWNER, maker_ai.key.as_ref(), &[obump]]],
     )

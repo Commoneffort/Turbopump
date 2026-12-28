@@ -121,11 +121,12 @@ export default function Docs() {
           under the <b>v16</b> tab until its positions are closed; everything else on this page describes v16 unless it says Lean.
         </p>
         <p><b>Why move.</b> On Lean every trader, market and vault has its own small account, so a trade only touches the
-          accounts in it. A trade costs the engine about 2,600 compute units on Lean against about 139,000 on v16, and markets
+          accounts in it. A trade costs the engine about 6,000 compute units on Lean against about 139,000 on v16, and markets
           no longer have to be cranked forward all the time, which was most of what running v16 cost.</p>
         <p><b>Nobody holds a key over it.</b> A Lean market has no admin. Its only authorities are two addresses of our vault program,
           fixed when it was created: one moves the price, and it does so only to the router's median of the reporters' prices
-          (or, on a quiet market, to keep it from going stale); the other collects fee rewards into the vault. Every maintenance step
+          (anyone can have it do so once the price is a minute old); the other collects fee rewards into the vault. A market's
+          insurance and its bad-debt buffer have no key at all: nobody can take money out of them. Every maintenance step
           (taking the median, filling, rolling epochs, liquidating, collecting fees) can be done by anyone, and a keeper run by
           someone else with a brand-new key was tested doing all of it.</p>
         <table className="doc-table">
@@ -136,9 +137,12 @@ export default function Docs() {
             <tr><td>Instant trades</td><td>A maker signs a price for the trade; it fills in the slot it lands in, 0.3 to 0.6 s from asking. Only the maker's own money is on the other side. With no quote on offer, the trade is queued instead</td></tr>
             <tr><td>Orders</td><td>Stop, take-profit, trailing stop, limit, grid and TWAP, carried out by any keeper</td></tr>
             <tr><td>Also</td><td>One-click trading, isolated sub-accounts, close-only, the liquidation shield, track records and copy trading, vault deposits and withdrawals</td></tr>
-            <tr><td>Liquidation</td><td>Anyone can hand an account below its maintenance margin to the vault, which takes its positions over; the caller earns the engine's fee</td></tr>
-            <tr><td>Fees</td><td>The holding fee is collected as engine funding with each price update; a fill that grows the vault's position pays 0.05% more; liquidations pay the engine's own fee</td></tr>
-            <tr><td>Closing a losing position</td><td>Always possible: a close that flips the vault's position is priced at the mark, with no spread</td></tr>
+            <tr><td>Liquidation</td><td>Anyone can hand an account below its maintenance margin to the vault, which takes over only as much of the position as makes the rest safe again; the caller earns the engine's fee on that part. An account that can no longer pay its loss is closed by the engine, and the market's bad-debt buffer pays the rest</td></tr>
+            <tr><td>Funding</td><td>Set by the engine alone, from how far recent trades were from the index price: when buyers keep paying above it, longs pay shorts, and the other way round. At most 0.1% per 8 hours, fading to nothing within 4 hours after the last trade</td></tr>
+            <tr><td>Withdrawing</td><td>Needs a price at most about 6 minutes old in each market you hold a position in, so nobody can leave at a price they know is out of date. The page brings an old price up to date in the same transaction</td></tr>
+            <tr><td>If every price reporter disappeared</td><td>After 24 hours without a price anyone can end the market: positions close at the last price, and everyone takes their money out</td></tr>
+            <tr><td>Fees</td><td>A fill that grows the vault's position pays 0.05% more; liquidations pay the engine's own fee</td></tr>
+            <tr><td>Closing a losing position</td><td>Always possible: an account that cannot pay the spread any more closes at the index price itself</td></tr>
           </tbody>
         </table>
         <p><b>Run the keeper yourself</b> (any funded key; it pays only transaction fees and earns request bonds and liquidation fees):</p>

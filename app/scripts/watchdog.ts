@@ -250,7 +250,7 @@ async function lean(): Promise<string> {
   const keys = vs.flatMap(v => [new PublicKey(v.market), L.leanVaultAddress(dex, v.feed)]);
   const [accs, pf, tok, slot] = await Promise.all([
     conn.getMultipleAccountsInfo(keys),
-    conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: dex.toBase58() } }] }),
+    conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: L.PORTFOLIO_DEX_AT, bytes: dex.toBase58() } }] }),
     conn.getAccountInfo(L.dexVault(dex)),
     conn.getSlot(),
   ]);
@@ -262,7 +262,7 @@ async function lean(): Promise<string> {
     const m = L.decodeMarket(ma.data);
     markets.set(v.market, m);
     const age = slot - Number(m.lastOracleSlot);
-    if ((m.oiLong > 0n || m.oiShort > 0n) && age > Number(m.maxStaleness) / 2) stale.push(`${v.symbol} (mark ${age} slots old, stale at ${m.maxStaleness})`);
+    if ((m.oiLong > 0n || m.oiShort > 0n) && age > Number(L.PRICE_MAX_AGE)) stale.push(`${v.symbol} (mark ${age} slots old; withdrawals wait past ${L.PRICE_MAX_AGE}, the market can end past ${m.maxStaleness})`);
     if (va && C.decodeVault(new PublicKey(v.vault), va.data).needsFlat) flat.push(v.symbol);
   });
   // What the engine owes: every account's equity (a losing account's shortfall is not money the

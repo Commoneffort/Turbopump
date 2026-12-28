@@ -152,7 +152,7 @@ impl V {
             vec![
                 r(&self.router_auth),
                 w(&self.vault),
-                w(&self.e.dex),
+                r(&self.e.dex),
                 w(&self.market),
                 w(trader),
                 s(&owner.pubkey()),
@@ -185,7 +185,7 @@ impl V {
             accounts: vec![
                 s(&self.e.payer.pubkey()),
                 w(&self.vault),
-                w(&self.e.dex),
+                r(&self.e.dex),
                 w(&self.market),
                 w(&self.lp),
                 r(&self.lp_owner),
@@ -245,12 +245,19 @@ impl V {
         self.svm().set_account(k, Account { lamports: 10_000_000, data: d, owner: TOKEN_PROGRAM, executable: false, rent_epoch: 0 }).unwrap();
         k
     }
+    pub fn heartbeat_ix(&self) -> Instruction {
+        Instruction {
+            program_id: VAULT_ID,
+            accounts: vec![r(&self.vault), w(&self.market), r(&self.oracle), r(&self.report), r(&lean::LEAN_PROGRAM_ID)],
+            data: vec![TAG_HEARTBEAT],
+        }
+    }
     pub fn harvest_ix(&self) -> Instruction {
         Instruction {
             program_id: VAULT_ID,
             accounts: vec![
                 w(&self.vault),
-                w(&self.e.dex),
+                r(&self.e.dex),
                 w(&self.market),
                 w(&self.buffer),
                 w(&lean::dex_vault(&self.e.dex).0),
@@ -295,7 +302,8 @@ pub fn add_vault(&mut self, feed: [u8; 32], price: u64) -> usize {
     let v = self;
     let dex = v.e.dex;
     let vault = pda(&[b"canon", dex.as_ref(), &feed, &0u64.to_le_bytes()], &VAULT_ID);
-    let market = v.e.lean_account(lean::mkt_off::SIZE);
+    let market_key = v.e.lean_account(lean::mkt_off::SIZE);
+    let market = market_key.pubkey();
     v.ks.push(Keys {
         feed,
         vault,
@@ -325,7 +333,7 @@ pub fn add_vault(&mut self, feed: [u8; 32], price: u64) -> usize {
             w(&v.share_mint),
             w(&v.buffer),
             w(&v.escrow),
-            w(&v.market),
+            s(&v.market),
             w(&v.lp),
             r(&v.lp_owner),
             r(&v.oracle),
@@ -340,11 +348,16 @@ pub fn add_vault(&mut self, feed: [u8; 32], price: u64) -> usize {
         ],
         data: [vec![TAG_OPEN], feed.to_vec()].concat(),
     };
-    let cu = v.e.send(&[ix], &[]).expect("OpenLeanVault");
+    let cu = v.e.send(&[ix], &[&market_key]).expect("OpenLeanVault");
     println!("OpenLeanVault: {cu} CU");
     let tally = pda(&[b"tally", &feed], &ROUTER_ID);
     let ix = Instruction { program_id: VAULT_ID, accounts: vec![s(&payer), r(&v.vault), w(&v.pool), r(&SYSTEM), r(&tally)], data: vec![TAG_OPEN_WORK_POOL] };
     v.e.send(&[ix], &[]).expect("OpenWorkPool");
+    // The market's first price: anyone brings it, a slot later.
+    v.e.next_slot();
+    v.report(price);
+    let ix = v.heartbeat_ix();
+    v.e.send(&[ix], &[]).expect("first price");
     v.cur
 }
 

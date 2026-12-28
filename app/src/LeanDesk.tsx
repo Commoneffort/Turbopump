@@ -178,7 +178,7 @@ function useLeanBoard(conn: Connection, k: L.LeanVaultKeys, markets: Map<string,
       const ms = mk.current;
       if (!ms) return;
       try {
-        const accs = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: DEX.toBase58() } }] });
+        const accs = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: L.PORTFOLIO_DEX_AT, bytes: DEX.toBase58() } }] });
         const pfls = accs.filter(a => !own.has(a.pubkey.toBase58())).map(a => L.decodePortfolio(a.account.data)).filter(p => p.legs.some(l => l.market.equals(k.market)));
         // The portfolio's owner is the router account; its wallet is in that account (from byte 40).
         const owners = pfls.map(p => p.owner);
@@ -335,7 +335,7 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
         <button className="portfolio-btn" onClick={() => go("/portfolio")} title="Your positions, results and trading statistics across every market">
           <span>Portfolio</span><b aria-hidden>→</b>
         </button>
-        {me && mainOf(snap).exists && <div className="ticket-acct lean-panels"><Account me={me} snap={snap} legMarkets={legMarkets} record={record} send={send} busy={busy} /></div>}
+        {me && mainOf(snap).exists && <div className="ticket-acct lean-panels"><Account me={me} snap={snap} record={record} send={send} busy={busy} /></div>}
       </section>
       <section className="desk-bottom panel">
         <Bottom me={me ?? undefined} k={k} sym={sym} snap={snap} positions={positions} record={record} send={send} busy={busy} go={goLean} />
@@ -639,6 +639,7 @@ function Bottom({ me, k, sym, snap, positions, record, send, busy, go }: { me?: 
   const [tab, setTab] = useState<Tab>("positions");
   const tabs: [Tab, string, number?][] = [["positions", "Positions", positions.length], ["orders", "Open orders", snap.orders.length], ["shield", "Shield"], ["copy", "Copy trading"], ["record", "Track record"], ["market", "Market details"]];
   const m = snap.market;
+  const funding8h = L.fundingBps8h(m, BigInt(snap.slot));
   const ata = me ? getAssociatedTokenAddressSync(MINT, me) : undefined;
   const closeOn = (x: Pos) => {
     const kk = keysOf(x.market);
@@ -685,7 +686,7 @@ function Bottom({ me, k, sym, snap, positions, record, send, busy, go }: { me?: 
             <div className="elsewhere">
               <span>Margin left in closed isolated accounts:</span>
               {idle.map(a => <button key={a.acct.sub} className="link" disabled={!!busy || !!a.pending}
-                onClick={() => send(`Return ${usd6(a.portfolio!.capital)} to wallet`, [L.withdraw(me, DEX, MINT, ata!, a.portfolio!.capital, a.portfolio!.legs.map(l => l.market), [], a.acct)])}>
+                onClick={() => send(`Return ${usd6(a.portfolio!.capital)} to wallet`, withdrawIxs(me, snap, ata!, a.portfolio!.capital, a.portfolio, [], a.acct))}>
                 {symbolOf(CFG.vaults.map(v => new PublicKey(v.market)).find(mk => isoSub(snap.markets.get(mk.toBase58())!) === a.acct.sub) ?? PublicKey.default)}: return {usd6(a.portfolio!.capital)}</button>)}
             </div>
           )}
@@ -716,6 +717,7 @@ function Bottom({ me, k, sym, snap, positions, record, send, busy, go }: { me?: 
             <Stat label="Trade fee" value={`${Number(m.tradeFeeBps) / 100}%`} sub={`liquidation fee ${Number(m.liqFeeBps) / 100}%`} />
             <Stat label="Open interest" value={`${qty(m.oiLong)} long`} sub={`${qty(m.oiShort)} short, at most ${qty(m.maxOi)}`} />
             <Stat label="Bad-debt buffer" value={usd6(m.buffer)} sub={m.status === 0 ? "pays losses beyond a trader's margin" : "market winding down"} />
+            <Stat label="Funding now" value={funding8h === 0 ? "none" : `${fmt(Math.abs(funding8h) / 100, 4)}% per 8 h`} sub={funding8h === 0 ? "trades are at the index price" : funding8h > 0 ? "longs pay shorts" : "shorts pay longs"} />
             <Stat label="Largest price step" value={`${Number(m.maxMoveBps) / 100}%`} sub="per oracle update" />
           </div>
         )}
@@ -877,27 +879,34 @@ function LeanTwaps({ twaps, sym, board, go }: { twaps?: ReturnType<typeof L.deco
 
 type P = { me: PublicKey; snap: Snap; send: Send; busy?: string };
 
-function Account({ me, snap, legMarkets, record, send, busy }: P & { legMarkets: PublicKey[]; record: PublicKey[] }) {
+const VAULT_KEYS = CFG.vaults.map(v => L.leanVaultKeys(DEX, v.feed, new PublicKey(v.market)));
+/** A withdrawal with what it needs first (a current price, the vault settled). */
+const withdrawIxs = (me: PublicKey, snap: Snap, to: PublicKey, amount: bigint, p: L.LeanPortfolio | undefined, record: PublicKey[], acct?: L.LeanAcct) => [
+  ...L.withdrawSteps(p, snap.markets, BigInt(snap.slot), VAULT_KEYS, feed => C.aggregatePrice(me, feed)),
+  L.withdraw(me, DEX, MINT, to, amount, p ? L.legMarkets(p) : [], record, acct),
+];
+
+function Account({ me, snap, record, send, busy }: P & { record: PublicKey[] }) {
   const [amt, setAmt] = useState("");
   const pf = mainOf(snap).portfolio;
   const eq = pf ? L.equity(pf, snap.markets) : 0n;
   const mm = pf ? L.maintenance(pf, snap.markets) : 0n;
   const ata = getAssociatedTokenAddressSync(MINT, me);
-  const free = mainOf(snap).portfolio?.capital ?? 0n;
+  const free = pf ? L.withdrawable(pf, snap.markets) : 0n;
   const health = mm > 0n ? Number(eq) / Number(mm) : Infinity;
   return (
     <section className="card">
       <h2>Account</h2>
       <div className="lean-stats">
         <Stat label="Equity" value={usd6(eq)} sub={mm > 0n ? `keep above ${usd6(mm)} (${health === Infinity ? "" : `${fmt(health, 1)}×`})` : "no position"} />
-        <Stat label="Free collateral" value={usd6(free)} />
+        <Stat label="Can withdraw" value={usd6(free)} />
         <Stat label="Wallet USDC" value={usd6(snap.walletUsdc)} />
       </div>
       <div className="lean-row">
         <input className="mono" inputMode="decimal" placeholder="USDC" value={amt} onChange={e => setAmt(e.target.value)} />
         <button className="btn primary" disabled={!!busy || !(Number(amt) > 0)} onClick={() => send(`Deposit ${amt} USDC`, [L.engineDeposit(DEX, MINT, L.traderPortfolio(DEX, me), me, ata, toE6(amt))])}>Deposit</button>
         <button className="btn" disabled={!!busy || !(Number(amt) > 0) || !!mainOf(snap).pending} title={mainOf(snap).pending ? "Wait for your request to fill" : ""}
-          onClick={() => send(`Withdraw ${amt} USDC`, [L.withdraw(me, DEX, MINT, ata, toE6(amt), legMarkets, record)])}>Withdraw</button>
+          onClick={() => send(`Withdraw ${amt} USDC`, withdrawIxs(me, snap, ata, toE6(amt), pf, record))}>Withdraw</button>
         <button className="btn quiet" disabled={!!busy || free === 0n} onClick={() => setAmt(String(Number(free) / E6))}>max</button>
       </div>
     </section>

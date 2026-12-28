@@ -7,10 +7,14 @@
 // - Expire: requests past their grace.
 // - Epochs: a flat vault rolls directly; one holding a position queues a settlement at a delayed
 //   price; when the leavers cannot be paid with the position open, RequireFlat.
-// - Heartbeat: a quiet market's price, before the engine would let anyone wind it down.
+// - Heartbeat: a new market's first price, and a quiet market's before anyone could wind it down.
 // - TopUp: a thin LP gets the vault's cash reserve. Harvest: the fee rewards into the vault.
 // - Liquidations: any portfolio on the dex under its maintenance margin on a vault's market is
-//   taken over by that vault (`LeanLiquidate`, paid the engine's fee).
+//   taken over by that vault, as far as its margin needs (`LeanLiquidate`, paid the engine's fee);
+//   one that cannot pay its loss is closed by the engine, the market's buffer paying the rest.
+// - Settling: where winners wait for their gains, the losers' accounts are settled, so the money
+//   is there. The end of a market: every account closed out of it, the market resolved, what it
+//   still owes claimed into the accounts.
 //
 // Config: deploy/<network>.lean.json { dex, mint, vaults: [{ feed, market }] }.
 // Run: NETWORK=x1-testnet RPC=... KEYPAIR=... npx tsx scripts/lean-keeper.ts
@@ -175,7 +179,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   }
 
   // 3. Heartbeat, top-up, harvest.
-  if (slot > m.lastOracleSlot + m.maxStaleness / 2n + 10n) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)]);
+  if (m.status === L.STATUS_ACTIVE && (m.mark === 0n || slot > m.lastOracleSlot + m.maxStaleness / 2n)) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)]);
   if (lpSize !== 0n && lpLeg) {
     const eq = lp.capital + lp.totalLockedMm + L.legPnl(lpLeg, m);
     if (eq * 10_000n < v.lastNav * TOPUP_BELOW_BPS) await send("top-up", [L.topUp(k, mint)]);
@@ -261,41 +265,76 @@ async function scanShields() {
   }
 }
 
+/** Every account of the dex with a leg, our vaults' own two each left out unless `all`. */
+async function holders(all = false) {
+  const accts = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: L.PORTFOLIO_DEX_AT, bytes: dex.toBase58() } }] });
+  const own = new Set(all ? [] : keys.flatMap(k => [k.lp.toBase58(), k.liq.toBase58()]));
+  return accts.filter(a => !own.has(a.pubkey.toBase58())).map(a => ({ key: a.pubkey, p: L.decodePortfolio(a.account.data) })).filter(x => x.p.legs.length);
+}
+/** What an account has lost since it was last settled (every market of its legs known). */
+const unsettledLoss = (p: L.LeanPortfolio, markets: Map<string, L.LeanMarket>) =>
+  p.legs.reduce((t, l) => { const d = L.legPnl(l, markets.get(l.market.toBase58())!) - l.posPnl; return d < 0n ? t - d : t; }, 0n);
+/** The markets of an account's legs other than `k`'s. */
+const othersOf = (p: L.LeanPortfolio, k: L.LeanVaultKeys) => L.legMarkets(p).filter(m => !m.equals(k.market));
+
 let lastScan = 0;
+const SETTLE_MIN = 1_000_000n; // 1 USDC of a loss not yet settled
 async function scanLiquidations() {
   if (Date.now() - lastScan < LIQ_SCAN_MS) return;
   lastScan = Date.now();
-  const accts = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: dex.toBase58() } }] });
+  const pfls = await holders(true);
   const own = new Set(keys.flatMap(k => [k.lp.toBase58(), k.liq.toBase58()]));
-  const pfls = accts.filter(a => !own.has(a.pubkey.toBase58())).map(a => ({ key: a.pubkey, p: L.decodePortfolio(a.account.data) })).filter(x => x.p.legs.length);
   const markets = await marketsFor(pfls.map(x => x.p), new Map());
   for (const { key, p } of pfls) {
     let eq: bigint, mm: bigint;
     try { eq = L.equity(p, markets); mm = L.maintenance(p, markets); } catch { continue; }
-    if (eq >= mm) continue;
-    const leg = p.legs.find(l => keys.some(k => k.market.equals(l.market)));
-    if (!leg) continue;
-    const k = keys.find(k => k.market.equals(leg.market))!;
-    await send(`liquidate ${key.toBase58().slice(0, 8)} eq ${eq} < mm ${mm}`, [L.liquidate(k, mint, key, feeTo)], 600_000);
+    if (eq >= mm) {
+      // A loser whose market owes winners more than it holds: settled, its loss pays them.
+      const wanted = p.legs.some(l => { const m = markets.get(l.market.toBase58())!; return m.owed > m.pool + SETTLE_MIN; });
+      if (wanted && unsettledLoss(p, markets) >= SETTLE_MIN) await sendIfOk(`settle account ${key.toBase58().slice(0, 8)}`, [L.engineRefresh(dex, key, L.legMarkets(p))]);
+      continue;
+    }
+    const name = key.toBase58().slice(0, 8);
+    if (eq < 0n && await sendIfOk(`close broke ${name} eq ${eq}`, [L.engineCloseBroke(dex, key, L.legMarkets(p))])) continue;
+    if (own.has(key.toBase58())) continue; // a thin LP is topped up, not liquidated by itself
+    // Its largest position on one of our markets first; the next scan takes the next one.
+    const value = (l: L.LeanLeg) => { const m = markets.get(l.market.toBase58())!, q = L.legSize(l, m); return (q < 0n ? -q : q) * m.mark; };
+    const legs = p.legs.filter(l => value(l) > 0n && keys.some(k => k.market.equals(l.market))).sort((a, b) => (value(a) > value(b) ? -1 : 1));
+    for (const leg of legs) {
+      const k = keys.find(k => k.market.equals(leg.market))!;
+      if (await send(`liquidate ${name} eq ${eq} < mm ${mm}`, [L.liquidate(k, mint, key, feeTo, othersOf(p, k))], 600_000)) break;
+    }
   }
 }
 
-// A wound-down market (its price went older than max_staleness and anyone called StartWindDown)
-// cannot resolve, and our vault cannot roll its depositors out, while any portfolio still holds a
-// leg in it: close each such leg at the mark (ClearDeadLeg, permissionless). Checked each liq scan.
+// A wound-down market (its price went older than max_staleness and anyone called StartWindDown, or
+// a loss emptied its buffer) keeps its last price. Every account in it is settled and closed there,
+// losers first; then the market resolves, and what it still owes is paid into the accounts. All of
+// it permissionless. Checked each liq scan.
 let lastDead = 0;
 async function clearDeadLegs() {
   if (Date.now() - lastDead < LIQ_SCAN_MS) return;
   lastDead = Date.now();
   const ms = await read(keys.map(k => k.market));
-  const dead = keys.filter((k, i) => ms[i] && L.decodeMarket(ms[i]!.data).status === L.STATUS_WINDDOWN);
-  if (!dead.length) return;
-  const accts = await conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: 24, bytes: dex.toBase58() } }] });
-  for (const k of dead) for (const a of accts) {
-    const legs = L.decodePortfolio(a.account.data).legs.map(l => l.market);
-    if (!legs.some(m => m.equals(k.market))) continue;
-    await sendIfOk(`clear dead leg ${a.pubkey.toBase58().slice(0, 8)} on ${k.market.toBase58().slice(0, 6)}`,
-      [L.clearDeadLeg(dex, k.market, a.pubkey, legs.filter(m => !m.equals(k.market)))]);
+  const ending = keys.map((k, i) => ({ k, m: ms[i] ? L.decodeMarket(ms[i]!.data) : undefined })).filter(x => x.m && (x.m.status === L.STATUS_WINDDOWN || x.m.status === L.STATUS_RESOLVED));
+  if (!ending.length) return;
+  const all = await holders(true);
+  const markets = await marketsFor(all.map(x => x.p), new Map());
+  for (const { k, m } of ending) {
+    const name = k.market.toBase58().slice(0, 6);
+    const here = all.filter(x => x.p.legs.some(l => l.market.equals(k.market)));
+    if (m!.status === L.STATUS_RESOLVED) {
+      for (const { key, p } of here) await sendIfOk(`claim ${key.toBase58().slice(0, 8)} on ${name}`, [L.claimResolved(k.market, key, p.legs.find(l => l.market.equals(k.market))!.slot)]);
+      continue;
+    }
+    const open = here.filter(x => x.p.legs.some(l => l.market.equals(k.market) && l.rawBasis > 0n));
+    open.sort((a, b) => (unsettledLoss(a.p, markets) > unsettledLoss(b.p, markets) ? -1 : 1));
+    for (const { key, p } of open) {
+      const at = L.legMarkets(p), who = key.toBase58().slice(0, 8);
+      if (!await sendIfOk(`close ${who} on ${name}`, [L.engineRefresh(dex, key, at), L.clearDeadLeg(k.market, key)]))
+        await sendIfOk(`close broke ${who} on ${name}`, [L.engineCloseBroke(dex, key, at)]);
+    }
+    if (!open.length) await sendIfOk(`resolve ${name}`, [L.resolveMarket(k.market)]);
   }
 }
 

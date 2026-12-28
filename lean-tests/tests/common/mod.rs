@@ -3,7 +3,7 @@
 //! `percolator_vault::lean`, so every test also checks those encoders and readers.
 //!
 //! Binary: $LEAN_SO, default ../../lean-engine/percolator-lean/build/percolator.so (upstream
-//! 05ee246, SHA-256 663da39b…; see LEAN_ENGINE.md). Toolchain: `cargo +1.97.1 test` (LiteSVM 0.18 needs it).
+//! 1ca436a9, SHA-256 66e48161…; see LEAN_ENGINE.md). Toolchain: `cargo +1.97.1 test` (LiteSVM 0.18 needs it).
 #![allow(dead_code)]
 use litesvm::LiteSVM;
 #[path = "../../../src/lean.rs"]
@@ -62,9 +62,10 @@ impl Env {
         svm.set_account(mint, Account { lamports: 10_000_000, data: m, owner: TOKEN_PROGRAM, executable: false, rent_epoch: 0 }).unwrap();
         let mut e = Env { svm, payer, mint, mint_auth, dex: Address::default() };
         e.set_slot(100);
-        e.dex = e.lean_account(lean::dex_off::SIZE);
-        let ix = lean::init_dex(&o(&e.dex), &o(&e.payer.pubkey()), &o(&mint), 6, false, 2_039_280);
-        e.send(&[ix], &[]).expect("InitDex");
+        let dex = e.lean_account(lean::dex_off::SIZE);
+        e.dex = dex.pubkey();
+        let ix = lean::init_dex(&o(&e.dex), &o(&e.payer.pubkey()), &o(&mint), false);
+        e.send(&[ix], &[&dex]).expect("InitDex");
         e
     }
 
@@ -85,13 +86,15 @@ impl Env {
         self.set_slot(s);
     }
 
-    /// An empty account of `size` owned by the engine (as a payer would allocate it).
-    pub fn lean_account(&mut self, size: usize) -> Address {
-        let k = Keypair::new().pubkey();
+    /// An empty account of `size` owned by the engine (as a payer would allocate it); its key signs
+    /// the instruction that first uses it.
+    pub fn lean_account(&mut self, size: usize) -> Keypair {
+        let key = Keypair::new();
+        let k = key.pubkey();
         self.svm
             .set_account(k, Account { lamports: 100_000_000, data: vec![0; size], owner: a(&lean::LEAN_PROGRAM_ID), executable: false, rent_epoch: 0 })
             .unwrap();
-        k
+        key
     }
     pub fn token_account(&mut self, owner: &Address, amount: u64) -> Address {
         let k = Keypair::new().pubkey();
@@ -143,18 +146,35 @@ impl Env {
         }
     }
 
-    pub fn create_market(&mut self, oracle_auth: &Address, p: &MarketParams) -> Address {
-        let m = self.lean_account(lean::mkt_off::SIZE);
-        let ix = lean::create_market(&o(&self.dex), &o(&m), &o(&self.mint), &o(oracle_auth), &o(&self.payer.pubkey()), p);
-        self.send(&[ix], &[]).expect("CreateMarket");
+    /// A market with its first price (a slot after its creation: the engine takes none before).
+    pub fn create_market(&mut self, oracle: &Keypair, p: &MarketParams, price: u64) -> Address {
+        let k = self.lean_account(lean::mkt_off::SIZE);
+        let m = k.pubkey();
+        let ix = lean::create_market(&o(&self.dex), &o(&m), &o(&self.mint), &o(&oracle.pubkey()), p);
+        self.send(&[ix], &[&k]).expect("CreateMarket");
+        self.push(&m, oracle, price).expect("first price");
         m
+    }
+    /// `buyer` buys `qty` from `seller` on `market` at `price` (0 = the mark), all markets passed.
+    pub fn trade(&mut self, market: &Address, buyer: (&Address, &Keypair), seller: (&Address, &Keypair), qty: u64, price: u64) -> Result<u64, String> {
+        let ix = self.trade_ix(market, buyer, seller, qty, price);
+        self.send(&[ix], &[buyer.1, seller.1])
+    }
+    pub fn trade_ix(&self, market: &Address, buyer: (&Address, &Keypair), seller: (&Address, &Keypair), qty: u64, price: u64) -> Instruction {
+        let id = self.market(market).market_id;
+        let markets = lean::markets_of(&[&self.portfolio(buyer.0), &self.portfolio(seller.0)], Some((id, *market)));
+        lean::trade(&self.dex, market, buyer.0, &buyer.1.pubkey(), seller.0, &seller.1.pubkey(), qty, price, (false, false), &markets)
+    }
+    pub fn refresh(&mut self, pfl: &Address) -> Result<u64, String> {
+        let ix = lean::refresh(&self.dex, pfl, &self.portfolio(pfl).leg_markets());
+        self.send(&[ix], &[])
     }
     /// A portfolio owned by `owner` (who signs its creation).
     pub fn open_portfolio(&mut self, owner: &Keypair) -> Address {
         let p = self.lean_account(lean::pfl_off::SIZE);
-        let ix = lean::init_portfolio(&o(&self.dex), &o(&p), &o(&owner.pubkey()));
-        self.send(&[ix], &[owner]).expect("InitPortfolio");
-        p
+        let ix = lean::init_portfolio(&o(&self.dex), &o(&p.pubkey()), &o(&owner.pubkey()));
+        self.send(&[ix], &[&p, owner]).expect("InitPortfolio");
+        p.pubkey()
     }
     /// Mints `amount` to a fresh token account of `owner` and deposits it into `pfl`.
     pub fn fund(&mut self, pfl: &Address, owner: &Keypair, amount: u64) {
@@ -183,12 +203,11 @@ impl Env {
     }
 }
 
-/// Upstream boring-test market: $100, IM 10%, MM 5%, liq fee 1%, trade fee 10 bps (paid to a
+/// A test market: IM 10%, MM 5%, liq fee 1%, trade fee 10 bps (paid to a
 /// placeholder recipient: the engine requires one with a fee), the largest move the envelope
 /// allows, staleness 50.
-pub fn params(price: u64) -> MarketParams {
+pub fn params() -> MarketParams {
     MarketParams {
-        init_price: price,
         im_bps: 1000,
         mm_bps: 500,
         liq_fee_bps: 100,
@@ -202,5 +221,6 @@ pub fn params(price: u64) -> MarketParams {
         max_front_bps: 0,
         insurance_auth: OldKey::default(),
         buffer_auth: OldKey::default(),
+        rent_to: OldKey::new_from_array([7; 32]),
     }
 }

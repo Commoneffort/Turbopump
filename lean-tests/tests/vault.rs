@@ -33,7 +33,9 @@ fn open_wires_the_market_to_the_vault() {
     assert_eq!(&m[lean::mkt_off::MAX_FRONT_BPS..lean::mkt_off::MAX_FRONT_BPS + 2], &[0, 0], "no insurance fronting");
     assert_eq!(&m[lean::mkt_off::INSURANCE_AUTH..lean::mkt_off::INSURANCE_AUTH + 32], &[0; 32], "insurance owned by no one");
     assert_eq!(&m[lean::mkt_off::BUFFER_AUTH..lean::mkt_off::BUFFER_AUTH + 32], &[0; 32], "bad-debt buffer owned by no one");
-    assert_eq!(at(lean::mkt_off::FUNDING_CFG), 10 << 32, "oracle funding (the holding fee), at most 10 bps per 8 hours");
+    assert_eq!(at(lean::mkt_off::FUNDING_CFG), (36_000 << 48) | (10 << 32), "the engine's own funding: at most 10 bps per 8 hours, fading in 4 hours");
+    assert_eq!(at(lean::mkt_off::MAX_STALENESS), 216_000, "24 hours without a price before anyone may end the market");
+    assert_eq!(&m[lean::mkt_off::RENT_TO..lean::mkt_off::RENT_TO + 32], v.e.payer.pubkey().as_ref(), "the opener's rent");
     let lp = v.e.portfolio(&v.lp);
     assert_eq!(lp.owner, v.lp_owner);
     // Only one vault per (dex, feed).
@@ -57,7 +59,7 @@ fn only_the_router_moves_the_price_and_anyone_keeps_it_alive() {
     assert!(v.e.send(&[ix], &[&fake]).unwrap_err().contains("Custom(22040)"), "NotRouter");
     v.push(101 * S).expect("router push");
     assert_eq!(v.e.market(&v.market).mark, 101 * S, "no OI: snaps");
-    // Heartbeat: refused while the price is young, accepted once half of max_staleness passed.
+    // Heartbeat: refused while the price is young, accepted once it is a minute old.
     let hb = |v: &V| Instruction {
         program_id: VAULT_ID,
         accounts: vec![r(&v.vault), w(&v.market), r(&v.oracle), r(&v.report), r(&lean::LEAN_PROGRAM_ID)],
@@ -67,14 +69,14 @@ fn only_the_router_moves_the_price_and_anyone_keeps_it_alive() {
     v.report(102 * S);
     let ix = hb(&v);
     assert!(v.e.send(&[ix], &[]).is_err(), "too early");
-    let late = v.e.slot() + 4_600;
+    let late = v.e.slot() + 160;
     v.e.set_slot(late);
     v.report(102 * S);
     let ix = hb(&v);
     v.e.send(&[ix], &[]).expect("heartbeat");
     assert_eq!(v.e.market(&v.market).mark, 102 * S);
     // A stale report is refused.
-    let later = v.e.slot() + 4_600;
+    let later = v.e.slot() + 160;
     v.e.set_slot(later);
     let ix = hb(&v);
     assert!(v.e.send(&[ix], &[]).is_err(), "report too old");
@@ -227,7 +229,7 @@ fn anyone_liquidates_a_trader_into_the_vault() {
         accounts: vec![
             w(&fee_to),
             w(&v.vault),
-            w(&v.e.dex),
+            r(&v.e.dex),
             w(&v.market),
             w(&tp),
             w(&v.lp),
@@ -245,6 +247,7 @@ fn anyone_liquidates_a_trader_into_the_vault() {
     let ix = liq(&v);
     assert!(v.e.send(&[ix], &[]).is_err(), "healthy: refused");
     v.walk(94 * S);
+    v.e.refresh(&tp).expect("refresh");
     let lp_cap = v.e.portfolio(&v.lp).capital;
     let buf = v.e.token_balance(&v.buffer);
     let ix = liq(&v);
@@ -256,8 +259,16 @@ fn anyone_liquidates_a_trader_into_the_vault() {
     println!("LeanLiquidate: {cu} CU, keeper fee {}", v.e.token_balance(&fee_to) as f64 / S as f64);
     assert!(v.e.token_balance(&fee_to) > 0, "fee to the caller");
     let m = v.e.market(&v.market);
-    assert!(v.e.portfolio(&v.lp).leg(&v.market).is_none_or(|l| lean::leg_size(l, &m) == 0), "vault flat after taking over");
-    assert!(v.e.portfolio(&tp).leg(&v.market).is_none_or(|l| lean::leg_size(l, &m) == 0), "trader closed");
+    let size = |v: &V, p: &Address| v.e.portfolio(p).leg(&v.market).map_or(0, |l| lean::leg_size(l, &m));
+    let (left, vault) = (size(&v, &tp), size(&v, &v.lp));
+    println!("left with the trader: {left}, vault {vault}");
+    assert!(left >= 0 && left < 9 * S as i128, "the trader's position was cut");
+    assert_eq!(vault, -left, "and the vault's with it");
+    let t = v.e.portfolio(&tp);
+    assert!(t.legs.is_empty() || t.collateral() >= t.total_mm, "the rest is healthy again");
+    let ix = liq(&v);
+    v.e.next_slot();
+    assert!(v.e.send(&[ix], &[]).is_err(), "healthy again: refused");
 }
 
 #[test]
@@ -269,7 +280,7 @@ fn the_reserve_tops_up_a_thin_lp() {
         program_id: VAULT_ID,
         accounts: vec![
             r(&v.vault),
-            w(&v.e.dex),
+            r(&v.e.dex),
             r(&v.market),
             w(&v.lp),
             w(&v.buffer),
@@ -300,23 +311,48 @@ fn a_wound_down_market_pays_depositors_after_dead_legs_clear() {
     let (owner, tp) = trader(&mut v, 1_000 * S);
     v.trade(&tp, &owner, 10 * S as i128).expect("open");
     let last = v.e.market(&v.market).last_oracle_slot;
-    v.e.set_slot(last + lean::MAX_STALENESS + 1);
-    let stranger = Keypair::new();
-    v.e.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    v.e.send(&[lean::start_wind_down(&o(&v.market), &o(&stranger.pubkey()))], &[&stranger]).expect("a stranger winds a stale market down");
+    v.e.set_slot(last + 216_001);
+    v.e.send(&[lean::start_wind_down(&v.market)], &[]).expect("a stranger winds a stale market down");
     assert_eq!(v.e.market(&v.market).status, lean::STATUS_WINDDOWN);
     let all = v.e.token_balance(&shares);
     request_withdraw(&mut v, &lp_user, &shares, all);
     assert!(v.roll_by_router(1).is_err(), "no roll while the vault's leg is open");
-    let slot = v.e.slot() + lean::MAX_EXIT_WINDOW + 1;
-    v.e.set_slot(slot);
-    assert!(v.e.send(&[lean::resolve_market(&o(&v.e.dex), &o(&v.market))], &[]).is_err(), "no resolve with legs open");
+    assert!(v.e.send(&[lean::resolve_market(&v.market)], &[]).is_err(), "no resolve with legs open");
     for p in [tp, v.lp] {
-        v.e.send(&[lean::clear_dead_leg(&o(&v.e.dex), &o(&v.market), &o(&p), &[])], &[]).expect("clear dead leg");
+        v.e.refresh(&p).expect("refresh");
+        v.e.send(&[lean::clear_dead_leg(&v.market, &p)], &[]).expect("clear dead leg");
     }
-    v.e.send(&[lean::resolve_market(&o(&v.e.dex), &o(&v.market))], &[]).expect("resolve");
+    v.e.send(&[lean::resolve_market(&v.market)], &[]).expect("resolve");
     v.roll_by_router(1).expect("roll after resolution");
     v.claim(&lp_user, 1, &coll, &shares).expect("claim");
     assert!(v.e.token_balance(&coll) > 9_990 * S, "depositor paid: {}", v.e.token_balance(&coll));
     assert!(v.e.portfolio(&tp).capital > 990 * S, "trader keeps its collateral");
+}
+
+/// A trader whose other side is not the vault (a maker's) is liquidated too: the vault takes the
+/// position on, within its limit.
+#[test]
+fn the_vault_takes_on_a_position_it_was_not_the_other_side_of() {
+    let (mut v, _, _, _) = funded();
+    let (owner, tp) = trader(&mut v, 100 * S);
+    let (maker, mp) = trader(&mut v, 10_000 * S);
+    let market = v.market;
+    v.e.trade(&market, (&tp, &owner), (&mp, &maker), 9 * S, 0).expect("against a maker");
+    v.walk(94 * S);
+    let fee_to = v.e.token_account(&Keypair::new().pubkey(), 0);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![
+            w(&fee_to), w(&v.vault), r(&v.e.dex), w(&v.market), w(&tp), w(&v.lp), r(&v.lp_owner), w(&v.liq), r(&v.liq_owner), w(&v.buffer),
+            r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&lean::LEAN_PROGRAM_ID), r(&TOKEN_PROGRAM),
+        ],
+        data: [vec![TAG_LIQUIDATE], 0u64.to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[]).expect("LeanLiquidate");
+    let size = |v: &V, p: &Address| v.e.portfolio(p).leg(&v.market).map_or(0, |l| lean::leg_size(l, &v.e.market(&v.market)));
+    let (left, vault) = (size(&v, &tp), size(&v, &v.lp));
+    println!("left {left}, vault {vault}");
+    assert!(vault > 0 && left + vault == 9 * S as i128, "the vault holds what was taken");
+    assert!(v.e.token_balance(&fee_to) > 0);
+    assert!(v.e.portfolio(&v.liq).legs.is_empty());
 }

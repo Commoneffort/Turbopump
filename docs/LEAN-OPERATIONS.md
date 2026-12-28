@@ -22,11 +22,16 @@ Nobody holds a key over a lean dex or market. The engine has no dex admin; a mar
 authorities are two addresses of our vault program, fixed when the market is created:
 
 - **Price pushes** (`lean_oracle` address of the vault): the vault signs them only when the router
-  asks, at the reporters' median (`LeanPushMark`), or for anyone after half the staleness window
+  asks, at the reporters' median (`LeanPushMark`), or for anyone once the price is 150 slots old
   (`LeanHeartbeat`). Each push is one engine step: the engine refuses a move larger than its limit,
   so a big move takes several slots.
 - **Fee rewards** (the vault itself): `LeanHarvest`, anyone, pays them into the vault, which
   splits them like v16 fees (depositors, opener 5%, work pool). No key receives any.
+
+- **Insurance and bad-debt buffer**: no authority (the zero key), and `max_front_bps` 0: money put
+  in can only ever pay losses. Nobody can take it out.
+
+Nobody sets the funding either: the engine charges it from the premium of trade prices.
 
 The upgrade keys of the three programs are the only human power left (Stage 2: multisig +
 timelock; Stage 4, key removal, is not planned without counsel).
@@ -94,12 +99,17 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
   record and snapshot (`L.recordAccounts`) or it is refused; the keeper does this. Live drill:
   `scripts/lean-drill-record.ts`.
 
-- **Fees** (no fee ledger on lean): the *holding fee* is engine funding the vault adds to each
-  price push (v16 carry rate: none below 10% of the vault's position limit, up to 0.01% of the
-  position's value an hour at the limit; the crowded side pays the other side, chiefly the
-  vault). The router does not push an unchanged price, so on a quiet market the keeper's
-  heartbeat collects it, for the whole gap. The *side fee* is 5 bps more spread on a fill that
+- **Funding and fees** (no fee ledger on lean): funding is the engine's own, from the average
+  premium of trade prices over the mark: at most 10 bps per 8 hours, a full premium fading to
+  nothing in 36,000 slots without trades. The *side fee* is 5 bps more spread on a fill that
   grows the vault's position. The *liquidation fee* is the engine's own `liq_fee_bps`.
+- **Price age**: the engine takes any price up to the market's `max_staleness` (216,000 slots, a
+  day; after that anyone may wind the market down). The router asks for one at most 900 slots old
+  in every market held before money leaves an account (`LeanWithdraw`) or a position grows. The
+  page sends `LeanHeartbeat` along when it is needed.
+- **Liquidation**: `LeanLiquidate` takes over what makes the account's margin whole (engine op 15)
+  and gives the caller the fee; where the vault was not the other side it takes the position on, up
+  to its position limit. An account that cannot pay its loss: engine op 12, sent by the keeper.
 - **One-click trading**: `OpenSession` on the lean dex; the browser key signs `LeanRequest`s
   (`L.requestAs`) within the session's limits and pays their deposits; `api/relay` tops up its
   fees.
@@ -107,13 +117,13 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
   portfolio and request address (`["isolated", dex, wallet, sub]`).
 - **Trading page**: the Lean tab (`#/lean`, X1 only, `app/src/LeanDesk.tsx`).
 
-Engine behaviour to know: a side that pays a spread (the vault's price differs from the mark)
-must meet *initial* margin on whatever it still holds after that trade step. A full close leaves
-nothing, so it always passes, but when the vault holds less than a trader closes, the engine nets
-the fill as a reduce and then a hand-off, and the trader is checked in between. So the vault
-prices a trader's close that flips its position at the mark, without spread (`lean_trade`); any
-losing account can then always close itself, even below maintenance. A *partial* close by an
-account below initial margin on what it keeps is still refused (the engine's rule).
+Engine behaviour to know: whoever pays anything in a trade (a spread, a fee) must have every
+maintenance lock full and the money for it, while a trade at the mark that only reduces is always
+let through. So the vault prices a trader's reducing fill at the mark when the account could not pay
+the spread (`closes_at_the_mark`): any losing account can close itself, even below maintenance. The
+engine refuses a trade when either account is out of date in another market it holds, so a fill
+settles both first. Gains are paid from what losers have settled: the vault is settled before the
+trader in every fill, and the keeper settles losers where winners wait.
 
 - **Maker quotes (instant lane)**: a maker's lean portfolio is owned by a vault-program address of
   its maker account (`["lean_mkr", maker]`), so the engine's two-owner trade can run in one

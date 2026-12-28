@@ -12,14 +12,23 @@ export const ROUTER_PROGRAM = new PublicKey("DkK9TSMpVXLq26HeqxTXLysXyRKDYHTKU94
 export const BURN = new PublicKey("1nc1nerator11111111111111111111111111111111");
 
 export const POS_SCALE = 1_000_000n;
-export const ADL_ONE = 1_000_000_000n;
-/** Extra precision of the K indices (percolator-lean 05ee246): PnL = basis × ΔK / (POS_SCALE × K_SCALE). */
+/** Extra precision of the K indices (percolator-lean 1ca436a9): PnL = basis × ΔK / (POS_SCALE × K_SCALE). */
 export const K_SCALE = 10_000n;
 export const SIDE_LONG = 1;
 export const SIDE_SHORT = 2;
-export const MARKET_LEN = 464;
-export const PORTFOLIO_LEN = 976;
-export const DEX_LEN = 136;
+export const MARKET_LEN = 456;
+export const PORTFOLIO_LEN = 904;
+export const DEX_LEN = 80;
+/** Where a portfolio names its dex (for getProgramAccounts filters). */
+export const PORTFOLIO_DEX_AT = 8;
+/** The oldest price (slots) at which the router lets money out or a position grow (lean_vault.rs
+ *  `PRICE_MAX_AGE_SLOTS`), and from when anyone may refresh one (`HEARTBEAT_AGE_SLOTS`). */
+export const PRICE_MAX_AGE = 900n;
+export const HEARTBEAT_AGE = 150n;
+/** The stored premium of 0, and 1 bp of it. */
+export const PREM_ZERO = 1n << 62n;
+export const PREM_BP = 100_000_000n;
+export const SLOTS_PER_8H = 72_000n;
 /** `VaultState` account + `LeanExt` (state.rs `LEAN_VAULT_ACCOUNT_LEN`). */
 export const LEAN_EXT_LEN = 152;
 
@@ -29,7 +38,7 @@ export const V_OPEN_LEAN_VAULT = 50, V_PUSH = 51, V_HEARTBEAT = 52, V_TRADE = 53
   V_REQUEST_WITHDRAW = 18, V_CLAIM = 20;
 export const R_OPEN_BOOK = 3, R_ADVANCE = 5, R_EXPIRE = 7, R_REQUEST_SETTLE = 9, R_SETTLE = 10,
   R_LEAN_OPEN_ACCOUNT = 60, R_LEAN_WITHDRAW = 61, R_LEAN_REQUEST = 62, R_LEAN_FILL = 64;
-const OP_DEPOSIT = 6, OP_DEPOSIT_BUFFER = 24, OP_CLEAR_DEAD_LEG = 13;
+const OP_DEPOSIT = 6, OP_REFRESH = 10, OP_CLOSE_BROKE = 12, OP_CLEAR_DEAD_LEG = 13, OP_WIND_DOWN = 14, OP_RESOLVE = 16, OP_CLAIM_RESOLVED = 17, OP_DEPOSIT_BUFFER = 24;
 export const STATUS_ACTIVE = 0, STATUS_WINDDOWN = 1, STATUS_RESOLVED = 2;
 
 // ---- addresses ----
@@ -95,35 +104,56 @@ const key = (d: Uint8Array, o: number) => new PublicKey(d.slice(o, o + 32));
 export type LeanMarket = {
   status: number; marketId: bigint; dex: PublicKey; oracleAuth: PublicKey; mark: bigint; lastOracleSlot: bigint; maxStaleness: bigint;
   imBps: bigint; mmBps: bigint; liqFeeBps: bigint; tradeFeeBps: bigint; maxMoveBps: bigint; maxOi: bigint; insurance: bigint;
-  oiLong: bigint; oiShort: bigint; rawLong: bigint; rawShort: bigint; adlLong: bigint; adlShort: bigint; kLong: bigint; kShort: bigint;
-  minMm: bigint; rewardAccrued: bigint; buffer: bigint;
+  oiLong: bigint; oiShort: bigint; rawLong: bigint; rawShort: bigint; kLong: bigint; kShort: bigint;
+  minMm: bigint; rewardAccrued: bigint; buffer: bigint; fundingCfg: bigint; premium: bigint; premiumSlot: bigint; pool: bigint; owed: bigint;
 };
 export function decodeMarket(d: Uint8Array): LeanMarket {
   if (d.length !== MARKET_LEN) throw new Error("not a lean market");
   return {
-    status: u8(d, 4), marketId: u64(d, 8), dex: key(d, 16), oracleAuth: key(d, 48), mark: u64(d, 80), lastOracleSlot: u64(d, 88),
-    maxStaleness: u64(d, 112), imBps: u64(d, 128), mmBps: u64(d, 136), liqFeeBps: u64(d, 144), tradeFeeBps: u64(d, 152),
-    maxMoveBps: u64(d, 160), maxOi: u64(d, 168), insurance: u64(d, 184), oiLong: u64(d, 208), oiShort: u64(d, 216),
-    rawLong: u64(d, 224), rawShort: u64(d, 232), adlLong: u64(d, 240), adlShort: u64(d, 248), kLong: u64(d, 256), kShort: u64(d, 264),
-    minMm: u64(d, 296), rewardAccrued: u64(d, 304), buffer: u64(d, 400),
+    status: u8(d, 4), marketId: u64(d, 8), dex: key(d, 16), oracleAuth: key(d, 48), mark: u64(d, 280), lastOracleSlot: u64(d, 288),
+    maxStaleness: u64(d, 264), imBps: u64(d, 208), mmBps: u64(d, 216), liqFeeBps: u64(d, 224), tradeFeeBps: u64(d, 232),
+    maxMoveBps: u64(d, 240), maxOi: u64(d, 248), insurance: u64(d, 368), oiLong: u64(d, 320), oiShort: u64(d, 328),
+    rawLong: u64(d, 336), rawShort: u64(d, 344), kLong: u64(d, 304), kShort: u64(d, 312),
+    minMm: u64(d, 256), rewardAccrued: u64(d, 400), buffer: u64(d, 392), fundingCfg: u64(d, 272), premium: u64(d, 296), premiumSlot: u64(d, 440),
+    pool: u64(d, 360), owed: u64(d, 376),
   };
 }
 
-export type LeanLeg = { slot: number; side: number; market: PublicKey; rawBasis: bigint; entryK: bigint; posPnl: bigint; lockedMm: bigint };
+/** The price is at most `maxAge` slots old (a market that winds down keeps its last one). */
+export const priceCurrent = (m: LeanMarket, slot: bigint, maxAge = PRICE_MAX_AGE) =>
+  m.status !== STATUS_ACTIVE || (m.mark !== 0n && slot - m.lastOracleSlot <= (maxAge < m.maxStaleness ? maxAge : m.maxStaleness));
+/** The funding the engine charges now, in bps of the position per 8 hours: + = longs pay shorts.
+ *  The premium of recent trade prices over the mark, fading since the last trade, up to the cap. */
+export function fundingBps8h(m: LeanMarket, slot: bigint): number {
+  const cap = Number((m.fundingCfg >> 32n) & 0xffffn), fade = m.fundingCfg >> 48n;
+  if (cap === 0 || m.status !== STATUS_ACTIVE) return 0;
+  const age = slot > m.premiumSlot ? slot - m.premiumSlot : 0n;
+  // (A premium shrinks by the same amount every slot: a full one is gone after `fade` slots.)
+  const top = Math.min(cap, Number(m.maxMoveBps)), size = Number(m.premium - PREM_ZERO) / Number(PREM_BP);
+  const gone = fade === 0n ? 0 : top * Number(age) / Number(fade);
+  return Math.sign(size) * Math.max(0, Math.abs(size) - gone);
+}
+
+export type LeanLeg = { slot: number; side: number; marketId: bigint; market: PublicKey; rawBasis: bigint; entryK: bigint; posPnl: bigint; lockedMm: bigint };
 export type LeanPortfolio = { dex: PublicKey; owner: PublicKey; capital: bigint; totalLockedMm: bigint; totalMm: bigint; totalIm: bigint; legs: LeanLeg[] };
 export function decodePortfolio(d: Uint8Array): LeanPortfolio {
   if (d.length !== PORTFOLIO_LEN) throw new Error("not a lean portfolio");
   const legs: LeanLeg[] = [];
   for (let i = 0; i < 8; i++) {
-    const b = 144 + i * 104;
+    const b = 136 + i * 96;
     if (u8(d, b) === 0) continue;
-    legs.push({ slot: i, side: u8(d, b + 1), market: key(d, b + 16), rawBasis: u64(d, b + 48), entryK: u64(d, b + 56), posPnl: u64(d, b + 64), lockedMm: u64(d, b + 96) });
+    legs.push({ slot: i, side: u8(d, b + 1), marketId: u64(d, b + 8), market: key(d, b + 16), rawBasis: u64(d, b + 48), entryK: u64(d, b + 56), posPnl: u64(d, b + 64), lockedMm: u64(d, b + 88) });
   }
-  return { dex: key(d, 24), owner: key(d, 56), capital: u64(d, 88), totalLockedMm: u64(d, 16), totalMm: u64(d, 96), totalIm: u64(d, 104), legs };
+  return { dex: key(d, 8), owner: key(d, 40), capital: u64(d, 104), totalLockedMm: u64(d, 112), totalMm: u64(d, 120), totalIm: u64(d, 128), legs };
 }
+/** The markets of an account's legs, ascending by number: what the engine wants from every call on
+ *  the whole account (a flat leg whose gain is not paid yet included). */
+export const legMarkets = (...portfolios: LeanPortfolio[]): PublicKey[] => {
+  const by = new Map(portfolios.flatMap((p) => p.legs.map((l) => [l.marketId, l.market] as const)));
+  return [...by.keys()].sort((a, b) => (a < b ? -1 : 1)).map((id) => by.get(id)!);
+};
 
-/** A leg's signed size (E6 units of the asset) after its side's ADL scaling: the engine's
- *  `legCloseCap`, basis × side OI / side basis (lean.rs `leg_size`). */
+/** A leg's signed size (E6 units of the asset) (less than traded once its side was cut): basis × side OI / side basis (lean.rs `leg_size`). */
 export function legSize(l: LeanLeg, m: LeanMarket): bigint {
   if (l.rawBasis === 0n || (l.side !== SIDE_LONG && l.side !== SIDE_SHORT)) return 0n;
   const [oi, raw] = l.side === SIDE_LONG ? [m.oiLong, m.rawLong] : [m.oiShort, m.rawShort];
@@ -211,9 +241,10 @@ const s = (k: PublicKey): AccountMeta => ({ pubkey: k, isSigner: true, isWritabl
 const vix = (keys: AccountMeta[], data: Buffer) => new TransactionInstruction({ programId: VAULT_PROGRAM, keys, data });
 const rix = (keys: AccountMeta[], data: Buffer) => new TransactionInstruction({ programId: ROUTER_PROGRAM, keys, data });
 
-/** OpenLeanVault: `market` is a fresh engine-owned account of `MARKET_LEN` (create it first). */
+/** OpenLeanVault: `market` is a fresh engine-owned account of `MARKET_LEN` (create it first); its
+ *  key signs too. The market gets its first price from the first `heartbeat`, a slot later. */
 export function openLeanVault(payer: PublicKey, k: LeanVaultKeys, mint: PublicKey) {
-  return vix([s(payer), w(k.vault), w(k.dex), r(mint), w(k.shareMint), w(k.buffer), w(k.escrow), w(k.market), w(k.lp), r(k.lpOwner),
+  return vix([s(payer), w(k.vault), w(k.dex), r(mint), w(k.shareMint), w(k.buffer), w(k.escrow), s(k.market), w(k.lp), r(k.lpOwner),
     r(k.oracle), r(k.report), r(LEAN_PROGRAM), r(VAULT_PROGRAM), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), w(BURN), w(k.liq), r(k.liqOwner)],
     Buffer.concat([Buffer.from([V_OPEN_LEAN_VAULT]), hexBytes(k.feedHex)]));
 }
@@ -227,46 +258,81 @@ export function rollFlat(cranker: PublicKey, k: LeanVaultKeys, mint: PublicKey, 
   return vix(rollAccounts(cranker, k, mint, epoch), Buffer.from([V_ROLL]));
 }
 function rollAccounts(cranker: PublicKey, k: LeanVaultKeys, mint: PublicKey, epoch: bigint): AccountMeta[] {
-  return [s(cranker), w(k.vault), w(k.dex), w(k.market), w(k.lp), r(k.lpOwner), w(k.buffer), w(k.dexVault), r(mint), w(k.shareMint), w(k.escrow),
+  return [s(cranker), w(k.vault), r(k.dex), w(k.market), w(k.lp), r(k.lpOwner), w(k.buffer), w(k.dexVault), r(mint), w(k.shareMint), w(k.escrow),
     w(epochAddress(k.vault, epoch)), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId)];
 }
 export const harvest = (k: LeanVaultKeys, mint: PublicKey) =>
-  vix([w(k.vault), w(k.dex), w(k.market), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), w(k.pool)], Buffer.from([V_HARVEST]));
+  vix([w(k.vault), r(k.dex), w(k.market), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), w(k.pool)], Buffer.from([V_HARVEST]));
 export const requireFlat = (k: LeanVaultKeys) =>
   vix([w(k.vault), r(k.market), r(k.lp), r(k.buffer), r(k.shareMint)], Buffer.from([V_REQUIRE_FLAT]));
 export const topUp = (k: LeanVaultKeys, mint: PublicKey) =>
-  vix([r(k.vault), w(k.dex), r(k.market), w(k.lp), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID)], Buffer.from([V_TOP_UP]));
-/** LeanLiquidate: `feeTo` is the caller's collateral token account; qty 0 = all. */
-export const liquidate = (k: LeanVaultKeys, mint: PublicKey, victim: PublicKey, feeTo: PublicKey, qty = 0n) =>
-  vix([w(feeTo), w(k.vault), w(k.dex), w(k.market), w(victim), w(k.lp), r(k.lpOwner), w(k.liq), r(k.liqOwner), w(k.buffer), r(mint),
-    w(k.dexVault), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID)], Buffer.concat([Buffer.from([V_LIQUIDATE]), u64le(qty)]));
+  vix([r(k.vault), r(k.dex), r(k.market), w(k.lp), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID)], Buffer.from([V_TOP_UP]));
+/** LeanLiquidate: `feeTo` is the caller's collateral token account; `others` = the markets of the
+ *  victim's other legs; qty 0 = what makes its margin whole again. */
+export const liquidate = (k: LeanVaultKeys, mint: PublicKey, victim: PublicKey, feeTo: PublicKey, others: PublicKey[] = [], qty = 0n) =>
+  vix([w(feeTo), w(k.vault), r(k.dex), w(k.market), w(victim), w(k.lp), r(k.lpOwner), w(k.liq), r(k.liqOwner), w(k.buffer), r(mint),
+    w(k.dexVault), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), ...others.map(w)], Buffer.concat([Buffer.from([V_LIQUIDATE]), u64le(qty)]));
 
 /** Engine DepositCollateral: `owner` signs for `from`, into any portfolio. */
 export const engineDeposit = (dex: PublicKey, mint: PublicKey, portfolio: PublicKey, owner: PublicKey, from: PublicKey, amount: bigint) =>
-  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(portfolio), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
+  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [r(dex), w(portfolio), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
     data: Buffer.concat([Buffer.from([OP_DEPOSIT]), u64le(amount)]) });
 
 /** Engine DepositBuffer: anyone adds to a market's bad-debt buffer (`owner` signs for `from`).
  *  Our markets' buffers have no withdraw authority: a gift that only ever pays bad debt. */
 export const engineDepositBuffer = (dex: PublicKey, mint: PublicKey, market: PublicKey, owner: PublicKey, from: PublicKey, amount: bigint) =>
-  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(market), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
+  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [r(dex), w(market), s(owner), w(from), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID)],
     data: Buffer.concat([Buffer.from([OP_DEPOSIT_BUFFER]), u64le(amount)]) });
 
-/** Engine ClearDeadLeg (permissionless): on a wound-down market, closes a portfolio's leg at the
- *  mark so the market can resolve and the vault can roll its depositors out. `others`: the
- *  portfolio's other leg markets (needed if the close leaves a shortfall). */
-export const clearDeadLeg = (dex: PublicKey, market: PublicKey, portfolio: PublicKey, others: PublicKey[] = []) =>
-  new TransactionInstruction({ programId: LEAN_PROGRAM, keys: [w(dex), w(market), w(portfolio), ...others.map(r)], data: Buffer.from([OP_CLEAR_DEAD_LEG]) });
+const eix = (keys: AccountMeta[], data: number[]) => new TransactionInstruction({ programId: LEAN_PROGRAM, keys, data: Buffer.from(data) });
+/** Engine calls anyone may send. `markets` = `legMarkets` of the account.
+ *  Refresh: settles an account at its markets' prices (refused when a position is broke). */
+export const engineRefresh = (dex: PublicKey, portfolio: PublicKey, markets: PublicKey[]) => eix([r(dex), w(portfolio), ...markets.map(w)], [OP_REFRESH]);
+/** Closes the positions whose loss the account cannot pay; the market's buffer pays the rest. */
+export const engineCloseBroke = (dex: PublicKey, portfolio: PublicKey, markets: PublicKey[]) => eix([r(dex), w(portfolio), ...markets.map(w)], [OP_CLOSE_BROKE]);
+/** On a market that winds down: closes a portfolio's position at the last price (after a refresh),
+ *  so the market can resolve and the vault can pay its depositors out. */
+export const clearDeadLeg = (market: PublicKey, portfolio: PublicKey) => eix([w(market), w(portfolio)], [OP_CLEAR_DEAD_LEG]);
+export const startWindDown = (market: PublicKey) => eix([w(market)], [OP_WIND_DOWN]);
+export const resolveMarket = (market: PublicKey) => eix([w(market)], [OP_RESOLVE]);
+/** Pays the gain waiting in leg `slot` from its resolved market. */
+export const claimResolved = (market: PublicKey, portfolio: PublicKey, slot: number) => eix([w(market), w(portfolio)], [OP_CLAIM_RESOLVED, slot]);
 
 /** LeanOpenAccount: the wallet's main account, or with `sub` (1..255) one of its isolated accounts. */
 export const openAccount = (wallet: PublicKey, dex: PublicKey, sub = 0) => {
   const a = acctOf(dex, wallet, sub);
-  return rix([s(wallet), w(a.trader), w(a.portfolio), w(dex), r(LEAN_PROGRAM), r(SystemProgram.programId)], Buffer.from(sub ? [R_LEAN_OPEN_ACCOUNT, sub] : [R_LEAN_OPEN_ACCOUNT]));
+  return rix([s(wallet), w(a.trader), w(a.portfolio), r(dex), r(LEAN_PROGRAM), r(SystemProgram.programId)], Buffer.from(sub ? [R_LEAN_OPEN_ACCOUNT, sub] : [R_LEAN_OPEN_ACCOUNT]));
 };
+/** What an account could take out now: free money, as far as money without open gains stays over its
+ *  initial margin (open gains count only once settled and paid: `withdrawSteps` does that first). */
+export function withdrawable(p: LeanPortfolio, markets: Map<string, LeanMarket>): bigint {
+  let money = p.capital + p.totalLockedMm, im = 0n;
+  for (const l of p.legs) {
+    const m = markets.get(l.market.toBase58());
+    if (!m) return 0n;
+    const loss = legPnl(l, m) - l.posPnl;
+    if (loss < 0n) money += loss;
+    const q = legSize(l, m), value = ((q < 0n ? -q : q) * m.mark + POS_SCALE - 1n) / POS_SCALE;
+    const need = (value * m.imBps + 9_999n) / 10_000n + 2n;
+    if (q !== 0n) im += need > m.minMm ? need : m.minMm;
+  }
+  const over = money - im;
+  return over <= 0n ? 0n : over < p.capital ? over : p.capital;
+}
+/** What to send before a withdrawal from an account with positions, all of it open to anyone: a
+ *  price over a few minutes old is brought up to date (`median` sets the reporters' median), and
+ *  the vault settled, so what it lost to the account is there to pay. */
+export function withdrawSteps(p: LeanPortfolio | undefined, markets: Map<string, LeanMarket>, slot: bigint, vaults: LeanVaultKeys[], median: (feedHex: string) => TransactionInstruction): TransactionInstruction[] {
+  return (p?.legs ?? []).flatMap((l) => {
+    const m = markets.get(l.market.toBase58()), k = vaults.find((v) => v.market.equals(l.market));
+    if (!m || !k) return [];
+    return [...(priceCurrent(m, slot, PRICE_MAX_AGE / 2n) ? [] : [median(k.feedHex), heartbeat(k)]), engineRefresh(k.dex, k.lp, [k.market])];
+  });
+}
 /** LeanWithdraw to the wallet's own token account; `legMarkets` = every market the account holds. */
 /** `record`: the wallet's track record (`recordAccounts`), required once it has one. */
 export const withdraw = (wallet: PublicKey, dex: PublicKey, mint: PublicKey, to: PublicKey, amount: bigint, legMarkets: PublicKey[], record: PublicKey[] = [], a = mainAcct(dex, wallet)) =>
-  rix([s(wallet), r(a.trader), w(a.portfolio), w(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
+  rix([s(wallet), r(a.trader), w(a.portfolio), r(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
     ...legMarkets.map(w), ...record.map(w)], Buffer.concat([Buffer.from([R_LEAN_WITHDRAW]), u64le(amount)]));
 /** LeanRequest (`size` + buys); `others` = the markets of the account's other legs. */
 export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[], a = mainAcct(k.dex, wallet)) =>
@@ -288,7 +354,7 @@ export const advance = (k: LeanVaultKeys) =>
  *  standing order that queued it (a request of kind 2); `record` = the wallet's track record
  *  (`recordAccounts`), required once it has one. */
 export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], order?: PublicKey, record: PublicKey[] = [], a = mainAcct(k.dex, wallet)) =>
-  rix([s(executor), w(requestAddress(k.vault, a.owner, false)), w(a.trader), w(wallet), w(k.book), w(k.vault), w(k.dex), w(k.market),
+  rix([s(executor), w(requestAddress(k.vault, a.owner, false)), w(a.trader), w(wallet), w(k.book), w(k.vault), r(k.dex), w(k.market),
     w(a.portfolio), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM),
     ...(order ? [w(order)] : []), ...others.map(w), ...record.map(w)],
     Buffer.from([R_LEAN_FILL]));
@@ -396,7 +462,7 @@ export const removeShield = (wallet: PublicKey, dex: PublicKey) => rix([s(wallet
 /** TriggerShield on a lean dex (anyone): `source` = the wallet's approved token account,
  *  `legMarkets` = the market of every leg of its account. */
 export const triggerShield = (payer: PublicKey, dex: PublicKey, mint: PublicKey, wallet: PublicKey, source: PublicKey, legMarkets: PublicKey[]) =>
-  rix([s(payer), w(shieldAddress(dex, wallet)), r(traderAddress(dex, wallet)), w(source), w(dex), w(traderPortfolio(dex, wallet)), r(mint),
+  rix([s(payer), w(shieldAddress(dex, wallet)), r(traderAddress(dex, wallet)), w(source), r(dex), w(traderPortfolio(dex, wallet)), r(mint),
     w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM), ...legMarkets.map(r)], Buffer.from([R_TRIGGER_SHIELD]));
 
 // ---- track records (router OpenStats 15 / RefreshRecord 35, lean branch) ----
@@ -411,12 +477,12 @@ export const leanMakerPortfolio = (maker: PublicKey) => pda([Buffer.from("lean_m
 export function openLeanMaker(wallet: PublicKey, dex: PublicKey, market: PublicKey) {
   const maker = leanMakerAccount(market, wallet);
   return new TransactionInstruction({ programId: VAULT_PROGRAM, data: Buffer.from([V_LEAN_OPEN_MAKER]),
-    keys: [s(wallet), w(maker), w(dex), r(market), w(leanMakerPortfolio(maker)), r(leanMakerOwner(maker)), r(LEAN_PROGRAM), r(SystemProgram.programId)] });
+    keys: [s(wallet), w(maker), r(dex), r(market), w(leanMakerPortfolio(maker)), r(leanMakerOwner(maker)), r(LEAN_PROGRAM), r(SystemProgram.programId)] });
 }
 export function leanMakerWithdraw(wallet: PublicKey, dex: PublicKey, mint: PublicKey, market: PublicKey, to: PublicKey, amount: bigint) {
   const maker = leanMakerAccount(market, wallet);
   return new TransactionInstruction({ programId: VAULT_PROGRAM, data: Buffer.concat([Buffer.from([V_LEAN_MAKER_WITHDRAW]), u64le(amount)]),
-    keys: [s(wallet), r(maker), w(dex), r(mint), w(leanMakerPortfolio(maker)), r(leanMakerOwner(maker)), w(to), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM), r(market)] });
+    keys: [s(wallet), r(maker), r(dex), r(mint), w(leanMakerPortfolio(maker)), r(leanMakerOwner(maker)), w(to), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM), w(market)] });
 }
 /** A quote as /api/quote?lean= returns it. */
 export type LeanQuote = { maker: string; wallet: string; portfolio: string; owner: string; market: string; asset: number; size: string; price: string; expiry: string; id: string; signature: string };
@@ -446,7 +512,7 @@ export function takeQuote(actor: PublicKey, wallet: PublicKey, dex: PublicKey, q
   data.writeBigUInt64LE(id, 33);
   const session = actor.equals(wallet) ? [] : [w(sessionAddress(dex, wallet))];
   const take = new TransactionInstruction({ programId: ROUTER_PROGRAM, data,
-    keys: [s(actor), w(trader), w(a.portfolio), w(dex), w(market), w(maker), w(new PublicKey(q.portfolio)), r(new PublicKey(q.owner)),
+    keys: [s(actor), w(trader), w(a.portfolio), r(dex), w(market), w(maker), w(new PublicKey(q.portfolio)), r(new PublicKey(q.owner)),
       r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM), r(INSTRUCTIONS_SYSVAR), ...others.map(w), ...record.map(w), ...session] });
   return [verify, take];
 }

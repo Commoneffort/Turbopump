@@ -191,7 +191,7 @@ pub fn trigger_shield(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
 /// engine's maintenance floor (every leg's maintenance margin, at least its market's dust floor)
 /// plus `trigger_bps` of it.
 ///
-/// Accounts: 0 payer [s], 1 shield [w], 2 trader, 3 wallet's token account [w], 4 dex [w],
+/// Accounts: 0 payer [s], 1 shield [w], 2 trader, 3 wallet's token account [w], 4 dex,
 /// 5 portfolio [w], 6 mint, 7 dex vault [w], 8 token program, 9 lean engine, then the market of
 /// every leg of the account.
 #[inline(never)]
@@ -200,7 +200,7 @@ fn trigger_lean(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     let (payer, shield_ai, trader_ai, source, dex) = (acc(accounts, 0)?, acc(accounts, 1)?, acc(accounts, 2)?, acc(accounts, 3)?, acc(accounts, 4)?);
     let (portfolio, mint, dex_vault, token, engine) = (acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?, acc(accounts, 9)?);
     signer(payer)?;
-    for w in [shield_ai, source, dex, portfolio, dex_vault] {
+    for w in [shield_ai, source, portfolio, dex_vault] {
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;

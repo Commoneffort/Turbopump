@@ -172,7 +172,7 @@ export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { sy
   const [[ma, pa, ...sa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, ...subs], "processed"), conn.getSlot("processed")]);
   if (!ma || !pa) throw new Error("no maker on this lean market");
   const md = new Uint8Array(ma.data), pd = new Uint8Array(pa.data);
-  const asset = Number(u64(md, 8)), mark = Number(u64(md, 80)) / 1e6;
+  const asset = Number(u64(md, 8)), mark = Number(u64(md, 280)) / 1e6;
   // The exchanges' price; when that service fails, the median of the reporters' posts (price at
   // 40, posted slot at 72) from the last 10 slots, when at least two reporters posted.
   const ref = await priceOf(entry.symbol).catch(e => {
@@ -186,11 +186,11 @@ export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { sy
   if (mark > 0 && Math.abs(ref - mark) / mark * 10_000 > LEAN_MAX_DRIFT_BPS()) throw new Error("the lean mark is too far from the exchanges' price for a quote");
   const notional = (Math.abs(Number(size)) / 1e6) * ref;
   if (notional > MAX_NOTIONAL()) throw new Error("too large for a quote");
-  // The maker's position on this market (its portfolio trades only here): legs at 144 + 104 i,
+  // The maker's position on this market (its portfolio trades only here): legs at 136 + 96 i,
   // side at +1 (1 long, 2 short), market at +16, raw size at +48.
   let held = 0n;
   for (let i = 0; i < 8; i++) {
-    const b = 144 + i * 104;
+    const b = 136 + i * 96;
     if (pd[b] === 0 || !new PublicKey(pd.slice(b + 16, b + 48)).equals(market)) continue;
     const q = u64(pd, b + 48);
     held = pd[b + 1] === 2 ? -q : q;

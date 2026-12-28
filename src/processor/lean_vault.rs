@@ -14,10 +14,13 @@
 //! - the market's fee rewards: `reward_recipient` is the vault; `LeanHarvest` collects them and
 //!   gives `LEAN_BACKSTOP_BPS` of them to the market's bad-debt buffer (owned by no one).
 //!
-//! - the market's liquidations: a trader under maintenance is taken over by the vault
-//!   (`LeanLiquidate`, anyone, paid the engine's liquidation fee) through a second portfolio
-//!   (the engine's takeover joins the trader's side, so the LP itself cannot take it), then
-//!   netted against the LP in the same instruction.
+//! - the market's liquidations: of a trader under maintenance the vault takes over as much as
+//!   makes its margin whole again (`LeanLiquidate`, anyone, paid the engine's liquidation fee)
+//!   through a second portfolio (the engine's takeover joins the trader's side, so the LP itself
+//!   cannot take it), then nets it against the LP in the same instruction.
+//!
+//! Nobody sets the funding: the engine charges it from the premium of trade prices over the mark.
+//! Nobody can take a market's insurance or bad-debt buffer out: neither has a key.
 //!
 //! Instructions: 50 OpenLeanVault, 51 LeanPushMark, 52 LeanHeartbeat, 53 LeanTrade,
 //! 54 LeanRollEpoch, 55 LeanHarvest, 56 LeanRequireFlat, 57 LeanTopUp, 58 LeanLiquidate.
@@ -50,12 +53,22 @@ pub const LEAN_TRADE_FEE_BPS: u64 = 5;
 /// market's insurance kept before. A loss that empties it winds the market down, so it is kept
 /// funded from the first harvest on.
 pub const LEAN_BACKSTOP_BPS: u64 = 2_000;
-/// Lean markets are created with the most staleness the engine allows: a quiet market is not
-/// wound down by a stranger for a missed price.
-pub const LEAN_MAX_STALENESS: u64 = lean::MAX_STALENESS;
-/// The engine's cap on the funding a price push may carry, per 8 hours of the price: above the
-/// holding fee's highest rate (`math::HOLD_MAX_E12`, 1 bp an hour = 8 bps per 8 hours).
+/// A market without a price for this long (24 hours) may be wound down by anyone, at its last
+/// price. Long enough that an outage of every keeper for some hours does not end a market, short
+/// enough that nobody's money waits long if its reporters are gone for good. What needs a current
+/// price is held to `PRICE_MAX_AGE_SLOTS` by the router, not to this.
+pub const LEAN_MAX_STALENESS: u64 = 216_000;
+/// The oldest price (6 minutes) at which money leaves an account with a position open, or a
+/// position grows, through our programs. The engine itself would take any price up to the market's
+/// `max_staleness`: whoever saw the price move could leave at the old one.
+pub const PRICE_MAX_AGE_SLOTS: u64 = 900;
+/// Anyone may refresh a price this old (1 minute) with the reporters' median (`LeanHeartbeat`).
+pub const HEARTBEAT_AGE_SLOTS: u64 = 150;
+/// The engine's funding: the premium of trade prices over the mark, at most this much per 8 hours...
 pub const LEAN_FUNDING_MAX_8H_BPS: u16 = 10;
+/// ...a full premium fading to nothing in this time (4 hours) without trades. So moving the premium
+/// with trades between two own accounts costs more in fees than it can earn.
+pub const LEAN_FUNDING_FADE_SLOTS: u16 = 36_000;
 /// Smallest maintenance requirement of a leg (0.1 USDC): the engine refuses 0 (dust griefing).
 pub const LEAN_MIN_MM: u64 = 100_000;
 /// A report is current enough to price a market for this many slots.
@@ -73,21 +86,19 @@ pub fn tier_margins(tier: u8) -> (u64, u64, u64) {
     }
 }
 
-/// What the LP could withdraw now without falling under its initial margin (by the engine's
-/// figures as of the legs' last refresh): equity − initial margin.
-fn lp_withdrawable(pv: &lean::PortfolioView, m: &lean::MarketView, market: &Pubkey) -> u64 {
-    let pnl = pv.leg(market).map_or(0, |l| lean::leg_pnl(l, m));
-    let equity = pv.collateral() as i128 + pnl;
-    u64::try_from((equity - pv.total_im as i128).max(0)).unwrap_or(u64::MAX).min(pv.capital)
+/// What a portfolio could withdraw as of its last refresh: free money, as far as money without open
+/// gains stays over its initial margin (the engine's rule).
+fn withdrawable(pv: &lean::PortfolioView) -> u64 {
+    pv.collateral().saturating_sub(pv.total_im).min(pv.capital)
 }
 
-/// The immutable birth parameters of a vault's lean market at `price`.
-pub fn market_params(tier: u8, price: u64, vault: &Pubkey) -> lean::MarketParams {
+/// The immutable birth parameters of a vault's lean market, listed at `price`; `opener` gets the
+/// account's rent back if the market is ever closed.
+pub fn market_params(tier: u8, price: u64, vault: &Pubkey, opener: &Pubkey) -> lean::MarketParams {
     let (im, mm, liq) = tier_margins(tier);
     // The notional cap: max_oi × price ≤ the engine's per-market cap.
     let max_oi = ((lean::MAX_MKT_NOTIONAL as u128 * lean::POS_SCALE as u128) / price.max(1) as u128).min(lean::MAX_OI as u128) as u64;
     lean::MarketParams {
-        init_price: price,
         im_bps: im,
         mm_bps: mm,
         liq_fee_bps: liq,
@@ -97,14 +108,13 @@ pub fn market_params(tier: u8, price: u64, vault: &Pubkey) -> lean::MarketParams
         max_staleness: LEAN_MAX_STALENESS,
         min_mm: LEAN_MIN_MM,
         reward_recipient: *vault,
-        // The holding fee rides on price pushes as oracle funding (`lean_push_mark`); the engine
-        // takes it only with a funding config, capped at LEAN_FUNDING_MAX_8H_BPS per 8 hours.
-        funding_cfg: lean::MarketView::funding_cfg_max(LEAN_FUNDING_MAX_8H_BPS),
+        funding_cfg: lean::MarketView::funding_cfg(LEAN_FUNDING_MAX_8H_BPS, LEAN_FUNDING_FADE_SLOTS),
         // No paying winners from insurance ahead of the losers' realized money (the market's
         // insurance gets nothing from fees anymore; any donation simply stays).
         max_front_bps: 0,
         insurance_auth: Pubkey::default(),
         buffer_auth: Pubkey::default(),
+        rent_to: *opener,
     }
 }
 
@@ -154,12 +164,12 @@ fn lean_views(market: &AccountInfo, lp: &AccountInfo) -> Result<(lean::MarketVie
     Ok((m, p))
 }
 
-/// OpenLeanVault: the canonical vault of `feed` on `dex`, with its lean market (priced at the
-/// router's current median, margins from the feed's tier) and its LP portfolio. Anyone may open
+/// OpenLeanVault: the canonical vault of `feed` on `dex`, with its lean market (margins from the
+/// feed's tier; it gets its first price from the first push or heartbeat, in a later slot) and its LP portfolio. Anyone may open
 /// one for a listable feed, paying the same burned fee as a v16 market.
 ///
 /// Accounts: 0 payer [s,w], 1 vault [w], 2 dex [w], 3 collateral mint, 4 share mint [w],
-/// 5 buffer [w], 6 share escrow [w], 7 lean market [w] (allocated `lean::mkt_off::SIZE`, owned by
+/// 5 buffer [w], 6 share escrow [w], 7 lean market [s, w] (allocated `lean::mkt_off::SIZE`, owned by
 /// the engine, empty), 8 LP portfolio [w] (`["lean_pfl", vault]`), 9 LP owner, 10 oracle
 /// authority, 11 the router's report for `feed`, 12 lean engine, 13 this program, 14 token
 /// program, 15 system program, 16 incinerator [w], 17 liquidation portfolio [w]
@@ -245,10 +255,10 @@ pub fn open_lean_vault(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8
 
     // The market: oracle authority = this vault's oracle address, rewards to the vault.
     let tier = crate::feeds::tier_of_feed(&feed);
-    let params = market_params(tier, price, &vault_key);
+    let params = market_params(tier, price, &vault_key, payer.key);
     invoke(
-        &lean::create_market(dex.key, market.key, collateral_mint.key, &oracle_key, payer.key, &params),
-        &[dex.clone(), market.clone(), collateral_mint.clone(), oracle.clone(), payer.clone(), engine.clone()],
+        &lean::create_market(dex.key, market.key, collateral_mint.key, &oracle_key, &params),
+        &[dex.clone(), market.clone(), collateral_mint.clone(), oracle.clone(), engine.clone()],
     )?;
     let mv = lean::market_view(&market.try_borrow_data()?)?;
     // The LP portfolio, owned by the vault's LP address.
@@ -256,13 +266,13 @@ pub fn open_lean_vault(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8
     invoke_signed(
         &lean::init_portfolio(dex.key, lp.key, &lp_owner_key),
         &[dex.clone(), lp.clone(), lp_owner.clone(), engine.clone()],
-        &[&[SEED_LEAN_LP, vault_key.as_ref(), &[lp_owner_bump]]],
+        &[&[SEED_LEAN_LP, vault_key.as_ref(), &[lp_owner_bump]], &[SEED_LEAN_PORTFOLIO, vault_key.as_ref(), &[lp_bump]]],
     )?;
     create_pda_account(payer, liq, system, &lean::LEAN_PROGRAM_ID, lean::pfl_off::SIZE, &[SEED_LEAN_LIQ_PORTFOLIO, vault_key.as_ref(), &[liq_bump]])?;
     invoke_signed(
         &lean::init_portfolio(dex.key, liq.key, &liq_owner_key),
         &[dex.clone(), liq.clone(), liq_owner.clone(), engine.clone()],
-        &[&[SEED_LEAN_LIQ, vault_key.as_ref(), &[liq_owner_bump]]],
+        &[&[SEED_LEAN_LIQ, vault_key.as_ref(), &[liq_owner_bump]], &[SEED_LEAN_LIQ_PORTFOLIO, vault_key.as_ref(), &[liq_bump]]],
     )?;
 
     let p = InitParams::canonical(feed, 0, 0);
@@ -364,23 +374,31 @@ fn active_lean(program_id: &Pubkey, vault_ai: &AccountInfo, market: &AccountInfo
     Ok((v, x))
 }
 
-/// Pushes `price` with the holding fee due since the last push as funding (`math::lean_funding`:
-/// the crowded side pays, at the v16 carry rate for the vault's use of its position limit).
-fn push<'a>(vault_key: &Pubkey, v: &VaultState, x: &state::LeanExt, market: &AccountInfo<'a>, oracle: &AccountInfo<'a>, engine: &AccountInfo<'a>, price: u64) -> ProgramResult {
-    let m = lean::market_view(&market.try_borrow_data()?)?;
-    let slot = Clock::get()?.slot;
-    let limit = math::nav_cap(v.last_nav, v.position_nav_bps, m.mark);
-    let (sign, amount) = math::lean_funding(v.inventory, limit, m.mark, slot.saturating_sub(m.last_oracle_slot), m.room(slot, price).min(m.funding_cap(slot)));
-    if amount > 0 {
-        msg!("funding {} {} (vault {} of limit {})", if sign == 0 { "longs pay" } else { "shorts pay" }, amount, { v.inventory }, limit);
-    } else if v.inventory != 0 {
-        msg!("no funding: vault {} of limit {}, room {}", { v.inventory }, limit, m.room(slot, price));
-    }
+/// Pushes `price`, the vault's oracle address signing.
+fn push<'a>(vault_key: &Pubkey, x: &state::LeanExt, market: &AccountInfo<'a>, oracle: &AccountInfo<'a>, engine: &AccountInfo<'a>, price: u64) -> ProgramResult {
     invoke_signed(
-        &lean::update_oracle_funded(market.key, oracle.key, price, sign, amount),
+        &lean::update_oracle(market.key, oracle.key, price),
         &[market.clone(), oracle.clone(), engine.clone()],
         &[&[SEED_LEAN_ORACLE, vault_key.as_ref(), &[x.oracle_bump]]],
     )
+}
+
+/// Settles a whole portfolio at its markets' prices (every one among `accounts`).
+pub fn refresh<'a>(dex: &AccountInfo<'a>, portfolio: &AccountInfo<'a>, engine: &AccountInfo<'a>, accounts: &[AccountInfo<'a>]) -> ProgramResult {
+    let markets = lean::portfolio_view(&portfolio.try_borrow_data()?)?.leg_markets();
+    if markets.is_empty() {
+        return Ok(());
+    }
+    let mut infos = vec![dex.clone(), portfolio.clone(), engine.clone()];
+    push_markets(&mut infos, &markets, accounts)?;
+    invoke(&lean::refresh(dex.key, portfolio.key, &markets), &infos)
+}
+/// Adds the account of each of `markets` to `infos`.
+pub fn push_markets<'a>(infos: &mut Vec<AccountInfo<'a>>, markets: &[Pubkey], accounts: &[AccountInfo<'a>]) -> ProgramResult {
+    for k in markets {
+        infos.push(accounts.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?.clone());
+    }
+    Ok(())
 }
 
 /// LeanPushMark: the router sets the market's price (the median a queued trade is priced at).
@@ -398,14 +416,15 @@ pub fn lean_push_mark(program_id: &Pubkey, accounts: &[AccountInfo], price: u64)
     router_signed(router)?;
     writable(market)?;
     engine_is(engine)?;
-    let (v, x) = active_lean(program_id, vault_ai, market)?;
+    let (_, x) = active_lean(program_id, vault_ai, market)?;
     key_is(oracle, &oracle_address(program_id, vault_ai.key).0)?;
-    push(vault_ai.key, &v, &x, market, oracle, engine, price)
+    push(vault_ai.key, &x, market, oracle, engine, price)
 }
 
-/// LeanHeartbeat: anyone keeps a quiet market's price alive with the router's current median (one
-/// step toward it, as far as the engine's clamp allows), once the price is half its
-/// `max_staleness` old (so it never competes with the router's pushes).
+/// LeanHeartbeat: anyone refreshes a market's price with the reporters' current median (one step
+/// toward it, as far as the engine's clamp allows), once the price is `HEARTBEAT_AGE_SLOTS` old (so
+/// it hardly competes with the router's pushes) or when the market has none yet. So a trader never
+/// waits for a keeper to withdraw.
 ///
 /// Accounts: 0 vault, 1 lean market [w], 2 oracle authority, 3 the router's report, 4 engine.
 pub fn lean_heartbeat(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
@@ -420,12 +439,12 @@ pub fn lean_heartbeat(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
     key_is(oracle, &oracle_address(program_id, vault_ai.key).0)?;
     let now = Clock::get()?.slot;
     let m = lean::market_view(&market.try_borrow_data()?)?;
-    if now < m.last_oracle_slot.saturating_add(m.max_staleness / 2) {
+    if m.mark != 0 && now < m.last_oracle_slot.saturating_add(HEARTBEAT_AGE_SLOTS) {
         return Err(VaultError::InvalidParams.into());
     }
     let price = current_median(report, &v.oracle_feeds[0], now)?;
     // One step toward it (the engine refuses a larger move; the next heartbeat goes on).
-    push(vault_ai.key, &v, &x, market, oracle, engine, m.next_step(now, price))
+    push(vault_ai.key, &x, market, oracle, engine, m.next_step(now, price))
 }
 
 /// LeanTrade: the router fills a trader against the vault at the market's mark plus the vault's
@@ -433,9 +452,10 @@ pub fn lean_heartbeat(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramR
 /// holds every fill to its own limits (fill and position size against its value, the router's
 /// risk dial on new exposure), whatever the router asked.
 ///
-/// Accounts: 0 router authority [s], 1 vault [w], 2 dex [w], 3 lean market [w], 4 trader
+/// Accounts: 0 router authority [s], 1 vault [w], 2 dex, 3 lean market [w], 4 trader
 /// portfolio [w], 5 trader portfolio owner [s], 6 LP portfolio [w], 7 LP owner, 8 engine, then
-/// the markets of the trader's other legs (passed on to the engine's margin check).
+/// the markets of the trader's other legs [w] (the trader's account up to date in them:
+/// the engine checks margin across every leg).
 /// Data: size (i128, the trader's side: + buys), dial (u8), closing (u8: the fill only reduces
 /// the trader's own position), and optionally tolerant (u8 = 1: a fill over the vault's limits
 /// is cut to what fits, and one that fits nothing trades nothing, instead of failing).
@@ -454,7 +474,7 @@ pub fn lean_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     let lp_owner = acc(accounts, 7)?;
     let engine = acc(accounts, 8)?;
     router_signed(router)?;
-    for w in [vault_ai, dex, market, trader, lp] {
+    for w in [vault_ai, market, trader, lp] {
         writable(w)?;
     }
     engine_is(engine)?;
@@ -508,32 +528,47 @@ pub fn lean_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     // The side fee: a fill that makes the vault's position bigger pays `SIDE_FEE_BPS` more spread
     // (as v16's router ledger charged it on the growing part; the vault keeps it in the price).
     let grows_now = after.unsigned_abs() > before.unsigned_abs();
-    // A trader's close that flips the vault's position (the vault holds less than is closed) is
-    // priced at the mark, without spread. The engine nets it as a reduce of what the vault holds
-    // then a hand-off of the rest, and a side paying a spread must meet initial margin on what it
-    // still holds between the two: a losing account (even well above maintenance) would be
-    // refused its own full close. Without a spread the engine checks no margin on a close.
-    let trader_held = lean::portfolio_view(&trader.try_borrow_data()?)?.leg(market.key).map_or(0, |l| lean::leg_size(l, &m));
-    let trader_reduces = trader_held != 0 && (trader_held > 0) != buys && size.unsigned_abs() <= trader_held.unsigned_abs();
-    let flips = before != 0 && after != 0 && (before > 0) != (after > 0);
-    let exec = if trader_reduces && flips {
+    let tv = lean::portfolio_view(&trader.try_borrow_data()?)?;
+    let exec = if closes_at_the_mark(&tv, market.key, &m, size, v.spread_bps) {
         m.mark
     } else {
         math::quote_price(m.mark, buys, v.spread_bps.saturating_add(if grows_now { math::SIDE_FEE_BPS } else { 0 }))?
     };
     let (buyer, buyer_owner, seller, seller_owner) =
         if buys { (trader.key, trader_owner.key, lp.key, lp_owner.key) } else { (lp.key, lp_owner.key, trader.key, trader_owner.key) };
-    let others: Vec<Pubkey> = accounts[9..].iter().map(|a| *a.key).collect();
-    let mut infos = vec![dex.clone(), market.clone(), trader.clone(), trader_owner.clone(), lp.clone(), lp_owner.clone(), engine.clone()];
-    infos.extend(accounts[9..].iter().cloned());
+    let markets = lean::markets_of(&[&tv, &pv], Some((m.market_id, *market.key)));
+    let mut infos = vec![dex.clone(), trader.clone(), trader_owner.clone(), lp.clone(), lp_owner.clone(), engine.clone()];
+    push_markets(&mut infos, &markets, accounts)?;
     invoke_signed(
-        &lean::trade_with(dex.key, market.key, buyer, buyer_owner, seller, seller_owner, lean::mode::NET, size.unsigned_abs() as u64, exec, &others),
+        &lean::trade(dex.key, market.key, buyer, buyer_owner, seller, seller_owner, size.unsigned_abs() as u64, exec, (false, false), &markets),
         &infos,
         &[&[SEED_LEAN_LP, vault_ai.key.as_ref(), &[x.lp_owner_bump]]],
     )?;
     v.inventory = after;
     v.total_fills = v.total_fills.saturating_add(1);
     state::store_vault(vault_ai, &v)
+}
+
+/// Whether a trader's trade of `size` only shrinks its position and it could not pay the spread for
+/// it: then it trades at the mark, where the engine lets everybody out. (Who pays anything needs
+/// every margin lock full and the money for it.)
+fn closes_at_the_mark(tv: &lean::PortfolioView, market: &Pubkey, m: &lean::MarketView, size: i128, spread_bps: u16) -> bool {
+    let Some(l) = tv.leg(market) else { return false };
+    let held = lean::leg_size(l, m);
+    if held == 0 || (held > 0) == (size > 0) || size.unsigned_abs() > held.unsigned_abs() {
+        return false;
+    }
+    let due = l.pos_pnl as i128 - lean::leg_pnl(l, m);
+    let free = tv.capital as i128 - due.max(0);
+    // What the close surely frees of the lock: all of it, or nothing certain (a rest keeps at least
+    // the market's smallest margin).
+    let freed = if size.unsigned_abs() == held.unsigned_abs() {
+        l.locked_mm
+    } else {
+        ((l.locked_mm as u128 * size.unsigned_abs() / held.unsigned_abs()) as u64).min(l.locked_mm.saturating_sub(m.min_mm))
+    };
+    let cost = (size.unsigned_abs() * m.mark as u128 / lean::POS_SCALE as u128 * (spread_bps as u128 + math::SIDE_FEE_BPS as u128)).div_ceil(10_000) as i128 + 2;
+    tv.total_locked_mm < tv.total_mm || free < 0 || free + (freed as i128) < cost
 }
 
 /// The part of `fees` (claimed from the engine) that goes to the market's bad-debt buffer.
@@ -544,7 +579,7 @@ pub fn backstop_part(fees: u64) -> u64 {
 /// LeanHarvest: collects the fee rewards the market accrued to the vault into its buffer, gives
 /// `LEAN_BACKSTOP_BPS` of them to the market's bad-debt buffer, and sets aside the opener's cut and the work pool's part as `HarvestFees` does. Anyone may call it.
 ///
-/// Accounts: 0 vault [w], 1 dex [w], 2 lean market [w], 3 buffer [w], 4 dex token vault [w],
+/// Accounts: 0 vault [w], 1 dex, 2 lean market [w], 3 buffer [w], 4 dex token vault [w],
 /// 5 collateral mint, 6 engine, 7 token program, 8 work pool [w].
 pub fn lean_harvest(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let vault_ai = acc(accounts, 0)?;
@@ -555,7 +590,7 @@ pub fn lean_harvest(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRes
     let mint = acc(accounts, 5)?;
     let engine = acc(accounts, 6)?;
     let token = acc(accounts, 7)?;
-    for w in [vault_ai, dex, market, buffer, dex_vault] {
+    for w in [vault_ai, market, buffer, dex_vault] {
         writable(w)?;
     }
     engine_is(engine)?;
@@ -576,7 +611,7 @@ pub fn lean_harvest(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRes
     let bump = v.vault_bump;
     invoke_signed(
         &lean::claim_reward(dex.key, mint.key, market.key, vault_ai.key, buffer.key, 0),
-        &[dex.clone(), market.clone(), vault_ai.clone(), mint.clone(), dex_vault.clone(), buffer.clone(), token.clone(), engine.clone()],
+        &[dex.clone(), market.clone(), vault_ai.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()],
         &[vault_seeds!(v, bump)],
     )?;
     let claimed = sub(token_amount(buffer)?, before)?;
@@ -613,7 +648,7 @@ pub fn lean_harvest(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRes
 /// first price after a delay (its `Settle`), since at the mark as it stands whoever rolls would
 /// know the price its deposits and withdrawals get (as on v16).
 ///
-/// Accounts: 0 cranker [s,w], 1 vault [w], 2 dex [w], 3 lean market [w], 4 LP portfolio [w],
+/// Accounts: 0 cranker [s,w], 1 vault [w], 2 dex, 3 lean market [w], 4 LP portfolio [w],
 /// 5 LP owner, 6 buffer [w], 7 dex token vault [w], 8 collateral mint, 9 share mint [w],
 /// 10 share escrow [w], 11 epoch record [w], 12 engine, 13 token program, 14 system program,
 /// 15 router authority [s] (with a position open).
@@ -634,7 +669,7 @@ pub fn lean_roll_epoch(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     let token = acc(accounts, 13)?;
     let system = acc(accounts, 14)?;
     signer(cranker)?;
-    for w in [cranker, vault_ai, dex, market, lp, buffer, dex_vault, share_mint, escrow, record_ai] {
+    for w in [cranker, vault_ai, market, lp, buffer, dex_vault, share_mint, escrow, record_ai] {
         writable(w)?;
     }
     engine_is(engine)?;
@@ -658,9 +693,7 @@ pub fn lean_roll_epoch(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     let lp_seeds: &[&[u8]] = &[SEED_LEAN_LP, vault_key.as_ref(), &[x.lp_owner_bump]];
 
     // 1. Settle the LP's leg (realizes backed gains into capital, takes losses out of it).
-    if lean::portfolio_view(&lp.try_borrow_data()?)?.leg(market.key).is_some() {
-        invoke(&lean::refresh_leg(dex.key, market.key, lp.key), &[dex.clone(), market.clone(), lp.clone(), engine.clone()])?;
-    }
+    refresh(dex, lp, engine, accounts)?;
     let (m, pv) = lean_views(market, lp)?;
     if pv.leg(market.key).is_some_and(|l| lean::leg_size(l, &m) != 0) {
         router_signed(acc(accounts, 15)?)?;
@@ -745,7 +778,7 @@ pub fn lean_roll_epoch(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     // 4. Pay what is owed from the buffer, pulling LP capital back when the cash is short.
     let short = v.reserved_assets.saturating_sub(buffer_now);
     if short > 0 {
-        let pull = short.min(lp_withdrawable(&pv, &m, market.key));
+        let pull = short.min(withdrawable(&pv));
         invoke_signed(
             &lean::withdraw(dex.key, mint.key, lp.key, lp_owner.key, buffer.key, pull, &pv.leg_markets()),
             &[dex.clone(), lp.clone(), lp_owner.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), market.clone(), engine.clone()],
@@ -808,7 +841,7 @@ pub fn lean_require_flat(program_id: &Pubkey, accounts: &[AccountInfo]) -> Progr
     let loss = u64::try_from((-pnl).max(0)).unwrap_or(u64::MAX);
     let nav_low = add(cash, pv.collateral().saturating_sub(loss))?;
     let owed = math::assets_for_shares(v.pending_withdraw_shares, nav_low, mint_supply(share_mint)?)?;
-    let free = add(add(cash, v.pending_deposit_assets)?, lp_withdrawable(&pv, &m, market.key))?;
+    let free = add(add(cash, v.pending_deposit_assets)?, withdrawable(&pv))?;
     if !open || owed <= free {
         return Err(VaultError::CanSettleOpen.into());
     }
@@ -823,7 +856,7 @@ pub fn lean_require_flat(program_id: &Pubkey, accounts: &[AccountInfo]) -> Progr
 /// while it holds a position: the cash reserve tops it back up to `TOPUP_TO_BPS` (as far as the
 /// cash goes), so the vault is never the one liquidated. Anyone may call it (keeper-paid).
 ///
-/// Accounts: 0 vault, 1 dex [w], 2 lean market, 3 LP portfolio [w], 4 buffer [w],
+/// Accounts: 0 vault, 1 dex, 2 lean market, 3 LP portfolio [w], 4 buffer [w],
 /// 5 dex token vault [w], 6 collateral mint, 7 engine, 8 token program.
 pub fn lean_top_up(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let vault_ai = acc(accounts, 0)?;
@@ -835,7 +868,7 @@ pub fn lean_top_up(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResu
     let mint = acc(accounts, 6)?;
     let engine = acc(accounts, 7)?;
     let token = acc(accounts, 8)?;
-    for w in [dex, lp, buffer, dex_vault] {
+    for w in [lp, buffer, dex_vault] {
         writable(w)?;
     }
     engine_is(engine)?;
@@ -869,20 +902,25 @@ pub fn lean_top_up(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResu
     )
 }
 
-/// LeanLiquidate: a trader on the vault's market under maintenance margin is taken over by the
-/// vault, in one instruction:
-/// 1. the LP lends the liquidation portfolio the margin the position needs (via the buffer);
-/// 2. the engine's takeover (`Liquidate` mode 1, at the mark) moves the trader's position into the
-///    liquidation portfolio and pays its liquidation fee to the caller's token account;
-/// 3. that portfolio and the LP net it out (a reduce: no fee): the vault's position shrinks;
-/// 4. the margin goes back to the LP.
-/// The liquidation portfolio is flat again at the end, and the vault's position must not have
-/// grown (it never does while the vault is the market's only counterparty). Anyone may call it.
+/// LeanLiquidate: of a trader on the vault's market under maintenance margin the vault takes over
+/// what makes its margin whole again (the engine's rule; all of it when the rest would be tiny), in
+/// one instruction:
+/// 1. the LP and the trader are settled at the price; the LP lends the liquidation portfolio the
+///    margin the position needs (via the buffer);
+/// 2. the engine's takeover (at the mark) moves the contracts into the liquidation portfolio, with
+///    the liquidation fee;
+/// 3. the LP takes them over from that portfolio at the mark;
+/// 4. the margin goes back to the LP, and the fee to the caller's token account.
+/// The liquidation portfolio is empty again at the end. Where the vault does not hold the other side
+/// (the trader traded with a maker) it takes the position on, up to its whole position limit, as any
+/// close may use. A trader whose loss exceeds its money is not for this: anyone closes it with
+/// the engine's op 12. Anyone may call this.
 ///
-/// Accounts: 0 liquidator's collateral token account [w], 1 vault [w], 2 dex [w],
+/// Accounts: 0 liquidator's collateral token account [w], 1 vault [w], 2 dex,
 /// 3 lean market [w], 4 the trader's portfolio [w], 5 LP portfolio [w], 6 LP owner,
 /// 7 liquidation portfolio [w], 8 its owner, 9 buffer [w], 10 collateral mint,
-/// 11 dex token vault [w], 12 engine, 13 token program. Data: qty (u64, 0 = all).
+/// 11 dex token vault [w], 12 engine, 13 token program, then the markets of the trader's other legs
+/// [w]. Data: qty (u64, 0 = as much as the engine allows).
 pub fn lean_liquidate(program_id: &Pubkey, accounts: &[AccountInfo], qty: u64) -> ProgramResult {
     let to = acc(accounts, 0)?;
     let vault_ai = acc(accounts, 1)?;
@@ -898,7 +936,7 @@ pub fn lean_liquidate(program_id: &Pubkey, accounts: &[AccountInfo], qty: u64) -
     let dex_vault = acc(accounts, 11)?;
     let engine = acc(accounts, 12)?;
     let token = acc(accounts, 13)?;
-    for w in [to, vault_ai, dex, market, victim, lp, liq, buffer, dex_vault] {
+    for w in [to, vault_ai, market, victim, lp, liq, buffer, dex_vault] {
         writable(w)?;
     }
     engine_is(engine)?;
@@ -916,82 +954,143 @@ pub fn lean_liquidate(program_id: &Pubkey, accounts: &[AccountInfo], qty: u64) -
     if victim.key == lp.key || victim.key == liq.key {
         return Err(VaultError::BadAccount.into());
     }
-    let lp_seeds: &[&[u8]] = &[SEED_LEAN_LP, vault_key.as_ref(), &[x.lp_owner_bump]];
-    let liq_seeds: &[&[u8]] = &[SEED_LEAN_LIQ, vault_key.as_ref(), &[x.liq_owner_bump]];
-    let bump = v.vault_bump;
+    let c = Liquidation { vault_ai, dex, market, victim, lp, lp_owner, liq, liq_owner, buffer, mint, dex_vault, engine, token, bumps: (x.lp_owner_bump, x.liq_owner_bump) };
 
-    // The LP's leg must be settled in this slot before it can lend (engine: withdrawals need
-    // fresh legs).
-    if lean::portfolio_view(&lp.try_borrow_data()?)?.leg(market.key).is_some() {
-        invoke(&lean::refresh_leg(dex.key, market.key, lp.key), &[dex.clone(), market.clone(), lp.clone(), engine.clone()])?;
+    // 1. Settle: the LP first, so what it lost in this market can pay the trader's gain.
+    refresh(dex, lp, engine, accounts)?;
+    refresh(dex, victim, engine, accounts)?;
+    let before = held_on(market, lp)?;
+    let (ask, lend, limit) = c.what_to_take(&v, before, qty)?;
+    let buffer_before = token_amount(buffer)?;
+    c.lend_margin(&v, lend)?;
+    // 2. and 3.
+    c.take_over(ask, accounts)?;
+    let held = c.net_against_lp()?;
+    // 4. The margin back to the LP, the fee to the caller.
+    c.empty_portfolio()?;
+    let back = sub(token_amount(buffer)?, buffer_before)?;
+    let fee = back.saturating_sub(lend);
+    c.pay_out(&v, to, fee, back - fee)?;
+    let after = held_on(market, lp)?;
+    if after.unsigned_abs() > before.unsigned_abs().max(limit) {
+        return Err(VaultError::FillTooLarge.into());
     }
-    let (m, pv) = lean_views(market, lp)?;
-    let before = pv.leg(market.key).map_or(0, |l| lean::leg_size(l, &m));
-    let taken = {
-        let vv = lean::portfolio_view(&victim.try_borrow_data()?)?;
-        let size = vv.leg(market.key).map_or(0, |l| lean::leg_size(l, &m));
+    msg!("liquidated {} into the vault: position {} -> {}, fee {}", held.unsigned_abs(), before, after, fee);
+    v.inventory = after;
+    state::store_vault(vault_ai, &v)
+}
+
+/// A portfolio's signed position on `market`.
+#[inline(never)]
+fn held_on(market: &AccountInfo, portfolio: &AccountInfo) -> Result<i128, ProgramError> {
+    lean::position(&portfolio.try_borrow_data()?, market.key, &market.try_borrow_data()?)
+}
+
+/// The accounts of `lean_liquidate`; its steps are functions of their own because of the 4 KB stack.
+struct Liquidation<'x, 'a> {
+    vault_ai: &'x AccountInfo<'a>,
+    dex: &'x AccountInfo<'a>,
+    market: &'x AccountInfo<'a>,
+    victim: &'x AccountInfo<'a>,
+    lp: &'x AccountInfo<'a>,
+    lp_owner: &'x AccountInfo<'a>,
+    liq: &'x AccountInfo<'a>,
+    liq_owner: &'x AccountInfo<'a>,
+    buffer: &'x AccountInfo<'a>,
+    mint: &'x AccountInfo<'a>,
+    dex_vault: &'x AccountInfo<'a>,
+    engine: &'x AccountInfo<'a>,
+    token: &'x AccountInfo<'a>,
+    /// Of the LP's owner and the liquidation portfolio's.
+    bumps: (u8, u8),
+}
+impl<'a> Liquidation<'_, 'a> {
+    /// The contracts to ask for, at most what keeps the vault within its position limit (others may
+    /// take the rest themselves), the margin for them (twice the initial margin, plus the engine's
+    /// dust floor), and that limit.
+    #[inline(never)]
+    fn what_to_take(&self, v: &state::VaultState, vault_holds: i128, qty: u64) -> Result<(u64, u64, u128), ProgramError> {
+        let size = held_on(self.market, self.victim)?;
         if size == 0 {
             return Err(VaultError::InvalidParams.into());
         }
-        if qty == 0 { size.unsigned_abs() } else { (qty as u128).min(size.unsigned_abs()) }
-    };
-    // 1. The margin: twice the taken position's initial margin, plus the engine's dust floor.
-    let notional = taken * m.mark as u128 / lean::POS_SCALE as u128;
-    let lend = u64::try_from(notional * m.im_bps as u128 * 2 / 10_000).map_err(|_| VaultError::Overflow)?.saturating_add(2 * m.min_mm);
-    let buffer_before = token_amount(buffer)?;
-    invoke_signed(
-        &lean::withdraw(dex.key, mint.key, lp.key, lp_owner.key, buffer.key, lend, &pv.leg_markets()),
-        &[dex.clone(), lp.clone(), lp_owner.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), market.clone(), engine.clone()],
-        &[lp_seeds],
-    )?;
-    invoke_signed(
-        &lean::deposit(dex.key, mint.key, liq.key, &vault_key, buffer.key, lend),
-        &[dex.clone(), liq.clone(), vault_ai.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()],
-        &[vault_seeds!(v, bump)],
-    )?;
-    // 2. The takeover.
-    invoke_signed(
-        &lean::liquidate_takeover(dex.key, mint.key, market.key, victim.key, to.key, taken as u64, liq.key, liq_owner.key),
-        &[dex.clone(), market.clone(), victim.clone(), to.clone(), mint.clone(), dex_vault.clone(), token.clone(), liq.clone(), liq_owner.clone(), engine.clone()],
-        &[liq_seeds],
-    )?;
-    // 3. Net it against the LP at the mark (both reduce: in mode 1 the engine takes the account
-    //    that is long now first, and the one that is short second).
-    let m = lean::market_view(&market.try_borrow_data()?)?;
-    let held = lean::portfolio_view(&liq.try_borrow_data()?)?.leg(market.key).map_or(0, |l| lean::leg_size(l, &m));
-    let (long, long_owner, short, short_owner) =
-        if held > 0 { (liq.key, liq_owner.key, lp.key, lp_owner.key) } else { (lp.key, lp_owner.key, liq.key, liq_owner.key) };
-    invoke_signed(
-        &lean::trade(dex.key, market.key, long, long_owner, short, short_owner, lean::mode::REDUCE, held.unsigned_abs() as u64, 0),
-        &[dex.clone(), market.clone(), lp.clone(), lp_owner.clone(), liq.clone(), liq_owner.clone(), engine.clone()],
-        &[lp_seeds, liq_seeds],
-    )?;
-    // 4. The margin back, all of it (the liquidation portfolio holds nothing else).
-    let lv = lean::portfolio_view(&liq.try_borrow_data()?)?;
-    if lv.leg(market.key).is_some_and(|l| lean::leg_size(l, &m) != 0) {
-        return Err(VaultError::NotFlat.into());
+        let m = lean::market_view(&self.market.try_borrow_data()?)?;
+        // A vault that must get flat for its leavers takes only what shrinks its position.
+        let limit = if v.needs_flat == 1 { 0 } else { math::nav_cap(v.last_nav, v.position_nav_bps, m.mark) };
+        let held = vault_holds.unsigned_abs();
+        let room = if vault_holds != 0 && (vault_holds > 0) != (size > 0) { held + limit } else { limit.saturating_sub(held) };
+        let ask = (if qty == 0 { u64::MAX as u128 } else { qty as u128 }).min(size.unsigned_abs()).min(room);
+        if ask == 0 {
+            return Err(VaultError::FillTooLarge.into());
+        }
+        let notional = ask * m.mark as u128 / lean::POS_SCALE as u128;
+        let lend = u64::try_from(notional * m.im_bps as u128 * 2 / 10_000).map_err(|_| VaultError::Overflow)?.saturating_add(2 * m.min_mm);
+        Ok((ask as u64, lend, limit))
     }
-    if lv.capital > 0 {
+    #[inline(never)]
+    fn withdraw(&self, from: &AccountInfo<'a>, owner: &AccountInfo<'a>, seeds: &[&[u8]], amount: u64, markets: &[Pubkey]) -> ProgramResult {
         invoke_signed(
-            &lean::withdraw(dex.key, mint.key, liq.key, liq_owner.key, buffer.key, lv.capital, &lv.leg_markets()),
-            &[dex.clone(), liq.clone(), liq_owner.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), market.clone(), engine.clone()],
-            &[liq_seeds],
-        )?;
+            &lean::withdraw(self.dex.key, self.mint.key, from.key, owner.key, self.buffer.key, amount, markets),
+            &[self.dex.clone(), from.clone(), owner.clone(), self.buffer.clone(), self.mint.clone(), self.dex_vault.clone(), self.token.clone(), self.market.clone(), self.engine.clone()],
+            &[seeds],
+        )
     }
-    let back = sub(token_amount(buffer)?, buffer_before)?;
-    if back > 0 {
+    #[inline(never)]
+    fn deposit(&self, v: &state::VaultState, to: &AccountInfo<'a>, amount: u64) -> ProgramResult {
         invoke_signed(
-            &lean::deposit(dex.key, mint.key, lp.key, &vault_key, buffer.key, back),
-            &[dex.clone(), lp.clone(), vault_ai.clone(), buffer.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()],
-            &[vault_seeds!(v, bump)],
+            &lean::deposit(self.dex.key, self.mint.key, to.key, self.vault_ai.key, self.buffer.key, amount),
+            &[self.dex.clone(), to.clone(), self.vault_ai.clone(), self.buffer.clone(), self.mint.clone(), self.dex_vault.clone(), self.token.clone(), self.engine.clone()],
+            &[vault_seeds!(v, v.vault_bump)],
+        )
+    }
+    #[inline(never)]
+    fn lend_margin(&self, v: &state::VaultState, lend: u64) -> ProgramResult {
+        let markets = lean::portfolio_view(&self.lp.try_borrow_data()?)?.leg_markets();
+        self.withdraw(self.lp, self.lp_owner, &[SEED_LEAN_LP, self.vault_ai.key.as_ref(), &[self.bumps.0]], lend, &markets)?;
+        self.deposit(v, self.liq, lend)
+    }
+    #[inline(never)]
+    fn take_over(&self, ask: u64, accounts: &[AccountInfo<'a>]) -> ProgramResult {
+        let markets = lean::portfolio_view(&self.victim.try_borrow_data()?)?.leg_markets();
+        let mut infos = vec![self.dex.clone(), self.victim.clone(), self.liq.clone(), self.liq_owner.clone(), self.engine.clone()];
+        push_markets(&mut infos, &markets, accounts)?;
+        invoke_signed(
+            &lean::takeover(self.dex.key, self.market.key, self.victim.key, self.liq.key, self.liq_owner.key, ask, &markets),
+            &infos,
+            &[&[SEED_LEAN_LIQ, self.vault_ai.key.as_ref(), &[self.bumps.1]]],
+        )
+    }
+    /// The LP takes the contracts over from the liquidation portfolio at the mark. Returns them.
+    #[inline(never)]
+    fn net_against_lp(&self) -> Result<i128, ProgramError> {
+        let held = held_on(self.market, self.liq)?;
+        let (lp, liq) = ((self.lp.key, self.lp_owner.key), (self.liq.key, self.liq_owner.key));
+        let (buyer, seller, closing) = if held > 0 { (lp, liq, (false, true)) } else { (liq, lp, (true, false)) };
+        invoke_signed(
+            &lean::trade(self.dex.key, self.market.key, buyer.0, buyer.1, seller.0, seller.1, held.unsigned_abs() as u64, 0, closing, &[*self.market.key]),
+            &[self.dex.clone(), self.market.clone(), self.lp.clone(), self.lp_owner.clone(), self.liq.clone(), self.liq_owner.clone(), self.engine.clone()],
+            &[&[SEED_LEAN_LP, self.vault_ai.key.as_ref(), &[self.bumps.0]], &[SEED_LEAN_LIQ, self.vault_ai.key.as_ref(), &[self.bumps.1]]],
         )?;
+        Ok(held)
     }
-    let (m, pv) = lean_views(market, lp)?;
-    let after = pv.leg(market.key).map_or(0, |l| lean::leg_size(l, &m));
-    if after.unsigned_abs() > before.unsigned_abs() {
-        return Err(VaultError::FillTooLarge.into());
+    /// Everything out of the liquidation portfolio, which must be flat, into the vault's buffer.
+    #[inline(never)]
+    fn empty_portfolio(&self) -> ProgramResult {
+        let lv = lean::portfolio_view(&self.liq.try_borrow_data()?)?;
+        if !lv.legs.is_empty() || lv.total_locked_mm != 0 {
+            return Err(VaultError::NotFlat.into());
+        }
+        self.withdraw(self.liq, self.liq_owner, &[SEED_LEAN_LIQ, self.vault_ai.key.as_ref(), &[self.bumps.1]], lv.capital, &[])
     }
-    msg!("liquidated {} into the vault: position {} -> {}", taken, before, after);
-    v.inventory = after;
-    state::store_vault(vault_ai, &v)
+    #[inline(never)]
+    fn pay_out(&self, v: &state::VaultState, to: &AccountInfo<'a>, fee: u64, lp_gets: u64) -> ProgramResult {
+        if fee > 0 {
+            invoke_signed(
+                &spl_token::instruction::transfer(&spl_token::ID, self.buffer.key, to.key, self.vault_ai.key, &[], fee)?,
+                &[self.buffer.clone(), to.clone(), self.vault_ai.clone(), self.token.clone()],
+                &[vault_seeds!(v, v.vault_bump)],
+            )?;
+        }
+        self.deposit(v, self.lp, lp_gets)
+    }
 }

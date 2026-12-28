@@ -26,7 +26,6 @@ const mint = C.MINT;
 const SYMBOLS = (process.env.FEEDS ?? "BTC").split(",").map(s => s.trim());
 const SEED = BigInt(Math.round(Number(process.env.SEED_USDC ?? 0) * 1e6));
 const BUFFER = BigInt(Math.round(Number(process.env.BUFFER_USDC ?? 0) * 1e6));
-const DEX_VAULT_RENT_FLOOR = 2_039_280n;
 
 async function send(label: string, ixs: TransactionInstruction[], signers: Keypair[] = []) {
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
@@ -55,24 +54,17 @@ async function main() {
   // 1. The dex (one per collateral mint).
   if (!cfg.dex) {
     const { k, ix } = await engineAccount(L.DEX_LEN);
-    const [vault, bump] = PublicKey.findProgramAddressSync([Buffer.from("dvlt"), k.publicKey.toBuffer()], L.LEAN_PROGRAM);
-    const data = Buffer.alloc(12);
-    data.writeUInt8(0, 0);
-    data.writeUInt8(bump, 1);
-    data.writeUInt8(6, 2);
-    data.writeUInt8(0, 3);
-    data.writeBigUInt64LE(DEX_VAULT_RENT_FLOOR, 4);
     const init = new TransactionInstruction({
       programId: L.LEAN_PROGRAM,
       keys: [
-        { pubkey: k.publicKey, isSigner: false, isWritable: true },
+        { pubkey: k.publicKey, isSigner: true, isWritable: true },
         { pubkey: payer.publicKey, isSigner: true, isWritable: true },
         { pubkey: mint, isSigner: false, isWritable: false },
-        { pubkey: vault, isSigner: false, isWritable: true },
+        { pubkey: L.dexVault(k.publicKey), isSigner: false, isWritable: true },
         { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
         { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       ],
-      data,
+      data: Buffer.from([0, 0]), // InitDex; a mint with a freeze authority is refused
     });
     await send("InitDex", [ix, init], [k]);
     cfg.dex = k.publicKey.toBase58();
@@ -118,6 +110,13 @@ async function main() {
     const keys = L.leanVaultKeys(dex, feed.id, new PublicKey(entry.market));
     if (!(await conn.getAccountInfo(keys.pool))) await send(`OpenWorkPool ${sym}`, [L.openWorkPool(payer.publicKey, keys)]);
     if (!(await conn.getAccountInfo(keys.book))) await send(`OpenBook ${sym}`, [L.openBook(payer.publicKey, keys)]);
+    // The market's first price (the engine takes none in the slot it is created in).
+    if (L.decodeMarket((await conn.getAccountInfo(keys.market))!.data).mark === 0n) {
+      for (let attempt = 0; ; attempt++) {
+        try { const med = await median(feed.id); await send(`first price ${sym}`, [...med, L.heartbeat(keys)], signersFor(med)); break; }
+        catch (e: any) { if (attempt >= 8) throw e; await new Promise(r => setTimeout(r, 1500)); }
+      }
+    }
     if (BUFFER > 0n) {
       const have = L.decodeMarket((await conn.getAccountInfo(keys.market))!.data).buffer;
       if (have < BUFFER) await send(`buffer ${sym} +${Number(BUFFER - have) / 1e6} USDC`,

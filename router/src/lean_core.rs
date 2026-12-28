@@ -105,10 +105,11 @@ pub fn step_toward<'a>(
     price: u64,
 ) -> Result<Step, ProgramError> {
     let m = lean_market(market)?;
-    if m.mark == price {
+    let now = Clock::get()?.slot;
+    // (The right price but a minute old is pushed again, so an unchanged price never counts as old.)
+    if m.mark == price && m.fresh_at(now, lv::HEARTBEAT_AGE_SLOTS) {
         return Ok(Step::Converged);
     }
-    let now = Clock::get()?.slot;
     if m.last_oracle_slot >= now {
         return Ok(Step::Waiting);
     }
@@ -198,21 +199,75 @@ pub fn margin_covers(pv: &lean::PortfolioView, markets: &[(Pubkey, lean::MarketV
     Ok(equity >= im)
 }
 
+/// Whether an account (`pv`) can take a trade of `delta` on `market` as the engine will check it,
+/// with the risk dial on the traded market's margin: for an account just settled (`settle_account`,
+/// the vault's too), so every number is the engine's own. Its money, plus what the engine counts of
+/// gains the markets still owe it (`MarketView::credit`), less the fee and the spread, against the
+/// initial margins after the trade.
+///
+/// Unlike `margin_covers` (a first look, when the trade is queued) this must never say yes where
+/// the engine says no: the fill would fail until the request expires instead of trading nothing.
+fn engine_takes(pv: &lean::PortfolioView, markets: &[(Pubkey, lean::MarketView)], market: &Pubkey, delta: i128, dial: u8, spread_bps: u16) -> Result<bool, ProgramError> {
+    let view = |k: &Pubkey| markets.iter().find(|(mk, _)| mk == k).map(|(_, m)| m).ok_or(ProgramError::NotEnoughAccountKeys);
+    let m = view(market)?;
+    let mut money = pv.collateral() as i128;
+    let mut im: i128 = 0;
+    let mut mm: i128 = 0;
+    let mut held_here = 0i128;
+    let mut lock_here = 0u64;
+    for (_, l) in &pv.legs {
+        let lm = view(&l.market)?;
+        money += lm.credit(l.pos_pnl) as i128;
+        if l.market == *market {
+            held_here = lean::leg_size(l, lm);
+            lock_here = l.locked_mm;
+        } else {
+            im += l.cached_im as i128;
+            mm += l.cached_mm as i128;
+        }
+    }
+    // Rounded up at every step as the engine does, and a little more for a side that was cut.
+    let units = (held_here + delta).unsigned_abs() + 2;
+    let value = (units * m.mark as u128).div_ceil(lean::POS_SCALE as u128);
+    let bps = m.im_bps as u128 * dial.max(1) as u128;
+    let margin = |bps: u128| ((value * bps).div_ceil(10_000) + units / 2_000_000 + 2).max(m.min_mm as u128) as i128;
+    im += margin(bps);
+    mm += margin(m.mm_bps as u128);
+    let traded = (delta.unsigned_abs() * m.mark as u128).div_ceil(lean::POS_SCALE as u128);
+    let cost = (traded * (m.trade_fee_bps as u128 + spread_bps as u128)).div_ceil(10_000) as i128 + 4;
+    // The cost and every maintenance lock come out of real money; gains owed count for the initial
+    // margin only.
+    let free = pv.capital as i128 + if (held_here > 0) != (delta > 0) { lock_here as i128 } else { 0 };
+    Ok(free >= cost && pv.collateral() as i128 - cost >= mm && money - cost >= im)
+}
+
 /// The account's position on `market` (0 without a leg there).
 fn held(portfolio: &AccountInfo, market_key: &Pubkey, m: &lean::MarketView) -> Result<i128, ProgramError> {
     Ok(lean::portfolio_view(&portfolio.try_borrow_data()?)?.leg(market_key).map_or(0, |l| lean::leg_size(l, m)))
 }
 
-/// Settles each of the account's legs on a market other than `except` in this slot (the engine
-/// wants every leg fresh to check margin); the legs' markets are among `accounts`.
-fn refresh_other_legs<'a>(dex: &AccountInfo<'a>, portfolio: &AccountInfo<'a>, engine: &AccountInfo<'a>, accounts: &[AccountInfo<'a>], except: &Pubkey) -> ProgramResult {
-    let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
-    for k in pv.leg_markets() {
-        if k == *except {
+/// Settles a whole account at its markets' prices (its legs' markets among `accounts`). Every trade
+/// and withdrawal starts with it: the engine checks margin only on an account that is up to date.
+fn settle_account<'a>(dex: &AccountInfo<'a>, portfolio: &AccountInfo<'a>, engine: &AccountInfo<'a>, accounts: &[AccountInfo<'a>]) -> ProgramResult {
+    lv::refresh(dex, portfolio, engine, accounts)
+}
+
+/// Every market where the account holds something must have a price at most `PRICE_MAX_AGE_SLOTS`
+/// old (one that winds down keeps its last). The engine itself would take one as old as the
+/// market's `max_staleness`; whoever saw the real price move could then leave, or open more, at the
+/// old one. Anyone brings a price up to date first (the vault's `LeanHeartbeat`).
+fn prices_current(portfolio: &AccountInfo, accounts: &[AccountInfo], except: Option<&Pubkey>) -> ProgramResult {
+    let now = Clock::get()?.slot;
+    let markets = markets_in(accounts)?;
+    for (_, l) in &lean::portfolio_view(&portfolio.try_borrow_data()?)?.legs {
+        if l.raw_basis == 0 || Some(&l.market) == except {
             continue;
         }
-        let m = accounts.iter().find(|a| *a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?;
-        invoke(&lean::refresh_leg(dex.key, m.key, portfolio.key), &[dex.clone(), m.clone(), portfolio.clone(), engine.clone()])?;
+        let m = markets.iter().find(|(k, _)| *k == l.market).map(|(_, m)| m).ok_or(ProgramError::NotEnoughAccountKeys)?;
+        if !m.fresh_at(now, lv::PRICE_MAX_AGE_SLOTS) {
+            msg!("price of market {} is {} slots old", m.market_id, now.saturating_sub(m.last_oracle_slot));
+            return Err(RouterError::BadOracle.into());
+        }
     }
     Ok(())
 }
@@ -221,7 +276,7 @@ fn refresh_other_legs<'a>(dex: &AccountInfo<'a>, portfolio: &AccountInfo<'a>, en
 /// the account's program address. With a number `sub` (1..=255): one of its isolated accounts
 /// (its own margin, one market at a time), as on v16.
 ///
-/// Accounts: 0 wallet [s, w], 1 trader [w], 2 portfolio [w], 3 dex [w], 4 lean engine,
+/// Accounts: 0 wallet [s, w], 1 trader [w], 2 portfolio [w], 3 dex, 4 lean engine,
 /// 5 system program. Data: optionally `sub` (u8).
 pub fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let wallet = acc(accounts, 0)?;
@@ -231,7 +286,7 @@ pub fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
     let engine = acc(accounts, 4)?;
     let system = acc(accounts, 5)?;
     signer(wallet)?;
-    for w in [wallet, trader_ai, portfolio, dex] {
+    for w in [wallet, trader_ai, portfolio] {
         writable(w)?;
     }
     key_is(engine, &lean::LEAN_PROGRAM_ID)?;
@@ -269,10 +324,12 @@ pub fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
         create_pda(wallet, portfolio, system, &lean::LEAN_PROGRAM_ID, lean::pfl_off::SIZE, 0, &[SEED_PORTFOLIO, tk.as_ref(), &[pbump]])?;
     }
     store(trader_ai, &t)?;
+    let main: &[&[u8]] = &[SEED_PORTFOLIO, dex.key.as_ref(), wallet.key.as_ref(), &[pbump]];
+    let isolated: &[&[u8]] = &[SEED_PORTFOLIO, tk.as_ref(), &[pbump]];
     invoke_signed(
         &lean::init_portfolio(dex.key, portfolio.key, trader_ai.key),
         &[dex.clone(), portfolio.clone(), trader_ai.clone(), engine.clone()],
-        &[trader_seeds!(t)],
+        &[trader_seeds!(t), if sub == 0 { main } else { isolated }],
     )
 }
 
@@ -280,9 +337,10 @@ pub fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
 /// (the account stays above its initial margin). Not while a request is queued (it was checked
 /// against the margin the account had).
 ///
-/// Accounts: 0 wallet [s], 1 trader, 2 portfolio [w], 3 dex [w], 4 wallet token account [w],
+/// Accounts: 0 wallet [s], 1 trader, 2 portfolio [w], 3 dex, 4 wallet token account [w],
 /// 5 collateral mint, 6 dex token vault [w], 7 token program, 8 lean engine, then the market of
-/// every leg the account holds [w] (each leg is settled first). Data: amount (u64).
+/// every leg the account holds [w] (the account is settled first, and no market it holds a position in
+/// may have an old price). Data: amount (u64).
 pub fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> ProgramResult {
     let wallet = acc(accounts, 0)?;
     let trader_ai = acc(accounts, 1)?;
@@ -294,7 +352,7 @@ pub fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> P
     let token = acc(accounts, 7)?;
     let engine = acc(accounts, 8)?;
     signer(wallet)?;
-    for w in [portfolio, dex, to, dex_vault] {
+    for w in [portfolio, to, dex_vault] {
         writable(w)?;
     }
     key_is(token, &spl_token::ID)?;
@@ -311,15 +369,14 @@ pub fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> P
         return Err(RouterError::BadAccount.into());
     }
     let trailing = &accounts[9..];
-    refresh_other_legs(dex, portfolio, engine, trailing, &Pubkey::default())?;
+    settle_account(dex, portfolio, engine, trailing)?;
+    prices_current(portfolio, trailing, None)?;
     // The track record (named after the legs' markets): booked as a withdrawal, not a loss.
     crate::lean_record::before(program_id, accounts, &t, portfolio)?;
     let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
     let legs = pv.leg_markets();
     let mut infos = vec![dex.clone(), portfolio.clone(), trader_ai.clone(), to.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()];
-    for k in &legs {
-        infos.push(trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?.clone());
-    }
+    lv::push_markets(&mut infos, &legs, trailing)?;
     invoke_signed(&lean::withdraw(dex.key, mint.key, portfolio.key, trader_ai.key, to.key, amount, &legs), &infos, &[trader_seeds!(t)])?;
     crate::lean_record::after(program_id, accounts, &t, portfolio, 0, 0, 0, amount)
 }
@@ -365,6 +422,10 @@ pub fn request(program_id: &Pubkey, accounts: &[AccountInfo], mut size: i128, re
     let m = lean_market(market)?;
     if m.status != 0 {
         return Err(RouterError::CloseOnly.into());
+    }
+    if m.mark == 0 {
+        // A new market, before its first price (`LeanHeartbeat`).
+        return Err(RouterError::BadOracle.into());
     }
     let held_now = held(portfolio, market.key, &m)?;
     if reduce_only {
@@ -428,7 +489,7 @@ pub fn may_queue(vault_ai: &AccountInfo, b: &Book, t: &TraderState, market: &Acc
     if before != 0 && (before > 0) != (size > 0) && size.unsigned_abs() <= before.unsigned_abs() {
         return Ok(());
     }
-    if v.needs_flat == 1 || m.status != 0 {
+    if v.needs_flat == 1 || m.status != 0 || m.mark == 0 {
         return Err(RouterError::CloseOnly.into());
     }
     let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
@@ -453,9 +514,10 @@ pub fn may_queue(vault_ai: &AccountInfo, b: &Book, t: &TraderState, market: &Acc
 /// request's bond.
 ///
 /// Accounts: 0 executor [s, w], 1 request [w], 2 trader [w], 3 wallet [w], 4 book [w],
-/// 5 vault [w], 6 dex [w], 7 lean market [w], 8 portfolio [w], 9 LP portfolio [w], 10 LP owner,
+/// 5 vault [w], 6 dex, 7 lean market [w], 8 portfolio [w], 9 LP portfolio [w], 10 LP owner,
 /// 11 the vault's oracle authority, 12 router authority, 13 vault program, 14 lean engine, then
-/// the markets of the account's other legs [w] (each settled in this slot first).
+/// the markets of the account's other legs [w] (the account is settled first; one that opens or
+/// grows a position needs a current price in every market it holds).
 pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let executor = acc(accounts, 0)?;
     let request_ai = acc(accounts, 1)?;
@@ -473,7 +535,7 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let vault_program = acc(accounts, 13)?;
     let engine = acc(accounts, 14)?;
     signer(executor)?;
-    for w in [executor, request_ai, trader_ai, wallet, book_ai, vault_ai, dex, market, portfolio, lp] {
+    for w in [executor, request_ai, trader_ai, wallet, book_ai, vault_ai, market, portfolio, lp] {
         writable(w)?;
     }
     key_is(vault_program, &percolator_vault::id())?;
@@ -508,9 +570,11 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     if step != Step::Converged {
         return not_yet(step);
     }
-    let m = lean_market(market)?;
     let trailing = accounts.get(first_leg..).unwrap_or(&[]);
-    refresh_other_legs(dex, portfolio, engine, trailing, market.key)?;
+    // The vault first: what it lost in this market can then pay the trader's gain.
+    settle_account(dex, lp, engine, accounts)?;
+    settle_account(dex, portfolio, engine, accounts)?;
+    let m = lean_market(market)?;
     // The track record, when named after the legs' markets (lean_record): what came in outside
     // trading since the account's last action is booked as deposited, before the trade.
     crate::lean_record::before(program_id, accounts, &t, portfolio)?;
@@ -545,8 +609,11 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         let mut markets = markets_in(trailing)?;
         markets.push((*market.key, m));
         let other = t.sub != 0 && pv.legs.iter().any(|(_, l)| l.market != *market.key && l.raw_basis != 0);
-        if other || v.needs_flat == 1 || m.status != 0 || !margin_covers(&pv, &markets, market.key, size, dial)? {
+        let spread = v.spread_bps.saturating_add(percolator_vault::math::SIDE_FEE_BPS);
+        if other || v.needs_flat == 1 || m.status != 0 || !engine_takes(&pv, &markets, market.key, size, dial, spread)? {
             size = 0;
+        } else {
+            prices_current(portfolio, trailing, Some(market.key))?;
         }
     }
     if size != 0 {
@@ -621,7 +688,7 @@ fn trade_through_vault<'a>(accounts: &[AccountInfo<'a>], trailing: &[AccountInfo
     let mut metas = vec![
         AccountMeta::new_readonly(*authority.key, true),
         AccountMeta::new(*vault_ai.key, false),
-        AccountMeta::new(*dex.key, false),
+        AccountMeta::new_readonly(*dex.key, false),
         AccountMeta::new(*market.key, false),
         AccountMeta::new(*portfolio.key, false),
         AccountMeta::new_readonly(*trader_ai.key, true),
@@ -630,12 +697,10 @@ fn trade_through_vault<'a>(accounts: &[AccountInfo<'a>], trailing: &[AccountInfo
         AccountMeta::new_readonly(*engine.key, false),
     ];
     let mut infos = vec![authority.clone(), vault_ai.clone(), dex.clone(), market.clone(), portfolio.clone(), trader_ai.clone(), lp.clone(), lp_owner.clone(), engine.clone(), vault_program.clone()];
-    let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
-    for k in pv.leg_markets().iter().filter(|k| *k != market.key) {
-        let ai = trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?;
-        metas.push(AccountMeta::new_readonly(*k, false));
-        infos.push(ai.clone());
-    }
+    let mut legs = lean::portfolio_view(&portfolio.try_borrow_data()?)?.leg_markets();
+    legs.retain(|k| k != market.key);
+    metas.extend(legs.iter().map(|k| AccountMeta::new(*k, false)));
+    lv::push_markets(&mut infos, &legs, trailing)?;
     invoke_signed(&Instruction { program_id: percolator_vault::id(), accounts: metas, data }, &infos, &[&[SEED_AUTHORITY, &[abump]], trader_seeds!(t)])
 }
 
@@ -738,7 +803,7 @@ pub const TAG_LEAN_TAKE_QUOTE: u8 = 65;
 /// its margin, close-only markets, isolated accounts, a trading key's limits and band; the quoted
 /// price must be within `QUOTE_BAND_BPS` of the market's mark. Its track record books the trade.
 ///
-/// Accounts: 0 wallet or its trading key [s], 1 trader [w], 2 portfolio [w], 3 dex [w], 4 lean
+/// Accounts: 0 wallet or its trading key [s], 1 trader [w], 2 portfolio [w], 3 dex, 4 lean
 /// market [w], 5 maker account [w], 6 maker portfolio [w], 7 maker portfolio owner, 8 router
 /// authority, 9 vault program, 10 lean engine, 11 instructions sysvar, then the markets of the
 /// taker's other legs, its record and snapshot, and its session (for a trading key).
@@ -756,7 +821,7 @@ pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     let (wallet, trader_ai, portfolio, dex, market) = (acc(accounts, 0)?, acc(accounts, 1)?, acc(accounts, 2)?, acc(accounts, 3)?, acc(accounts, 4)?);
     let (maker_ai, maker_pf, maker_owner, authority, vault_program, engine, sysvar) =
         (acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?, acc(accounts, 9)?, acc(accounts, 10)?, acc(accounts, 11)?);
-    for w in [trader_ai, portfolio, dex, market, maker_ai, maker_pf] {
+    for w in [trader_ai, portfolio, market, maker_ai, maker_pf] {
         writable(w)?;
     }
     key_is(vault_program, &percolator_vault::id())?;
@@ -790,6 +855,12 @@ pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     if (price as u128).abs_diff(m.mark as u128).saturating_mul(10_000) > (m.mark as u128).saturating_mul(QUOTE_BAND_BPS) {
         return Err(RouterError::PriceBand.into());
     }
+    // (An old price is no anchor for the band.)
+    if !m.fresh_at(slot, lv::PRICE_MAX_AGE_SLOTS) {
+        return Err(RouterError::BadOracle.into());
+    }
+    settle_account(dex, maker_pf, engine, accounts)?;
+    settle_account(dex, portfolio, engine, accounts)?;
     let before = held(portfolio, market.key, &m)?;
     let reduces = before != 0 && (before > 0) != (size > 0) && size.unsigned_abs() <= before.unsigned_abs();
     // A trading key is held to its own band (a quote is the price paid).
@@ -813,6 +884,7 @@ pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
         if !margin_covers(&pv, &markets, market.key, size, 1)? {
             return Err(RouterError::InsufficientMargin.into());
         }
+        prices_current(portfolio, trailing, Some(market.key))?;
     }
     crate::lean_record::before(program_id, accounts, &t, portfolio)?;
     // Through the vault program, which uses the quote id up and signs for the maker's portfolio;
@@ -824,7 +896,7 @@ pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     let mut metas = vec![
         AccountMeta::new_readonly(ak, true),
         AccountMeta::new(*maker_ai.key, false),
-        AccountMeta::new(*dex.key, false),
+        AccountMeta::new_readonly(*dex.key, false),
         AccountMeta::new(*market.key, false),
         AccountMeta::new(*portfolio.key, false),
         AccountMeta::new_readonly(*trader_ai.key, true),
@@ -833,15 +905,10 @@ pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
         AccountMeta::new_readonly(*engine.key, false),
     ];
     let mut infos = vec![authority.clone(), maker_ai.clone(), dex.clone(), market.clone(), portfolio.clone(), trader_ai.clone(), maker_pf.clone(), maker_owner.clone(), engine.clone(), vault_program.clone()];
-    let mut legs = lean::portfolio_view(&portfolio.try_borrow_data()?)?.leg_markets();
-    legs.extend(lean::portfolio_view(&maker_pf.try_borrow_data()?)?.leg_markets());
-    legs.sort();
-    legs.dedup();
-    for k in legs.iter().filter(|k| *k != market.key) {
-        let ai = trailing.iter().find(|a| a.key == k).ok_or(ProgramError::NotEnoughAccountKeys)?;
-        metas.push(AccountMeta::new_readonly(*k, false));
-        infos.push(ai.clone());
-    }
+    let mut legs = lean::markets_of(&[&lean::portfolio_view(&portfolio.try_borrow_data()?)?, &lean::portfolio_view(&maker_pf.try_borrow_data()?)?], None);
+    legs.retain(|k| k != market.key);
+    metas.extend(legs.iter().map(|k| AccountMeta::new(*k, false)));
+    lv::push_markets(&mut infos, &legs, trailing)?;
     invoke_signed(&Instruction { program_id: percolator_vault::id(), accounts: metas, data: d }, &infos, &[&[SEED_AUTHORITY, &[abump]], trader_seeds!(t)])?;
     let traded = held(portfolio, market.key, &lean_market(market)?)? - before;
     crate::lean_record::after(program_id, accounts, &t, portfolio, m.market_id.min(u16::MAX as u64) as u16, traded, price, 0)?;
