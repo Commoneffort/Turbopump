@@ -11,11 +11,11 @@ A vault pools deposits, lists its own perpetual market on Percolator, acts as th
 
 See [docs/SPEED-FORK.md](docs/SPEED-FORK.md) for how the X1 numbers were measured.
 
-**Since 2026-12-06 X1 trades on Percolator's Lean v2 engine** (see [Lean v2 engine](#lean-v2-engine-december-2026) below): on BTC, ETH and SOL a quoted trade fills 0.3 to 0.6 s after the price is asked for, and a queued one 2 to 3 s after it is sent. The table above is the older v16 engine, which keeps running beside it until its positions are closed.
+**Since 2026-12-06 X1 trades on Percolator's Lean v2 engine** (see [Lean v2 engine](#lean-v2-engine-december-2026) below): on BTC, ETH and SOL a quoted trade fills 0.3 to 0.6 s after the price is asked for, and a queued one 2 to 3 s after it is sent. The table above is the older v16 engine, whose markets were retired on both networks on 2026-12-28.
 
 Nobody holds a key over any of it: every parameter is fixed when a vault is created, and every maintenance step can be run by anyone.
 
-**Status:** live on Solana devnet and X1 testnet, unaudited. Do not use with real funds. On both networks the Trade tab runs on the Lean v2 engine (X1 testnet and Solana devnet since 2026-12-06); the v16 desk is under the "v16" tab.
+**Status:** live on Solana devnet and X1 testnet, unaudited. Do not use with real funds. On both networks the Trade tab runs on the Lean v2 engine (X1 testnet and Solana devnet since 2026-12-06); the v16 markets were retired on 2026-12-28.
 
 > **This branch includes the speed work** (built on branch `speed/2026-11`, merged into `master` on 2026-11-08), live on X1 testnet since 2026-11-06; Solana devnet still runs the version before it. It needs our fork of the Percolator engine, which leaves upstream's settlement rules (see Tests for the repositories to check out). The last version before it is tagged `pre-speed-fork-2026-11-05`; see [docs/SPEED-FORK.md](docs/SPEED-FORK.md) for what changes and how to roll back.
 

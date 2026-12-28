@@ -192,9 +192,10 @@ export default function App() {
 
   const spot = page === "spot" || page === "swap";
   // Where a network has lean markets (X1 testnet and Solana devnet, 2026-12-06) the home page is
-  // the lean v2 desk; the v16 desk stays at #/trade (and its /trade/<symbol> links) for accounts
-  // still open there.
-  const leanDesk = !!LEAN && (page === "" || page === "lean");
+  // the lean v2 desk. The v16 markets were retired on both networks on 2026-12-28 (nobody runs
+  // them), so the pages that only work on them open the lean desk too.
+  const V16_PAGES = ["trade", "m", "markets", "launch", "strategies", "execution", "health"];
+  const leanDesk = !!LEAN && (page === "" || page === "lean" || V16_PAGES.includes(page));
   const desk = spot || leanDesk || page === "" || page === "trade" || page === "m";
   const tab = (on: boolean) => (on ? "tab active" : "tab");
 
@@ -206,11 +207,10 @@ export default function App() {
         </a>
         <nav className="tabs">
           <a className={tab(LEAN ? leanDesk : desk && !spot)} href="#/">Trade</a>
-          {!!LEAN && <a className={tab(desk && !spot && !leanDesk)} href="#/trade" title="The v16 engine: for positions still open there">v16</a>}
           <a className={tab(spot)} href="#/spot">Spot</a>
-          <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>
+          {!LEAN && <a className={tab(page === "markets" || page === "launch")} href="#/markets">Markets</a>}
           <a className={tab(page === "portfolio")} href="#/portfolio">Portfolio</a>
-          <a className={tab(page === "strategies")} href="#/strategies">Strategies</a>
+          {!LEAN && <a className={tab(page === "strategies")} href="#/strategies">Strategies</a>}
           <a className={tab(page === "traders" || page === "trader" || page === "leaderboard")} href="#/leaderboard">Leaderboard</a>
         </nav>
         <div className="top-right">
@@ -236,7 +236,7 @@ export default function App() {
             <p className="muted small net-note">
               X1 testnet: the same programs as on Solana devnet, with test USDC as collateral. X1 has no Pyth, so prices here are posted by the
               router's reporter key from Jack's oracle (jack0.x1.xyz), with our exchange median as backup. Use Backpack or X1 Wallet (both show in "Select
-              Wallet" when installed), or the burner wallet; you need a little test XNT for fees ("Get test USDC" sends some). See <a href="#/health">Health</a> for live solvency.
+              Wallet" when installed), or the burner wallet; you need a little test XNT for fees ("Get test USDC" sends some).
             </p>
           )}
           {page === "health" ? (
@@ -266,8 +266,8 @@ export default function App() {
       <footer className="sitefoot">
         <nav>
           <a className={page === "how" || page === "docs" ? "on" : ""} href="#/docs">Docs</a>
-          <a className={page === "execution" ? "on" : ""} href="#/execution">Execution</a>
-          <a className={page === "health" ? "on" : ""} href="#/health">Health</a>
+          {!LEAN && <a className={page === "execution" ? "on" : ""} href="#/execution">Execution</a>}
+          {!LEAN && <a className={page === "health" ? "on" : ""} href="#/health">Health</a>}
         </nav>
         <span className="sitefoot-r">
           Unaudited experimental software on {C.NETWORK_NAME} · vault program{" "}

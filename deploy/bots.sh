@@ -25,6 +25,10 @@ SNAME=${NAME/bots/swap-bots}; SPID=deploy/logs/$SNAME.pid
 srunning() { [ -f $SPID ] && kill -0 -- "-$(cat $SPID)" 2>/dev/null; }
 case "$2" in
   start)
+    # These bots trade on the v16 markets (and swap beside them), retired on 2026-12-28.
+    if { [ "$1" = x1 ] && [ -z "$X1_V16" ]; } || { [ "$1" = devnet ] && [ -z "$DEVNET_V16" ]; }; then
+      echo "$NAME: the v16 markets are retired (X1_V16=1 / DEVNET_V16=1 starts their bots)"; exit 0
+    fi
     if ! running; then
       (cd app && NETWORK=$NET RPC=$RPC BOT_PACE_SECS=$PACE BOT_SKIP=$SKIP setsid sh -c "echo \$\$ > ../$PID; while :; do npx tsx scripts/bots.ts run $SYMBOLS; echo \"\$(date -u +%T) restart: $NAME exited with status \$?, starting them again in 30 s\"; sleep 30; done" >> ../deploy/logs/$NAME.log 2>&1 < /dev/null &)
     fi

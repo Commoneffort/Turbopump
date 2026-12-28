@@ -117,8 +117,9 @@ export default function Docs() {
           Percolator now has a second engine: <b>Lean v2</b>, Anatoly Yakovenko's rewrite of the risk engine in Lean 4, a language
           made for proving programs correct. Since 6 December 2026 the <b>Trade</b> tab runs on it, on X1 testnet and on Solana devnet alike, with
           our router and vaults on top, unchanged in what they promise: a queued trade still fills at the first price published after
-          it was asked for, and nobody can trade against a vault at a price they already know. The older engine (v16) keeps running
-          under the <b>v16</b> tab until its positions are closed; everything else on this page describes v16 unless it says Lean.
+          it was asked for, and nobody can trade against a vault at a price they already know. The markets on the older
+          engine (v16) were retired on 28 December 2026: nothing fills or moves their prices any more. Everything else on this page
+          describes v16 unless it says Lean.
         </p>
         <p><b>Why move.</b> On Lean every trader, market and vault has its own small account, so a trade only touches the
           accounts in it. A trade costs the engine about 6,000 compute units on Lean against about 139,000 on v16, and markets

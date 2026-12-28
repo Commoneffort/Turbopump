@@ -48,7 +48,11 @@ const say = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 
 const T = C.X1
   ? { warn: 60, alarm: 15 }
   : { warn: 1.5, alarm: 0.3 };
-const SERVICES = C.X1 ? ["price-service", "x1-executor", "x1-keeper", "x1-bots", "x1-lean-keeper"] : ["devnet-executor", "devnet-keeper", "devnet-bots"];
+/** The v16 markets were retired on 2026-12-28: their checks run only where their services do. */
+const V16 = !!(C.X1 ? process.env.X1_V16 : process.env.DEVNET_V16);
+const SERVICES = C.X1
+  ? ["x1-rpc-relay", "price-service", "x1-witness", "x1-lean-keeper", ...(V16 ? ["x1-executor", "x1-keeper", "x1-bots"] : [])]
+  : ["devnet-lean-keeper", ...(V16 ? ["devnet-executor", "devnet-keeper", "devnet-bots"] : [])];
 const EXEC_LOG = `${LOGS}/${C.X1 ? "x1-executor.log" : "executor.log"}`;
 const BOT_LOG = `${LOGS}/${C.NETWORK}-bots.jsonl`;
 const NAME = C.NETWORK_NAME;
@@ -115,7 +119,7 @@ async function witness(): Promise<number> {
 async function wallet() {
   let have = await conn.getBalance(payer.publicKey);
   if (C.X1) have -= await witness();
-  const hours = C.X1 ? have / LAMPORTS_PER_SOL / 11 : have / LAMPORTS_PER_SOL / 0.05 * 24;
+  const hours = C.X1 ? have / LAMPORTS_PER_SOL / (V16 ? 11 : 1) : have / LAMPORTS_PER_SOL / 0.05 * 24;
   await problem("paying wallet empty", have < T.alarm * LAMPORTS_PER_SOL, `🚨 paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h). Everything stops when it is empty. Send ${C.COIN} to it.`);
   await problem("paying wallet low", have >= T.alarm * LAMPORTS_PER_SOL && have < T.warn * LAMPORTS_PER_SOL, `paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h). Send ${C.COIN} to it.`);
   return have;
@@ -146,6 +150,10 @@ async function up(url: string) {
 }
 async function priceServices() {
   if (!C.X1) return;
+  if (!V16) {
+    await problem("backup price service down", !(await up("http://127.0.0.1:8091/v1/prices?symbols=btc")), "our price service (127.0.0.1:8091) does not answer.");
+    return;
+  }
   const [jack, ours] = await Promise.all([up("http://jack0.x1.xyz:8090/v1/stream/prices?symbols=btc"), up("http://127.0.0.1:8091/v1/prices?symbols=btc")]);
   await problem("both price services down", !jack && !ours, `🚨 neither price service answers (jack0.x1.xyz:8090 and our backup 127.0.0.1:8091): X1 has no prices.`);
   await problem("jack0 down", !jack && ours, `jack0.x1.xyz:8090 (the X1 team's price service) does not answer; the executor is using our backup.`);
@@ -158,6 +166,7 @@ function running(name: string) {
 async function services() {
   const down = SERVICES.filter(s => !running(s));
   await problem("services down", down.length > 0, `not running: ${down.join(", ")}. Start with deploy/${C.X1 ? "x1" : "devnet"}-services.sh start (bots: deploy/bots.sh ${C.X1 ? "x1" : "devnet"} start).`);
+  if (!V16) return;
   const quiet = fs.existsSync(EXEC_LOG) ? (Date.now() - fs.statSync(EXEC_LOG).mtimeMs) / 1000 : Infinity;
   await problem("executor silent", quiet > 300, `the executor has written nothing for ${Math.round(quiet / 60)} min.`);
 }
@@ -345,7 +354,7 @@ say(`watchdog for ${NAME}: paying wallet ${payer.publicKey.toBase58()}, alerts $
 for (;;) {
   try {
     const have = await wallet();
-    await prices();
+    if (V16) await prices();
     await priceServices();
     await services();
     await botChecks();

@@ -8,6 +8,9 @@
 # A service that exits (a crash, or the executor's own watchdog) is started again after 5 s;
 # `stop` ends the restart loop with it. The logs are appended to, so a restart keeps what
 # happened before it.
+# The v16 markets were retired on 2026-12-28 (everyone trades on lean): their executors, makers and
+# keeper start only with X1_V16=1. After a pause they first pay to catch up every slot missed
+# (~400 XNT for 17 days).
 cd "$(dirname "$0")/.."
 # Every service sends through the local relay (app/scripts/rpc-relay.ts): one HTTP/2 connection to
 # the public RPC, paced under its per-IP caps (requests, transactions and connections a 5 s).
@@ -64,27 +67,27 @@ case "$1" in
     if ! running x1-fills-log; then
       (cd app && NETWORK=x1-testnet RPC=$RPC setsid sh -c 'echo $$ > ../deploy/logs/x1-fills-log.pid; while :; do npx tsx scripts/fills-log.ts; echo "$(date -u +%T) restart: x1-fills-log exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/x1-fills-log.log 2>&1 < /dev/null &)
     fi
-    if ! running x1-executor; then
+    if [ -n "$X1_V16" ] && ! running x1-executor; then
       (cd app && NETWORK=x1-testnet RPC=$RPC KEYPAIR=$KEY setsid sh -c 'echo $$ > ../deploy/logs/x1-executor.pid; while :; do npx tsx scripts/executor.ts; echo "$(date -u +%T) restart: x1-executor exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-executor.log 2>&1 < /dev/null &)
     fi
     # A backup executor with a wallet of its own (scripts/executor.ts, BACKUP_AFTER_SECS): it only
     # reads until a fill or a price is 45 s overdue (the slowest normal fills land ~20 s after their target), then does the work itself. It starts once its
     # wallet file exists (fund it like the main one): ~/.config/solana/percolator-x1/backup-executor.json
     BACKUP_KEY=$HOME/.config/solana/percolator-x1/backup-executor.json
-    if [ -f "$BACKUP_KEY" ] && ! running x1-backup-executor; then
+    if [ -n "$X1_V16" ] && [ -f "$BACKUP_KEY" ] && ! running x1-backup-executor; then
       (cd app && NETWORK=x1-testnet RPC=$RPC KEYPAIR=$BACKUP_KEY BACKUP_AFTER_SECS=45 setsid sh -c 'echo $$ > ../deploy/logs/x1-backup-executor.pid; while :; do npx tsx scripts/executor.ts; echo "$(date -u +%T) restart: x1-backup-executor exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-backup-executor.log 2>&1 < /dev/null &)
     fi
     # Our maker (scripts/maker.ts serve): renews its matcher config before it expires (~a day) and
     # answers quotes on :18300. Starts once the maker exists (maker.ts setup <usdc>).
     MAKER_KEY=$HOME/.config/solana/percolator-x1/maker.json
-    if [ -f "$MAKER_KEY" ] && ! running x1-maker; then
+    if [ -n "$X1_V16" ] && [ -f "$MAKER_KEY" ] && ! running x1-maker; then
       (cd app && NETWORK=x1-testnet RPC=$RPC MAKER_KEY=$MAKER_KEY PERCOLATOR_KEYPAIR=$KEY setsid sh -c 'echo $$ > ../deploy/logs/x1-maker.pid; while :; do npx tsx scripts/maker.ts serve 18300; echo "$(date -u +%T) restart: x1-maker exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/x1-maker.log 2>&1 < /dev/null &)
     fi
     # Per-asset makers on the original market (maker-<SYM>.json; MAKER_ASSETS_X1 for /api/quote):
     # their matcher configs renewed the same way, quotes on :1831x.
     for SYM in SOL BTC ETH; do
       AK=$HOME/.config/solana/percolator-x1/maker-$SYM.json
-      if [ -f "$AK" ] && ! running x1-maker-$SYM; then
+      if [ -n "$X1_V16" ] && [ -f "$AK" ] && ! running x1-maker-$SYM; then
         P=$((18310 + $(echo "SOL BTC ETH" | tr ' ' '\n' | grep -n "^$SYM$" | cut -d: -f1)))
         (cd app && NETWORK=x1-testnet RPC=$RPC MAKER_KEY=$AK PERCOLATOR_KEYPAIR=$KEY S=$SYM P=$P setsid sh -c 'echo $$ > ../deploy/logs/x1-maker-$S.pid; while :; do npx tsx scripts/maker.ts serve $P; echo "$(date -u +%T) restart: x1-maker-$S exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/x1-maker-$SYM.log 2>&1 < /dev/null &)
       fi
@@ -94,7 +97,7 @@ case "$1" in
     # renewal. The original market's services are the ones above.
     # (Off since 2026-11-07: X1 runs on the original market only, the four of the split cost
     # ~10 XNT an hour to keep current. X1_EXTRA_MARKETS=1 starts them again.)
-    for MF in $([ -n "$X1_EXTRA_MARKETS" ] && echo deploy/x1-testnet.m[0-9].json); do
+    for MF in $([ -n "$X1_V16" ] && [ -n "$X1_EXTRA_MARKETS" ] && echo deploy/x1-testnet.m[0-9].json); do
       [ -f "$MF" ] && grep -q '"market"' "$MF" || continue
       N=$(basename "$MF" .json | sed 's/.*\.m//'); MJ=$(cat "$MF")
       if ! running x1-executor-m$N; then
@@ -108,7 +111,7 @@ case "$1" in
         (cd app && MANIFEST_JSON="$MJ" NETWORK=x1-testnet RPC=$RPC MAKER_KEY=$MAKER_KEY PERCOLATOR_KEYPAIR=$KEY N=$N setsid sh -c 'echo $$ > ../deploy/logs/x1-maker-m$N.pid; while :; do npx tsx scripts/maker.ts serve $((18300 + N)); echo "$(date -u +%T) restart: x1-maker-m$N exited with status $?, starting it again in 30 s"; sleep 30; done' >> ../deploy/logs/x1-maker-m$N.log 2>&1 < /dev/null &)
       fi
     done
-    if ! running x1-keeper; then
+    if [ -n "$X1_V16" ] && ! running x1-keeper; then
       (PERCOLATOR_FIT_COMPUTE=1 PERCOLATOR_MANIFEST=deploy/x1-testnet.json PERCOLATOR_NETWORK=x1-testnet DEVNET_RPC=$RPC PERCOLATOR_KEYPAIR=$KEY PERCOLATOR_FAUCET_KEY=keys/x1-faucet.json \
         setsid sh -c 'echo $$ > deploy/logs/x1-keeper.pid; while :; do deploy/x1-tool keeper; echo "$(date -u +%T) restart: x1-keeper exited with status $?, starting it again in 5 s"; sleep 5; done' >> deploy/logs/x1-keeper.log 2>&1 < /dev/null &)
     fi

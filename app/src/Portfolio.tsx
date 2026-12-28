@@ -61,7 +61,7 @@ function Inner({ markets, tick, go }: { markets: Card[]; tick: number; go: (to: 
     <main className="pf">
       <h1>Portfolio</h1>
       {publicKey && <LeanSummary me={publicKey} tick={tick} go={go} />}
-      <div className="card pf-empty"><p>This wallet has no trading account on the v16 engine yet. Make your first trade and your portfolio fills in here.</p><button className="btn primary" onClick={() => go("/")}>Trade</button></div>
+      <div className="card pf-empty"><p>Make a trade and your portfolio fills in here.</p><button className="btn primary" onClick={() => go("/")}>Trade</button></div>
     </main>
   );
 

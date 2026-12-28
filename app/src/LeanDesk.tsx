@@ -214,7 +214,7 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
   const { connection } = useConnection();
   const { publicKey: me } = useWallet();
   // #/lean/BTC, or the last one chosen, or the first.
-  const want = route[0] === "lean" ? route[1]?.toUpperCase() : undefined;
+  const want = route[0] === "lean" || route[0] === "trade" ? route[1]?.toUpperCase() : undefined;
   const saved = (() => { try { return localStorage.getItem("percolator-lean-symbol") ?? undefined; } catch { return undefined; } })();
   const entry = CFG.vaults.find(v => v.symbol === want) ?? CFG.vaults.find(v => v.symbol === saved) ?? CFG.vaults[0];
   useEffect(() => { if (entry) try { localStorage.setItem("percolator-lean-symbol", entry.symbol); } catch { /* storage unavailable */ } }, [entry?.symbol]);

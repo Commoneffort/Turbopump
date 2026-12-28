@@ -2,7 +2,7 @@
 
 Stage 1 of the [decentralization runbook](DECENTRALIZATION-RUNBOOK-2026-12-05.md): trading moved from
 the Rust v16 engine to the lean v2 engine, with our router and vaults on top. Live on **X1 testnet**
-beside v16 (v16 keeps running until users have moved).
+(the v16 markets were retired on 2026-12-28: `X1_V16=1` / `DEVNET_V16=1` start their services again).
 
 ## Addresses (X1 testnet)
 
@@ -139,7 +139,7 @@ trader in every fill, and the keeper settles losers where winners wait.
 - **Depositors**: the Lean tab's "Provide liquidity" panel (vault 17/18/20, as v16).
 - **Board, Portfolio, volume, fills log, watchdog**: lean accounts and records included
   (`app/src/leanConfig.ts`, `api/_lean.ts`; fills in `deploy/logs/fills-<net>-lean.jsonl`).
-- **X1 home**: the Trade tab is the lean desk; the v16 desk is the "v16" tab.
+- **X1 home**: the Trade tab is the lean desk.
 
 ## Stage 3 soak (since 2026-12-06)
 
