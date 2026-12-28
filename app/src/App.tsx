@@ -42,6 +42,7 @@ const ERRORS: Record<string, string> = {
   "0x560b": "nothing to claim", "0x560c": "epoch not over", "0x560d": "epoch not settled yet", "0x560e": "vault not flat yet",
   "0x5610": "amount is zero", "0x5611": "unknown asset", "0x15": "the market was being updated by another transaction at that moment: try again",
   "0x13": "close your open positions first (margin can only be withdrawn from an account with none)", "0xe": "not enough margin", "0x12": "asset generation changed: retry",
+  "0x5721": "the instant price ran out before the trade arrived: try again for a new one",
   "0x5705": "you already have a trade queued: it has to fill or expire first",
   "0x5706": "not enough margin for this size (the order must survive a further 10% price move): add margin or lower the size",
   "0x5707": "this market's queue is full: try again in a minute",
@@ -140,6 +141,9 @@ function useSend(onDone: () => void): [Send, string | undefined, Toast | undefin
       } catch (e: any) {
         const logs: string[] = e?.logs ?? [];
         const code = logs.map(l => l.match(/custom program error: (0x[0-9a-f]+)/)?.[1]).find(Boolean) ?? String(e?.message ?? "").match(/custom program error: (0x[0-9a-f]+)/)?.[1];
+        // The quote ran out before the trade arrived. It can never fill later (the router refuses it
+        // in every slot after its last), so the same trade may go to the queue without filling twice.
+        if (code === "0x5721" && opts?.expired) return await opts.expired();
         // (Signed by the trading key, a lack of coin is the key's, not the wallet's.)
         const why = code === "0x1" && e?.byKey ? `the one-click trading key has too little ${C.COIN} for this order's deposit (it comes back to your wallet): add ${C.COIN} to the key, below the ticket` : code ? ERRORS[code] ?? code : e?.message ?? e;
         setToast({ ok: false, text: `${label} failed: ${why}` });

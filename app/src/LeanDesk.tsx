@@ -471,15 +471,17 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
     const pre = prep();
     const byKey = !!snap.key && !pre.length && !noted.length;
     const done = (sig: unknown) => { if (sig) setNote(""); return sig; };
-    // (An old price takes no quote; the queue brings a new one itself.)
-    if (pricesCurrent(snap, [k.market, ...others])) {
-      const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${a.acct.trader.toBase58()}&size=${s}&life=${byKey ? 6 : 20}`)
-        .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
-      if (q?.signature) return done(await send(`${label} at $${fmt(Number(q.price) / E6, 2)} (instant)`, [...pre, ...L.takeQuote(byKey ? snap.key!.publicKey : me, me, DEX, q, others, a.acct.sub ? [] : record, a.acct), ...noted], byKey ? { key: snap.key } : undefined));
-    }
-    return done(byKey
+    const queue = async () => done(byKey
       ? await send(label, [L.requestAs(snap.key!.publicKey, me, k, s, reduce, others, a.acct)], { key: snap.key })
-      : await send(label, [...pre, L.request(me, k, s, reduce, others, a.acct), ...noted]));
+      : await send(label, [...pre, L.request(me, k, s, reduce, others, a.acct), ...noted])) as string | undefined;
+    // (An old price takes no quote; the queue brings a new one itself. A quote that runs out
+    // before the trade arrives goes to the queue too: it fills at the next price.)
+    if (pricesCurrent(snap, [k.market, ...others])) {
+      const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${a.acct.trader.toBase58()}&size=${s}&life=${byKey ? 10 : 40}`)
+        .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
+      if (q?.signature) return done(await send(`${label} at $${fmt(Number(q.price) / E6, 2)} (instant)`, [...pre, ...L.takeQuote(byKey ? snap.key!.publicKey : me, me, DEX, q, others, a.acct.sub ? [] : record, a.acct), ...noted], { key: byKey ? snap.key : undefined, expired: queue }));
+    }
+    return queue();
   };
   const slotsFree = (n = 1) => [...Array(ORDER_SLOTS).keys()].filter(i => !snap.orders.some(o => o.acct.sub === a.acct.sub && o.index === i)).slice(0, n);
   const place = (label: string, list: { kind: number; size: bigint; trigger: bigint; o?: Parameters<typeof L.placeOrder>[6] }[]) => {
@@ -781,12 +783,16 @@ function LeanSizeCalc({ me, k, sym, snap, record, send, busy, afterFill }: { me?
     const trigger = BigInt(Math.round(Sl * E6));
     const others = (pf?.legs ?? []).map(l => l.market).filter(x => !x.equals(k.market));
     const label = `${long ? "Long" : "Short"} ${fmt(size, 4)} ${sym}${withStop ? ` with stop at ${fmt(Sl, dp)}` : ""}`;
-    const q = !pricesCurrent(snap, [k.market, ...others]) ? undefined : await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${main.acct.trader.toBase58()}&size=${s}&life=20`)
+    const q = !pricesCurrent(snap, [k.market, ...others]) ? undefined : await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${main.acct.trader.toBase58()}&size=${s}&life=40`)
       .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
     const stopIx = withStop && slot !== undefined ? [L.placeOrder(me, k, slot, L.ORDER_STOP, 0n, trigger)] : [];
-    if (q?.signature) return send(`${label} (instant)`, [...L.takeQuote(me, me, DEX, q, others, record), ...stopIx]);
-    const sig = await send(label, [L.request(me, k, s, false, others)]);
-    if (sig && withStop) afterFill(trigger);
+    const queue = async () => {
+      const sig = await send(label, [L.request(me, k, s, false, others)]);
+      if (sig && withStop) afterFill(trigger);
+      return sig;
+    };
+    if (q?.signature) return send(`${label} (instant)`, [...L.takeQuote(me, me, DEX, q, others, record), ...stopIx], { expired: queue });
+    return queue();
   };
   return (
     <div className="calc">

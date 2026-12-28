@@ -29,7 +29,7 @@ export type Toast = { ok: boolean; text: string; sig?: string; pending?: boolean
  *  the key pays the fee and is the only signer, so the wallet shows nothing.
  *  `opts.preview`: read once the transaction is sent; a text (the quoted fill) is shown at once,
  *  before the chain confirms it. */
-export type Send = (label: string, ixs: TransactionInstruction[] | ((conn: Connection) => Promise<TransactionInstruction[]>), opts?: { key?: import("./tradingKey").TradingKey; preview?: () => string | undefined }) => Promise<string | undefined>;
+export type Send = (label: string, ixs: TransactionInstruction[] | ((conn: Connection) => Promise<TransactionInstruction[]>), opts?: { key?: import("./tradingKey").TradingKey; preview?: () => string | undefined; expired?: () => Promise<string | undefined> }) => Promise<string | undefined>;
 
 export function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (

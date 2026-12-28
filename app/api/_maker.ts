@@ -81,11 +81,17 @@ function makerPositions(d: Uint8Array): Map<number, bigint> {
 
 let nextId = Math.floor(Math.random() * 256);
 const prices = new Map<string, { price: number; at: number }>();
+/** The longest a quote waits for the price service: under one X1 slot (~0.34 s). */
+const PRICE_WAIT_MS = 300;
+/** Until when the price service is not asked again after it failed to answer (a warm process). */
+let priceDownUntil = 0;
 async function priceOf(symbol: string): Promise<number> {
   const sym = JACK_SYMBOL[symbol] ?? symbol;
   const cached = prices.get(sym);
   if (cached && Date.now() - cached.at < 300) return cached.price;
-  const r = await fetch(`${PRICE_URL()}/v1/prices?symbols=${sym.toLowerCase()}`, { signal: AbortSignal.timeout(1_500) });
+  if (Date.now() < priceDownUntil) throw new Error("the price service does not answer");
+  const r = await fetch(`${PRICE_URL()}/v1/prices?symbols=${sym.toLowerCase()}`, { signal: AbortSignal.timeout(PRICE_WAIT_MS) })
+    .catch(e => { priceDownUntil = Date.now() + 15_000; throw e; });
   const j: any = await r.json();
   const p = (j.prices ?? j.data ?? []).find((x: any) => String(x.symbol).toUpperCase() === sym);
   if (!p || p.status !== "ok" || !(p.price > 0)) throw new Error(`no price for ${symbol}`);
@@ -169,13 +175,18 @@ export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { sy
   // The reporters' own latest posts (one submission account per seat, ["submission", feed, seat]).
   const feedBuf = Buffer.from(entry.feed, "hex");
   const subs = [0, 1, 2, 3, 4].map(i => PublicKey.findProgramAddressSync([Buffer.from("submission"), feedBuf, Buffer.from([i])], new PublicKey(ROUTER))[0]);
+  // Asked while the chain is read, and not waited for long: the quote's life runs from `slot`, and
+  // the reporters' posts are there when the service is down (2026-12-28: a dead service used up
+  // 1.5 s of a 2 s quote, and takes failed with QuoteExpired).
+  const asked = priceOf(entry.symbol);
+  asked.catch(() => {});
   const [[ma, pa, ...sa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, ...subs], "processed"), conn.getSlot("processed")]);
   if (!ma || !pa) throw new Error("no maker on this lean market");
   const md = new Uint8Array(ma.data), pd = new Uint8Array(pa.data);
   const asset = Number(u64(md, 8)), mark = Number(u64(md, 280)) / 1e6;
   // The exchanges' price; when that service fails, the median of the reporters' posts (price at
   // 40, posted slot at 72) from the last 10 slots, when at least two reporters posted.
-  const ref = await priceOf(entry.symbol).catch(e => {
+  const ref = await asked.catch(e => {
     const fresh = sa.map(a => (a ? new Uint8Array(a.data) : undefined))
       .filter((d): d is Uint8Array => !!d && d.length >= 88 && slot - Number(u64(d, 72)) <= 10)
       .map(d => Number(u64(d, 40)) / 1e6).filter(x => x > 0).sort((a, b) => a - b);
