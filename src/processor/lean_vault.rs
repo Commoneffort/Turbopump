@@ -914,7 +914,7 @@ pub fn lean_top_up(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResu
 /// The liquidation portfolio is empty again at the end. Where the vault does not hold the other side
 /// (the trader traded with a maker) it takes the position on, up to its whole position limit, as any
 /// close may use. A trader whose loss exceeds its money is not for this: anyone closes it with
-/// the engine's op 12. Anyone may call this.
+/// the engine's op 12. Anyone may call this, at a price at most `PRICE_MAX_AGE_SLOTS` old.
 ///
 /// Accounts: 0 liquidator's collateral token account [w], 1 vault [w], 2 dex,
 /// 3 lean market [w], 4 the trader's portfolio [w], 5 LP portfolio [w], 6 LP owner,
@@ -953,6 +953,12 @@ pub fn lean_liquidate(program_id: &Pubkey, accounts: &[AccountInfo], qty: u64) -
     check_vault_token_account(buffer, &v.buffer, &v.collateral_mint, &vault_key)?;
     if victim.key == lp.key || victim.key == liq.key {
         return Err(VaultError::BadAccount.into());
+    }
+    // The vault's position grows here, so not at an old price (the engine takes one up to
+    // `max_staleness` old): whoever saw the price move on could hand the vault a losing position.
+    // Anyone refreshes it first (`LeanHeartbeat`, in the same transaction if need be).
+    if !lean::market_view(&market.try_borrow_data()?)?.fresh_at(Clock::get()?.slot, PRICE_MAX_AGE_SLOTS) {
+        return Err(VaultError::BadOracle.into());
     }
     let c = Liquidation { vault_ai, dex, market, victim, lp, lp_owner, liq, liq_owner, buffer, mint, dex_vault, engine, token, bumps: (x.lp_owner_bump, x.liq_owner_bump) };
 

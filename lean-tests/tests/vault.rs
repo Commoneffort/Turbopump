@@ -250,8 +250,15 @@ fn anyone_liquidates_a_trader_into_the_vault() {
     v.e.refresh(&tp).expect("refresh");
     let lp_cap = v.e.portfolio(&v.lp).capital;
     let buf = v.e.token_balance(&v.buffer);
+    // Audit 2026-12-28: at an old price nobody hands the vault a position (whoever saw the price move
+    // on would); anyone refreshes the price first, in the same transaction if need be.
+    let late = v.e.market(&v.market).last_oracle_slot + 901;
+    v.e.set_slot(late);
     let ix = liq(&v);
-    let cu = v.e.send(&[ix], &[]).expect("LeanLiquidate");
+    assert!(v.e.send(&[ix], &[]).is_err(), "a price over 900 slots old: refused");
+    v.report(94 * S);
+    let ix = liq(&v);
+    let cu = v.e.send(&[v.heartbeat_ix(), ix], &[]).expect("LeanLiquidate");
     assert_eq!(v.e.token_balance(&v.buffer), buf, "the lent margin came back");
     assert_eq!(v.e.portfolio(&v.liq).capital, 0, "liquidation portfolio empty again");
     assert!(v.e.portfolio(&v.liq).legs.is_empty(), "and flat");
