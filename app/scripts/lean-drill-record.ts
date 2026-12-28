@@ -34,6 +34,12 @@ const log = (...a: unknown[]) => console.log(`${((Date.now() - t0) / 1000).toFix
 const usd = (n: bigint) => (Number(n) / 1e6).toFixed(6);
 let minSlot = 0;
 
+/** The account's other markets (one it is flat in still counts while a gain waits there). */
+const otherMarkets = async (wallet: PublicKey, market: PublicKey) => {
+  const a = await conn.getAccountInfo(L.traderPortfolio(dex, wallet), "confirmed");
+  return a ? L.legMarkets(L.decodePortfolio(a.data)).filter(m => !m.equals(market)) : [];
+};
+
 async function send(label: string, ixs: TransactionInstruction[]) {
   const { sig, slot } = await sendRetry(conn, label, ixs, [trader]);
   minSlot = Math.max(minSlot, slot);
@@ -55,7 +61,7 @@ const stats = async () => L.decodeStats((await read([rec[0]]))[0]!.data);
 async function trade(size: bigint, reduceOnly: boolean) {
   if (size === 0n) throw new Error("nothing to trade (size 0)");
   const before = (await state()).size;
-  await send(`request ${Number(size) / 1e6} BTC`, [L.request(me, k, size, reduceOnly, [])]);
+  await send(`request ${Number(size) / 1e6} BTC`, [L.request(me, k, size, reduceOnly, await otherMarkets(me, k.market))]);
   const req = L.requestAddress(k.vault, me, false), start = Date.now();
   while ((await read([req]))[0]) {
     if (Date.now() - start > 120_000) throw new Error("not filled after 120 s");

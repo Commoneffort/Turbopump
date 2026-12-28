@@ -36,6 +36,12 @@ const t0 = Date.now();
 const log = (...a: unknown[]) => console.log(`${((Date.now() - t0) / 1000).toFixed(1).padStart(6)} s`, ...a);
 const usd = (n: bigint) => (Number(n) / 1e6).toFixed(2);
 
+/** The account's other markets (one it is flat in still counts while a gain waits there). */
+const otherMarkets = async (wallet: PublicKey, market: PublicKey) => {
+  const a = await conn.getAccountInfo(L.traderPortfolio(dex, wallet), "confirmed");
+  return a ? L.legMarkets(L.decodePortfolio(a.data)).filter(m => !m.equals(market)) : [];
+};
+
 async function send(label: string, ixs: TransactionInstruction[], signers: Keypair[]) {
   const { sig, slot } = await sendRetry(conn, label, ixs, signers);
   minSlot = Math.max(minSlot, slot); // later reads see at least this slot
@@ -96,13 +102,13 @@ async function main() {
   let p = await position();
   log(`account: collateral ${usd(p.capital)}, position ${p.size}`);
 
-  await send(`request buy ${Number(SIZE) / 1e6} ${SYMBOL}`, [L.request(trader.publicKey, k, SIZE, false, [])], [trader]);
+  await send(`request buy ${Number(SIZE) / 1e6} ${SYMBOL}`, [L.request(trader.publicKey, k, SIZE, false, await otherMarkets(trader.publicKey, k.market))], [trader]);
   await waitGone("buy");
   p = await position();
   log(`after buy: position ${Number(p.size) / 1e6} ${SYMBOL} at mark ${usd(p.mark)}, collateral ${usd(p.capital)}`);
   if (p.size === 0n) throw new Error("the buy filled at size 0 (the vault's limits cut it)");
 
-  await send(`request reduce-only sell ${Number(p.size) / 1e6} ${SYMBOL}`, [L.request(trader.publicKey, k, -p.size, true, [])], [trader]);
+  await send(`request reduce-only sell ${Number(p.size) / 1e6} ${SYMBOL}`, [L.request(trader.publicKey, k, -p.size, true, await otherMarkets(trader.publicKey, k.market))], [trader]);
   await waitGone("close");
   p = await position();
   log(`after close: position ${p.size}, collateral ${usd(p.capital)}`);
