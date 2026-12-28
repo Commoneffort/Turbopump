@@ -56,16 +56,47 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 
 // seated key's price with each median it takes (scripts/lean-post.ts). Unset (X1): unchanged.
 const { median, signersFor } = medianMaker(conn, payer, log);
 
+/** Waits for a sent signature by polling its status, rebroadcasting the raw transaction every few
+ *  tries. Returns the confirmed slot; throws `custom program error: 0x..` if it landed and failed,
+ *  or if its blockhash expired without landing. Does not rely on websocket signature notifications,
+ *  which this relay does not deliver. */
+async function confirmBySig(sig: string, raw: Uint8Array | Buffer, lastValidBlockHeight: number): Promise<number> {
+  for (let i = 0; i < 90; i++) {
+    const st = (await conn.getSignatureStatus(sig, { searchTransactionHistory: false }).catch(() => null))?.value;
+    if (st) {
+      if (st.err) {
+        const cu = (st.err as any)?.InstructionError?.[1]?.Custom;
+        throw new Error(cu != null ? `custom program error: 0x${cu.toString(16)}` : JSON.stringify(st.err));
+      }
+      if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") return st.slot;
+    }
+    if (i % 8 === 7) await conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 2 }).catch(() => {});
+    if (i % 4 === 3) {
+      const h = await conn.getBlockHeight("confirmed").catch(() => 0);
+      if (h > lastValidBlockHeight) throw new Error("block height exceeded (dropped)");
+    }
+    await new Promise(r => setTimeout(r, 400));
+  }
+  throw new Error("not confirmed after polling");
+}
+
 async function send(label: string, ixs: TransactionInstruction[], cu = 400_000): Promise<string | null> {
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: cu }), ...ixs);
   tx.feePayer = payer.publicKey;
   try {
-    tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+    tx.recentBlockhash = blockhash;
     // Our reporter key signs when its post is in the transaction.
     tx.sign(payer, ...signersFor(ixs));
-    const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 2 });
-    const res = await conn.confirmTransaction(sig, "confirmed");
-    minSlot = Math.max(minSlot, res.context.slot);
+    const raw = tx.serialize();
+    const sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 3 });
+    // Confirm by polling the signature's status, not conn.confirmTransaction(sig): this relay
+    // accepts a websocket handshake but does not deliver signature notifications, so the
+    // subscription would block the full 30 s timeout even though the transaction lands in a few
+    // slots. We poll getSignatureStatus (ws-independent), rebroadcasting now and then, until the
+    // signature is confirmed or its blockhash's last valid height passes (truly dropped).
+    const slot = await confirmBySig(sig, raw, lastValidBlockHeight);
+    minSlot = Math.max(minSlot, slot);
     log(label, "ok", sig.slice(0, 12));
     return sig;
   } catch (e: any) {
