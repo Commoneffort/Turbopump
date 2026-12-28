@@ -178,8 +178,9 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
     }
   }
 
-  // 3. Heartbeat, top-up, harvest.
-  if (m.status === L.STATUS_ACTIVE && (m.mark === 0n || slot > m.lastOracleSlot + m.maxStaleness / 2n)) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)]);
+  // 3. Heartbeat (instant quotes and withdrawals need a price at most L.PRICE_MAX_AGE slots old),
+  //    top-up, harvest.
+  if (m.status === L.STATUS_ACTIVE && (m.mark === 0n || slot > m.lastOracleSlot + KEEP_FRESH_SLOTS)) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)]);
   if (lpSize !== 0n && lpLeg) {
     const eq = lp.capital + lp.totalLockedMm + L.legPnl(lpLeg, m);
     if (eq * 10_000n < v.lastNav * TOPUP_BELOW_BPS) await send("top-up", [L.topUp(k, mint)]);
@@ -202,6 +203,8 @@ async function sendIfOk(label: string, ixs: TransactionInstruction[]) {
  *  when its condition holds (stop, take-profit, trail, limit, grid, TWAP slice), or removed when
  *  it can do nothing more. The router checks the condition; the keeper is paid from the order's
  *  budget when it has one. */
+/** An idle market's price is refreshed at this age (slots), well inside L.PRICE_MAX_AGE. */
+const KEEP_FRESH_SLOTS = BigInt(process.env.KEEP_FRESH_SLOTS ?? 600);
 let lastOrders = 0;
 const ORDER_SCAN_MS = Number(process.env.ORDER_SCAN_MS ?? 2_000);
 async function scanOrders() {

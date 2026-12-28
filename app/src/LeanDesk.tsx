@@ -78,6 +78,8 @@ type Snap = {
   slot: number;
 };
 const mainOf = (s: Snap) => s.accts[0];
+/** Every one of these markets has a price new enough for an instant trade (router lean_core.rs). */
+const pricesCurrent = (s: Snap, at: PublicKey[]) => at.every(x => { const m = s.markets.get(x.toBase58()); return !!m && L.priceCurrent(m, BigInt(s.slot)); });
 
 async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Promise<Snap> {
   const all = CFG.vaults.map(v => new PublicKey(v.market));
@@ -469,7 +471,8 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
     const pre = prep();
     const byKey = !!snap.key && !pre.length && !noted.length;
     const done = (sig: unknown) => { if (sig) setNote(""); return sig; };
-    {
+    // (An old price takes no quote; the queue brings a new one itself.)
+    if (pricesCurrent(snap, [k.market, ...others])) {
       const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${a.acct.trader.toBase58()}&size=${s}&life=${byKey ? 6 : 20}`)
         .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
       if (q?.signature) return done(await send(`${label} at $${fmt(Number(q.price) / E6, 2)} (instant)`, [...pre, ...L.takeQuote(byKey ? snap.key!.publicKey : me, me, DEX, q, others, a.acct.sub ? [] : record, a.acct), ...noted], byKey ? { key: snap.key } : undefined));
@@ -778,7 +781,7 @@ function LeanSizeCalc({ me, k, sym, snap, record, send, busy, afterFill }: { me?
     const trigger = BigInt(Math.round(Sl * E6));
     const others = (pf?.legs ?? []).map(l => l.market).filter(x => !x.equals(k.market));
     const label = `${long ? "Long" : "Short"} ${fmt(size, 4)} ${sym}${withStop ? ` with stop at ${fmt(Sl, dp)}` : ""}`;
-    const q = await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${main.acct.trader.toBase58()}&size=${s}&life=20`)
+    const q = !pricesCurrent(snap, [k.market, ...others]) ? undefined : await fetch(`/api/quote?network=${C.NETWORK}&lean=${k.market.toBase58()}&trader=${main.acct.trader.toBase58()}&size=${s}&life=20`)
       .then(r => (r.ok ? r.json() : undefined)).catch(() => undefined) as L.LeanQuote | undefined;
     const stopIx = withStop && slot !== undefined ? [L.placeOrder(me, k, slot, L.ORDER_STOP, 0n, trigger)] : [];
     if (q?.signature) return send(`${label} (instant)`, [...L.takeQuote(me, me, DEX, q, others, record), ...stopIx]);

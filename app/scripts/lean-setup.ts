@@ -33,7 +33,10 @@ async function send(label: string, ixs: TransactionInstruction[], signers: Keypa
   tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
   tx.sign(payer, ...signers);
   const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false });
-  await conn.confirmTransaction(sig, "confirmed");
+  // (A confirmed transaction can still have failed: on 2026-12-28 that left a market that was never
+  // made in the config.)
+  const { value } = await conn.confirmTransaction(sig, "confirmed");
+  if (value.err) throw new Error(`${label} failed on chain: ${JSON.stringify(value.err)}`);
   console.log(`${label}: ${sig}`);
   return sig;
 }

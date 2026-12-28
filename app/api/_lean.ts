@@ -5,19 +5,19 @@ import { ROUTER, VAULT_PROGRAM } from "./_config.js";
 import { b58, rpc, transactions } from "./_execution.js";
 
 export const LEAN_X1 = {
-  dex: "BXibm7edgP7oR9zoBnQpPhLHAFEXjfQtRgLJKcfMHDRs",
+  dex: "H75ppoS5s3K9JQcJXLLGrJijMnfoLFwvh3TB7myeTaeX",
   vaults: [
-    { symbol: "BTC", vault: "CxTqXg5ym1pNQQa6qtNDwenyap9pmKiudWaQRvJuw1VY", market: "7HmnanP7ZBirwALZ5QrQNJ43XCzjwEFwgGstHcK5cKZA", feed: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43" },
-    { symbol: "ETH", vault: "n3PPv7XZpCvi4nA7xw83CWnyadP1KsAYSfjjv4Pe4ft", market: "H45GuDaMHfbTPH7omTn48eNQr2JHpVuSGNcst4r3asg1", feed: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace" },
-    { symbol: "SOL", vault: "4iLWV8EmcLwxHFqUQkjhbZe9SLhcvoefT8FNWsnRC6kA", market: "Fdg55iVWHkdnPyHGmQmy4eVCAGhCsPXCVekQiQdxyFZK", feed: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d" },
+    { symbol: "BTC", vault: "FyTG5zQdRQVWqDFL3cSaQ5yo7m9kAHcLWT9q7hqqbzXG", market: "HNsysr84qCSg3BTdP8PBBL1TKzBHoeook7tY1Jrj9VkW", feed: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43" },
+    { symbol: "ETH", vault: "3MXRW5spUY1vcWCjL7qYTbNtXQVSLeoXZKoWEYzyJaU8", market: "6FcieUvB9NKrja1pwUgMY6SJqDKvLgNB1MCCwBFVC2dJ", feed: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace" },
+    { symbol: "SOL", vault: "G4pVfHqPomQMH7CvjqVW5zAZrQa4jXhA4Y8TPkPdMtEf", market: "8rrfPpGCTj7eETeEGTk3S9kMkuacTAuF7bMkZw9XyK9n", feed: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d" },
   ],
 };
 export const LEAN_DEVNET = {
-  dex: "pbyScwv9pqix2QdLX61v4Zo85onMMxgrw151Mfc5hM9",
+  dex: "2dWE4NRSYZXWFrp5LgWr9KpGMhLoVnGiuKvnzbLZKLjc",
   vaults: [
-    { symbol: "BTC", vault: "9xjUJvn4uTZxZ55Zj7dj3TEU8weabSroPiwnmnEbLBCF", market: "BkQxg95EeGVtwXk7eBWSJizYinGSWHa18v3DRoBBvr5i", feed: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43" },
-    { symbol: "ETH", vault: "3hDGFp5UCAy9a44fv7FFkiG2MtUjEfX7f3trVoa4wKZz", market: "Cj2WofUjdbT9PhWBYDsf9TjziRooNs2gVtoxr8PQ27wh", feed: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace" },
-    { symbol: "SOL", vault: "FzwZLDTuBmXq5nHc3RpU9PKr8YP9aG91F36t5MVPYbWK", market: "CEeLuK6i1ULqQojmmxRc6vKk5jaAvxyGJdRtTAN8tuux", feed: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d" },
+    { symbol: "BTC", vault: "H6CGeqJVcHcs24E5JPjnuCeF15HVUBbo8SqBwN8S9fJ1", market: "E958Bvfgpkgy8MV5TJFBPCALxD1aSh778JTeF9jNCxM2", feed: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43" },
+    { symbol: "ETH", vault: "BVhBYrNZnece38cDv3Ps9NaTv57CqZtQgdZEbVMTBtyx", market: "FZqtPYeQG6pMTeXXrZVr9arkZWybyH3MuGH1Mt3dmemG", feed: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace" },
+    { symbol: "SOL", vault: "C1ZmHjjwf5nRmYSXksXLSRmfQ7X4cSkrUadasC56qSR4", market: "Dz78uZpown4hVAXgqQwJo9Msw3ckDUYo5QkL2vkAUZAN", feed: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d" },
   ],
 };
 export type LeanMarkets = typeof LEAN_X1;
