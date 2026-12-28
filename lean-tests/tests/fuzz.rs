@@ -334,6 +334,17 @@ impl World {
         if self.r.chance(12) {
             self.tamper(&mut ix);
             name = "tampered";
+            // A changed account can name another victim: whoever the call names may pay the fee of
+            // a takeover (its size at the liquidation fee, never more than it has), nobody else.
+            if ix.data.first() == Some(&15) {
+                cost = self.users.iter().position(|u| u.0 == ix.accounts[1].pubkey).map(|u| {
+                    let fee = self.e.portfolio(&self.users[u].0).legs.iter().map(|(_, l)| {
+                        let mv = self.e.market(&l.market);
+                        lean::leg_size(l, &mv).unsigned_abs() * mv.mark as u128 * mv.liq_fee_bps as u128 / 10_000 / lean::POS_SCALE as u128 + 2
+                    }).max().unwrap_or(0);
+                    (u, fee as i128)
+                });
+            }
         }
         // (What was taken out without a signature cannot be sent: only the ones still asked sign.)
         let needed: Vec<Address> = ix.accounts.iter().filter(|a| a.is_signer).map(|a| a.pubkey).collect();
@@ -469,4 +480,16 @@ fn random_calls_keep_the_money_right_and_everybody_gets_out() {
         println!("  {k:<14} {a:>9} sent, {b:>9} went through");
     }
     assert_eq!(broke, 0, "a rule was broken: see above");
+}
+
+/// One world again, by the seed a failed run printed: FUZZ_WORLD=... (FUZZ_STEPS as in that run).
+#[test]
+fn one_world_again() {
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+    let Some(seed) = env("FUZZ_WORLD") else { return };
+    let mut w = World::new(seed);
+    for _ in 0..env("FUZZ_STEPS").unwrap_or(400) {
+        w.act();
+    }
+    w.everybody_out();
 }
