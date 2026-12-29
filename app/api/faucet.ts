@@ -11,6 +11,9 @@ const MAX_HELD_USDC = 5_000;
 // The coin drip (0.3 on devnet, 2 XNT on X1) covers opening a trading account (~0.07), and on X1
 // one-click trading's key with its fees (OneClick.tsx).
 
+let drips: { to: string; at: number }[] = [];
+const PER_MINUTE = 30;
+
 export default async function handler(req: any, res: any) {
   if (req.method !== "POST") return res.status(405).json({ error: "POST only" });
   let to: PublicKey;
@@ -28,9 +31,19 @@ export default async function handler(req: any, res: any) {
   const mint = new PublicKey(net.mint);
   const ata = getAssociatedTokenAddressSync(mint, to);
 
-  const held = await conn.getTokenAccountBalance(ata).then(b => Number(b.value.amount) / USDC).catch(() => 0);
+  // One drip at a time for each wallet, and so many a minute from an instance.
+  const now = Date.now();
+  drips = drips.filter(d => now - d.at < 60_000);
+  if (drips.length >= PER_MINUTE || drips.some(d => d.to === to.toBase58())) return res.status(429).json({ error: "the faucet is busy, or you just used it: try again in a minute" });
+  drips.push({ to: to.toBase58(), at: now });
+  // (What a wallet holds has to be known: an RPC that does not answer is not an empty wallet.)
+  let held: number, sol: number;
+  try {
+    const [token, wallet] = await conn.getMultipleAccountsInfo([ata, to], "confirmed");
+    held = token && token.data.length >= 72 ? Number(token.data.readBigUInt64LE(64)) / USDC : 0;
+    sol = (wallet?.lamports ?? 0) / LAMPORTS_PER_SOL;
+  } catch { return res.status(502).json({ error: "the RPC did not answer: try again" }); }
   if (held >= MAX_HELD_USDC) return res.status(429).json({ error: `you already hold ${held} test USDC` });
-  const sol = (await conn.getBalance(to)) / LAMPORTS_PER_SOL;
 
   const tx = new Transaction().add(
     createAssociatedTokenAccountIdempotentInstruction(faucet.publicKey, ata, to, mint),

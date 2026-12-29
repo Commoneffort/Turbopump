@@ -21,7 +21,7 @@ export async function readLeanSummary(conn: Connection, me: PublicKey): Promise<
   const keys = [L.traderPortfolio(LEAN_DEX, me), L.statsAddress(LEAN_DEX, me),
     ...vs.map(v => new PublicKey(v.market)),
     ...vs.flatMap(v => { const k = L.leanVaultKeys(LEAN_DEX!, v.feed, new PublicKey(v.market)); return [k.vault, k.shareMint, getAssociatedTokenAddressSync(k.shareMint, me)]; })];
-  const a = await conn.getMultipleAccountsInfo(keys, "confirmed");
+  const a = (await conn.getMultipleAccountsInfo(keys, "confirmed")).map(L.made);
   const shares = vs.flatMap((v, i) => {
     const [va, mint, mine] = a.slice(2 + vs.length + 3 * i, 5 + vs.length + 3 * i);
     const held = mine && mine.data.length >= 72 ? Buffer.from(mine.data).readBigUInt64LE(64) : 0n;
@@ -30,12 +30,12 @@ export async function readLeanSummary(conn: Connection, me: PublicKey): Promise<
     const nav = C.decodeVault(new PublicKey(v.vault), va.data).lastNav;
     return supply > 0n ? [{ symbol: v.symbol, value: Number(held * nav / supply) / 1e6 }] : [];
   });
-    const markets = new Map<string, L.LeanMarket>();
+  const markets = new Map<string, L.LeanMarket>();
   const symbolOf = new Map<string, string>();
   vs.forEach((v, i) => { const x = a[2 + i]; if (x) { markets.set(v.market, L.decodeMarket(x.data)); symbolOf.set(v.market, v.symbol); } });
   // Isolated accounts: one per market (sub = the market's engine id), each its own portfolio.
   const subs = [...markets.values()].map(m => Number(m.marketId)).filter(x => x > 0 && x < 256);
-  const isoInfo = subs.length ? await conn.getMultipleAccountsInfo(subs.map(sub => L.isoAcct(LEAN_DEX!, me, sub).portfolio), "confirmed") : [];
+  const isoInfo = subs.length ? (await conn.getMultipleAccountsInfo(subs.map(sub => L.isoAcct(LEAN_DEX!, me, sub).portfolio), "confirmed")).map(L.made) : [];
   const legsOf = (p: ReturnType<typeof L.decodePortfolio>, iso: boolean): Pos[] => p.legs.flatMap(l => {
     const m = markets.get(l.market.toBase58());
     if (!m) return [];

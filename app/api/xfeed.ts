@@ -2,6 +2,8 @@
 // Read from X's public embed timelines (the data behind "embed this profile"; no key, no
 // account). Searching all of X for a cashtag needs X's paid API, so the page filters these posts
 // for $BTC, $SOL, $ETH… instead. Kept by the CDN for ten minutes and shared by everyone.
+import { oddParam, shared } from "./_shared.js";
+
 export const config = { maxDuration: 30 };
 
 /** Accounts read when the page names none: news and the main accounts of the markets we list. */
@@ -124,10 +126,20 @@ async function searchX(token: string): Promise<XPost[]> {
 }
 
 export default async function handler(req: any, res: any) {
+  if (oddParam(req, ["network"])) return res.status(400).json({ error: "unknown parameter" });
+  const minutes = Math.min(240, Math.max(5, Number(process.env.X_REFRESH_MINUTES) || 60));
+  // (The X API key has a monthly allowance: one search per `minutes` an instance, whoever asks.)
+  if (!last || Date.now() - last.ms > (last.j.posts.length ? minutes * 60_000 : 60_000)) last = { ms: Date.now(), j: await shared("xfeed", 1_000, gather) };
+  const j = last.j;
+  res.setHeader("Cache-Control", j.posts.length ? `public, s-maxage=${minutes * 60}, stale-while-revalidate=7200` : "public, s-maxage=120");
+  return res.status(200).json(j);
+}
+
+let last: { ms: number; j: Awaited<ReturnType<typeof gather>> } | undefined;
+async function gather() {
   // Two sources, merged: a search of all of X when an API key is set (X_BEARER_TOKEN, or X_API_KEY
   // and X_API_SECRET), and the accounts our collector reads (XFEED_URL, scripts/xfeed-collector.ts;
   // X refuses Vercel's shared addresses for the free embed timelines). The CDN keeps the answer.
-  const minutes = Math.min(240, Math.max(5, Number(process.env.X_REFRESH_MINUTES) || 60));
   const posts: XPost[] = [];
   const errors: string[] = [];
   let sources = 0;
@@ -156,6 +168,5 @@ export default async function handler(req: any, res: any) {
   const per = new Map<string, number>();
   const out = posts.filter(p => saysSomething(p.text)).filter(p => (seen.has(p.id) ? false : (seen.add(p.id), true))).sort((a, b) => b.time - a.time)
     .filter(p => { const n = (per.get(p.handle.toLowerCase()) ?? 0) + 1; per.set(p.handle.toLowerCase(), n); return n <= 8; }).slice(0, 400);
-  res.setHeader("Cache-Control", out.length ? `public, s-maxage=${minutes * 60}, stale-while-revalidate=7200` : "public, s-maxage=120");
-  return res.status(200).json({ at: Math.floor(Date.now() / 1000), posts: out, off: sources === 0, errors: out.length ? undefined : errors });
+  return { at: Math.floor(Date.now() / 1000), posts: out, off: sources === 0, errors: out.length ? undefined : errors };
 }

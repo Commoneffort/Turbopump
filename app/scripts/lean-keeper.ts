@@ -33,14 +33,18 @@ const NETWORK = process.env.NETWORK ?? "x1-testnet";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG = process.env.LEAN_CONFIG ?? `${HERE}/../../deploy/${NETWORK}.lean.json`;
 const cfg = JSON.parse(fs.readFileSync(CONFIG, "utf8"));
-const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed", disableRetryOnRateLimit: true });
+/** A call that hangs is given up: nothing here may wait on the RPC for minutes. */
+const within = (ms: number) => ((u: any, o: any) => fetch(u, { ...o, signal: AbortSignal.timeout(ms) })) as any;
+const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed", disableRetryOnRateLimit: true, fetch: within(10_000) });
+/** For the fast lane and the price follower. */
+const quick = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed", disableRetryOnRateLimit: true, fetch: within(2_000) });
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
   process.env.KEYPAIR ?? `${process.env.HOME}/.config/solana/percolator-x1/deployer.json`, "utf8"))));
 const POLL_MS = Number(process.env.POLL_MS ?? 300);
-const LIQ_SCAN_MS = Number(process.env.LIQ_SCAN_MS ?? 10_000);
+const LIQ_SCAN_MS = Number(process.env.LIQ_SCAN_MS ?? 1_500);
 const GRACE_SLOTS = 250n;
 const SLOT_SECS = 0.4;
-const ORDER_MARK_SECS = Number(process.env.ORDER_MARK_SECS ?? 15);
+const ORDER_MARK_SECS = Number(process.env.ORDER_MARK_SECS ?? (C.SLOT_TIME ? 30 : 15));
 const HELD_MARK_SECS = Number(process.env.HELD_MARK_SECS ?? 60);
 /** Vaults with standing orders or shields waiting (from the last scans): their mark is kept fresh. */
 const watched = new Set<string>();
@@ -80,7 +84,23 @@ async function confirmBySig(sig: string, raw: Uint8Array | Buffer, lastValidBloc
   throw new Error("not confirmed after polling");
 }
 
+/** The paying wallet is empty: nothing is sent (each try would only fail) until it holds coins again. */
+let broke = false;
+const LOW_LAMPORTS = 20_000_000;
+async function watchWallet() {
+  for (;;) {
+    try {
+      const have = await conn.getBalance(payer.publicKey);
+      if (have < LOW_LAMPORTS) log(`the paying wallet ${payer.publicKey.toBase58()} is empty (${have / 1e9}): nothing is sent until it is filled`);
+      broke = have < LOW_LAMPORTS;
+    } catch { /* asked again */ }
+    await new Promise(r => setTimeout(r, 60_000));
+  }
+}
+/** Mark refreshes and heartbeats use 50k to 75k (X1 charges for what is asked); a devnet one also posts a price. */
+const MARK_CU = C.SLOT_TIME ? 110_000 : 200_000;
 async function send(label: string, ixs: TransactionInstruction[], cu = 400_000): Promise<string | null> {
+  if (broke) return null;
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: cu }), ...ixs);
   tx.feePayer = payer.publicKey;
   try {
@@ -112,7 +132,7 @@ async function send(label: string, ixs: TransactionInstruction[], cu = 400_000):
 let minSlot = 0;
 async function read(keys: PublicKey[]) {
   for (let i = 0; ; i++) {
-    try { return await conn.getMultipleAccountsInfo(keys, { commitment: "confirmed", minContextSlot: minSlot }); }
+    try { return (await conn.getMultipleAccountsInfo(keys, { commitment: "confirmed", minContextSlot: minSlot })).map(L.made); }
     catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await new Promise(r => setTimeout(r, 200)); }
   }
 }
@@ -131,7 +151,7 @@ async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMark
   const want = [...new Set(pfls.flatMap(p => p.legs.map(l => l.market.toBase58())))].filter(k => !known.has(k));
   for (let i = 0; i < want.length; i += 100) {
     const infos = await conn.getMultipleAccountsInfo(want.slice(i, i + 100).map(k => new PublicKey(k)));
-    infos.forEach((a, j) => a && known.set(want[i + j], L.decodeMarket(a.data)));
+    infos.forEach((a, j) => { if (L.made(a)) known.set(want[i + j], L.decodeMarket(a!.data)); });
   }
   return known;
 }
@@ -185,6 +205,9 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
         // A standing order's request names its order (kind 2), as the fill does.
         const order = r.kind === 2 && acct ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
         await send(`expire ${r.id}${order ? ` (order ${r.orderIndex})` : ""}`, [L.expire(payer.publicKey, e.request, trader, r.wallet, k.book, order)]);
+      } else if (r.kind === 1 && (slot < v.epochStart + v.epochLen || (v.pendingDeposit === 0n && v.pendingWithdraw === 0n))) {
+        // Its epoch has rolled already: it would hold every trade behind it up for nothing.
+        await send(`expire settlement ${r.id}`, [L.expire(payer.publicKey, e.request, k.book, r.wallet, k.book, undefined, k.vault)]);
       }
     }
   }
@@ -196,7 +219,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   if (!book.entries.length) {
     const age = C.SLOT_TIME ? Number(slot - BigInt(book.markPublish)) * SLOT_SECS : Date.now() / 1000 - Number(book.markPublish);
     const due = watched.has(k.vault.toBase58()) ? ORDER_MARK_SECS : m.oiLong + m.oiShort > 0n ? HELD_MARK_SECS : Infinity;
-    if (age > due) await send(`refresh mark ${k.feedHex.slice(0, 6)} (${Math.round(age)} s old)`, [...(await median(k.feedHex)), L.advance(k)]);
+    if (age > due) await send(`refresh mark ${k.feedHex.slice(0, 6)} (${Math.round(age)} s old)`, [...(await median(k.feedHex)), L.advance(k)], MARK_CU);
   }
 
   // 2. The epoch.
@@ -212,7 +235,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
 
   // 3. Heartbeat (instant quotes and withdrawals need a price at most L.PRICE_MAX_AGE slots old),
   //    top-up, harvest.
-  if (m.status === L.STATUS_ACTIVE && (m.mark === 0n || slot > m.lastOracleSlot + KEEP_FRESH_SLOTS)) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)]);
+  if (m.status === L.STATUS_ACTIVE && (m.mark === 0n || slot > m.lastOracleSlot + KEEP_FRESH_SLOTS)) await send(`heartbeat ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.heartbeat(k)], MARK_CU);
   if (lpSize !== 0n && lpLeg) {
     const eq = lp.capital + lp.totalLockedMm + L.legPnl(lpLeg, m);
     if (eq * 10_000n < v.lastNav * TOPUP_BELOW_BPS) await send("top-up", [L.topUp(k, mint)]);
@@ -223,6 +246,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
 /** Sends only what simulates cleanly (an order whose condition does not hold fails its simulation
  *  and costs nothing; nothing is logged for it). */
 async function sendIfOk(label: string, ixs: TransactionInstruction[]) {
+  if (broke) return null;
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
   tx.feePayer = payer.publicKey;
   tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
@@ -243,68 +267,153 @@ let lastOrders = 0;
 const queuedAs = new Map<string, { size: bigint; at: number }>();
 const ORDER_RETRY_MS = 20_000;
 const ORDER_SCAN_MS = Number(process.env.ORDER_SCAN_MS ?? 2_000);
+/** Work that goes on beside a scan: one at a time for each `id`, at most `RUN_MAX` in all, never
+ *  waited for, so one slow or failing item holds nobody else up. */
+const RUN_MAX = 12;
+const running = new Set<string>();
+function beside(id: string, f: () => Promise<unknown>): boolean {
+  if (running.has(id) || running.size >= RUN_MAX) return false;
+  running.add(id);
+  f().catch(e => log(id, "error", String(e?.message ?? e).slice(0, 120))).finally(() => running.delete(id));
+  return true;
+}
+/** Whether an order's condition may hold at the book's mark (router `trigger_order`), judged here
+ *  before the RPC is asked to simulate it: simulations are few, and anyone can place orders. */
+function mayTrigger(o: ReturnType<typeof L.decodeOrder>, mark: bigint, now: number) {
+  if (o.expiry !== 0 && now > o.expiry) return true;
+  if (mark === 0n) return false;
+  const long = o.side > 0;
+  switch (o.kind) {
+    case L.ORDER_STOP: return long ? mark <= o.trigger : mark >= o.trigger;
+    case L.ORDER_TAKE: return long ? mark >= o.trigger : mark <= o.trigger;
+    case L.ORDER_TRAIL: return long
+      ? mark > o.peak || mark * 10_000n <= o.peak * (10_000n - o.trigger)
+      : mark < o.peak || mark * 10_000n >= o.peak * (10_000n + o.trigger);
+    case L.ORDER_LIMIT: case L.ORDER_GRID: return o.size > 0n ? mark <= o.trigger : mark >= o.trigger;
+    case L.ORDER_TWAP: return now >= o.nextTime;
+    default: return true;
+  }
+}
+/** Orders and copies that did not go through wait longer each time (up to a minute), so they cannot
+ *  keep others from being tried. Protective orders at most 4 s. */
+const waits = new Map<string, { until: number; step: number }>();
+const waiting = (id: string) => (waits.get(id)?.until ?? 0) > Date.now();
+function backOff(id: string, max: number) {
+  const step = Math.min(max, (waits.get(id)?.step ?? 1_000) * 2);
+  waits.set(id, { until: Date.now() + step, step });
+}
+const ORDER_TRIES = 8; // simulations started in one scan
+const REMOVE_CHECK_MS = 600_000; // a protective order whose position is gone is noticed this often
+const lookedAt = new Map<string, number>();
+const protective = (kind: number) => kind === L.ORDER_STOP || kind === L.ORDER_TAKE || kind === L.ORDER_TRAIL;
 async function scanOrders() {
   if (Date.now() - lastOrders < ORDER_SCAN_MS) return;
   lastOrders = Date.now();
-  for (const k of keys) {
+  const books = await read(keys.map(k => k.book));
+  const now = Date.now() / 1000;
+  const seen = new Set<string>();
+  const due: { id: string; a: { pubkey: PublicKey }; o: ReturnType<typeof L.decodeOrder>; k: L.LeanVaultKeys }[] = [];
+  await Promise.all(keys.map(async (k, i) => {
     const accts = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
       { memcmp: { offset: 0, bytes: bs58(L.ORDER_MAGIC) } }, { memcmp: { offset: 8, bytes: k.vault.toBase58() } }] });
     if (accts.length) watched.add(k.vault.toBase58()); else watched.delete(k.vault.toBase58());
+    const mark = books[i] ? L.decodeBook(books[i]!.data).markPrice : 0n;
     for (const a of accts) {
+      const id = a.pubkey.toBase58();
+      seen.add(id);
       const o = L.decodeOrder(a.account.data);
-      if (o.queuedId !== 0n) continue;
-      const acct = acctFor(o.wallet, k.vault, a.pubkey, "order", o.index);
-      if (!acct) continue;
-      const oid = a.pubkey.toBase58(), last = queuedAs.get(oid);
+      if (o.queuedId !== 0n || waiting(id)) continue;
+      const last = queuedAs.get(id);
       if ((o.kind === L.ORDER_LIMIT || o.kind === L.ORDER_GRID) && last?.size === o.size && Date.now() - last.at < ORDER_RETRY_MS) continue;
-      const [pa] = await read([acct.portfolio]);
-      const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
-      if (await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)}${acct.sub ? ` (isolated ${acct.sub})` : ""} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others, acct)])) queuedAs.set(oid, { size: o.size, at: Date.now() });
+      if (!lookedAt.has(id)) lookedAt.set(id, Date.now() - Math.random() * REMOVE_CHECK_MS);
+      if (!mayTrigger(o, mark, now) && !(protective(o.kind) && Date.now() - lookedAt.get(id)! > REMOVE_CHECK_MS)) continue;
+      due.push({ id, a, o, k });
     }
-  }
+  }));
+  for (const m of [queuedAs, waits, lookedAt]) for (const id of m.keys()) if (!seen.has(id) && !id.startsWith("copy ")) m.delete(id);
+  // Stops and take-profits first, then whichever waited longest.
+  due.sort((x, y) => Number(protective(y.o.kind)) - Number(protective(x.o.kind)) || lookedAt.get(x.id)! - lookedAt.get(y.id)!);
+  for (const { id, a, o, k } of due.slice(0, ORDER_TRIES)) beside(`order ${id.slice(0, 8)}`, async () => {
+    lookedAt.set(id, Date.now());
+    const acct = acctFor(o.wallet, k.vault, a.pubkey, "order", o.index);
+    if (!acct) return backOff(id, 60_000);
+    const [pa] = await read([acct.portfolio]);
+    const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
+    if (await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)}${acct.sub ? ` (isolated ${acct.sub})` : ""} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others, acct)])) { queuedAs.set(id, { size: o.size, at: Date.now() }); waits.delete(id); }
+    else backOff(id, protective(o.kind) ? 4_000 : 60_000);
+  });
 }
 
 /** Copies on the lean dex: each follower brought in line with its leader on every lean vault
- *  (sent only when the router finds the follower out of line: simulation first). */
+ *  (sent only when the router finds the follower out of line: simulation first). One is looked at
+ *  again when either account changed, else once in 30 s. */
 let lastCopies = 0;
+const copySeen = new Map<string, { sig: string; at: number }>();
 async function scanCopies() {
   if (Date.now() - lastCopies < ORDER_SCAN_MS) return;
   lastCopies = Date.now();
-  const copies = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
-    { memcmp: { offset: 0, bytes: bs58(L.COPY_MAGIC) } }, { memcmp: { offset: 8, bytes: dex.toBase58() } }] });
-  for (const a of copies) {
-    const c = L.decodeCopy(a.account.data);
-    const [fp, lp] = await read([L.traderPortfolio(dex, c.follower), L.traderPortfolio(dex, c.leader)]);
-    const legs = [fp, lp].flatMap(p => (p ? L.decodePortfolio(p.data).legs.map(l => l.market.toBase58()) : []));
-    for (const k of keys) {
-      const others = [...new Set(legs)].filter(m => m !== k.market.toBase58()).map(m => new PublicKey(m));
-      await sendIfOk(`copy ${c.leader.toBase58().slice(0, 6)} -> ${c.follower.toBase58().slice(0, 6)}`, [L.triggerCopy(payer.publicKey, k, c.follower, c.leader, others)]);
-    }
+  const copies = (await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
+    { memcmp: { offset: 0, bytes: bs58(L.COPY_MAGIC) } }, { memcmp: { offset: 8, bytes: dex.toBase58() } }] })).map(a => ({ id: `copy ${a.pubkey.toBase58()}`, c: L.decodeCopy(a.account.data) }));
+  const ids = new Set(copies.map(x => x.id));
+  for (const m of [copySeen, waits]) for (const id of m.keys()) if (id.startsWith("copy ") && !ids.has(id)) m.delete(id);
+  let started = 0;
+  for (let i = 0; i < copies.length; i += 50) {
+    const part = copies.slice(i, i + 50);
+    const pfs = await read(part.flatMap(({ c }) => [L.traderPortfolio(dex, c.follower), L.traderPortfolio(dex, c.leader)]));
+    part.forEach(({ id, c }, j) => {
+      const two = [pfs[2 * j], pfs[2 * j + 1]].map(p => (p ? L.decodePortfolio(p.data) : undefined));
+      const sig = `${c.ratioBps}:${two.map(p => p?.legs.map(l => `${l.market.toBase58()}${l.side}${l.rawBasis}`).join() ?? "").join("|")}`;
+      const had = copySeen.get(id);
+      if (started >= 4 || waiting(id) || (had?.sig === sig && Date.now() - had.at < 30_000)) return;
+      if (!beside(id.slice(0, 13), async () => {
+        const legs = [...new Set(two.flatMap(p => p?.legs.map(l => l.market.toBase58()) ?? []))];
+        let sent = false;
+        for (const k of keys) {
+          const others = legs.filter(m => m !== k.market.toBase58()).map(m => new PublicKey(m));
+          if (await sendIfOk(`copy ${c.leader.toBase58().slice(0, 6)} -> ${c.follower.toBase58().slice(0, 6)}`, [L.triggerCopy(payer.publicKey, k, c.follower, c.leader, others)])) sent = true;
+        }
+        // (Something was queued: look again once it filled. Nothing: this state is dealt with.)
+        if (sent) backOff(id, 4_000); else copySeen.set(id, { sig, at: Date.now() });
+      })) return;
+      started++;
+    });
   }
 }
 
 /** Shields on the lean dex: each one asked to add a step when its account is near the
  *  maintenance floor (the router decides; sent only when the simulation passes). The approved
- *  token account is taken to be the wallet's associated one (what the page approves). Runs before
- *  the liquidation scan so a shielded account gets its margin first. */
+ *  token account is taken to be the wallet's associated one (what the page approves). */
 let lastShields = 0;
 async function scanShields() {
   if (Date.now() - lastShields < ORDER_SCAN_MS) return;
   lastShields = Date.now();
-  const shields = await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
-    { memcmp: { offset: 0, bytes: bs58(L.SHIELD_MAGIC) } }, { memcmp: { offset: 8, bytes: dex.toBase58() } }] });
-  for (const a of shields) {
-    const sh = L.decodeShield(a.account.data);
-    if (sh.used >= sh.maxTotal) continue;
-    // A shield watches every market its account holds: their marks are kept fresh.
-    for (const kk of keys) watched.add(kk.vault.toBase58());
-    const [pa] = await read([L.traderPortfolio(dex, sh.wallet)]);
-    if (!pa) continue;
-    const legs = L.decodePortfolio(pa.data).legs.map(l => l.market);
-    if (!legs.length) continue;
-    await sendIfOk(`shield ${sh.wallet.toBase58().slice(0, 6)}`, [L.triggerShield(payer.publicKey, dex, mint, sh.wallet, getAssociatedTokenAddressSync(mint, sh.wallet), legs)]);
+  const shields = (await conn.getProgramAccounts(L.ROUTER_PROGRAM, { filters: [
+    { memcmp: { offset: 0, bytes: bs58(L.SHIELD_MAGIC) } }, { memcmp: { offset: 8, bytes: dex.toBase58() } }] })).map(a => L.decodeShield(a.account.data)).filter(sh => sh.used < sh.maxTotal);
+  shielded.clear();
+  for (const sh of shields) shielded.add(L.traderPortfolio(dex, sh.wallet).toBase58());
+  if (!shields.length) return;
+  const markets = await marketsFor([], new Map());
+  for (let i = 0; i < shields.length; i += 100) {
+    const part = shields.slice(i, i + 100);
+    const pfs = await read(part.map(sh => L.traderPortfolio(dex, sh.wallet)));
+    const ps = pfs.map(p => (p ? L.decodePortfolio(p.data) : undefined));
+    await marketsFor(ps.filter((p): p is L.LeanPortfolio => !!p), markets);
+    part.forEach((sh, j) => {
+      const p = ps[j];
+      if (!p?.legs.length) return;
+      // A shield watches every market its account holds: their marks are kept fresh.
+      for (const l of p.legs) { const k = keys.find(x => x.market.equals(l.market)); if (k) watched.add(k.vault.toBase58()); }
+      let eq: bigint, mm: bigint;
+      try { eq = L.equity(p, markets); mm = L.maintenance(p, markets); } catch { return; }
+      // (A little before the router's own line, which decides.)
+      if (mm === 0n || eq * 10_000n > mm * BigInt(10_100 + sh.triggerBps)) return;
+      beside(`shield ${sh.wallet.toBase58().slice(0, 8)}`, () => sendIfOk(`shield ${sh.wallet.toBase58().slice(0, 6)}`, [L.triggerShield(payer.publicKey, dex, mint, sh.wallet, getAssociatedTokenAddressSync(mint, sh.wallet), p.legs.map(l => l.market))]));
+    });
   }
 }
+/** Accounts with a shield that has money left: its step goes first, the liquidation a moment later. */
+const shielded = new Set<string>();
+const shieldWait = new Map<string, number>();
 
 /** Every account of the dex with a leg, our vaults' own two each left out unless `all`. */
 async function holders(all = false) {
@@ -326,25 +435,37 @@ async function scanLiquidations() {
   const pfls = await holders(true);
   const own = new Set(keys.flatMap(k => [k.lp.toBase58(), k.liq.toBase58()]));
   const markets = await marketsFor(pfls.map(x => x.p), new Map());
+  // The most under water first.
+  const under = (p: L.LeanPortfolio) => { try { return Number(L.equity(p, markets) - L.maintenance(p, markets)); } catch { return 0; } };
+  pfls.sort((a, b) => under(a.p) - under(b.p));
   for (const { key, p } of pfls) {
     let eq: bigint, mm: bigint;
     try { eq = L.equity(p, markets); mm = L.maintenance(p, markets); } catch { continue; }
     if (eq >= mm) {
       // A loser whose market owes winners more than it holds: settled, its loss pays them.
       const wanted = p.legs.some(l => { const m = markets.get(l.market.toBase58())!; return m.owed > m.pool + SETTLE_MIN; });
-      if (wanted && unsettledLoss(p, markets) >= SETTLE_MIN) await sendIfOk(`settle account ${key.toBase58().slice(0, 8)}`, [L.engineRefresh(dex, key, L.legMarkets(p))]);
+      if (wanted && unsettledLoss(p, markets) >= SETTLE_MIN) beside(`settle ${key.toBase58().slice(0, 8)}`, () => sendIfOk(`settle account ${key.toBase58().slice(0, 8)}`, [L.engineRefresh(dex, key, L.legMarkets(p))]));
+      shieldWait.delete(key.toBase58());
       continue;
     }
-    const name = key.toBase58().slice(0, 8);
-    if (eq < 0n && await sendIfOk(`close broke ${name} eq ${eq}`, [L.engineCloseBroke(dex, key, L.legMarkets(p))])) continue;
-    if (own.has(key.toBase58())) continue; // a thin LP is topped up, not liquidated by itself
-    // Its largest position on one of our markets first; the next scan takes the next one.
-    const value = (l: L.LeanLeg) => { const m = markets.get(l.market.toBase58())!, q = L.legSize(l, m); return (q < 0n ? -q : q) * m.mark; };
-    const legs = p.legs.filter(l => value(l) > 0n && keys.some(k => k.market.equals(l.market))).sort((a, b) => (value(a) > value(b) ? -1 : 1));
-    for (const leg of legs) {
-      const k = keys.find(k => k.market.equals(leg.market))!;
-      if (await send(`liquidate ${name} eq ${eq} < mm ${mm}`, [L.liquidate(k, mint, key, feeTo, othersOf(p, k))], 600_000)) break;
+    const name = key.toBase58().slice(0, 8), id = key.toBase58();
+    if (eq >= 0n && shielded.has(id)) {
+      const since = shieldWait.get(id) ?? Date.now();
+      shieldWait.set(id, since);
+      if (Date.now() - since < 4_000) continue;
     }
+    // Side by side, one task an account: a liquidation that does not go through holds up no other.
+    beside(`liquidate ${name}`, async () => {
+      if (eq < 0n && await sendIfOk(`close broke ${name} eq ${eq}`, [L.engineCloseBroke(dex, key, L.legMarkets(p))])) return;
+      if (own.has(id)) return; // a thin LP is topped up, not liquidated by itself
+      // Its largest position on one of our markets first; the next scan takes the next one.
+      const value = (l: L.LeanLeg) => { const m = markets.get(l.market.toBase58())!, q = L.legSize(l, m); return (q < 0n ? -q : q) * m.mark; };
+      const legs = p.legs.filter(l => value(l) > 0n && keys.some(k => k.market.equals(l.market))).sort((a, b) => (value(a) > value(b) ? -1 : 1));
+      for (const leg of legs) {
+        const k = keys.find(k => k.market.equals(leg.market))!;
+        if (await send(`liquidate ${name} eq ${eq} < mm ${mm}`, [L.liquidate(k, mint, key, feeTo, othersOf(p, k))], 600_000)) break;
+      }
+    });
   }
 }
 
@@ -354,7 +475,7 @@ async function scanLiquidations() {
 // it permissionless. Checked each liq scan.
 let lastDead = 0;
 async function clearDeadLegs() {
-  if (Date.now() - lastDead < LIQ_SCAN_MS) return;
+  if (Date.now() - lastDead < 10_000) return;
   lastDead = Date.now();
   const ms = await read(keys.map(k => k.market));
   const ending = keys.map((k, i) => ({ k, m: ms[i] ? L.decodeMarket(ms[i]!.data) : undefined })).filter(x => x.m && (x.m.status === L.STATUS_WINDDOWN || x.m.status === L.STATUS_RESOLVED));
@@ -389,38 +510,40 @@ const FILL_CU = Number(process.env.FILL_CU ?? 260_000);
 const TX_MAX = 1232;
 let recentHash: { hash: string; at: number } | undefined;
 async function blockhash() {
-  if (!recentHash || Date.now() - recentHash.at > 5_000) recentHash = { hash: (await conn.getLatestBlockhash("confirmed")).blockhash, at: Date.now() };
+  if (!recentHash || Date.now() - recentHash.at > 5_000) recentHash = { hash: (await quick.getLatestBlockhash("confirmed")).blockhash, at: Date.now() };
   return recentHash.hash;
 }
 let nonce = 0;
 /** Signs and sends without simulating or waiting. The compute limit differs a little every time, so
  *  a repeat is a new transaction. False when it does not fit in one. */
-async function fire(ixs: TransactionInstruction[]): Promise<boolean> {
-  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: FILL_CU + (nonce++ % 500) }), ...ixs);
+async function fire(ixs: TransactionInstruction[], cu = FILL_CU): Promise<boolean> {
+  if (broke) return true;
+  const signers = signersFor(ixs);
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: cu + (nonce++ % 500) }), ...ixs);
   tx.feePayer = payer.publicKey;
   tx.recentBlockhash = await blockhash();
-  if (tx.compileMessage().serialize().length + 65 > TX_MAX) return false;
-  tx.sign(payer, ...signersFor(ixs));
-  await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries: 0 });
+  if (tx.compileMessage().serialize().length + 1 + 64 * (1 + signers.length) > TX_MAX) return false;
+  tx.sign(payer, ...signers);
+  await quick.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries: 0 });
   return true;
 }
-type Job = { fill?: TransactionInstruction; settle?: PublicKey; label: string; first: number; tries: number; sentAt: number; checked?: boolean };
+type Job = { fill?: TransactionInstruction; settle?: PublicKey; label: string; first: number; tries: number; sentAt: number; readAt: number };
 /** Requests seen waiting, by address and id. */
 const jobs = new Map<string, Job>();
 async function jobFor(k: L.LeanVaultKeys, e: L.BookEntry, slot: number): Promise<Job | undefined> {
   const id = `${e.request.toBase58()}:${e.id}`;
   const had = jobs.get(id);
   // (Its accounts are read again after a few tries: the wallet may have opened a record meanwhile.)
-  if (had && had.tries % 6 !== 5) return had;
-  const ra = await conn.getAccountInfo(e.request, "processed");
+  if (had && (had.tries < 2 || had.readAt === had.tries)) return had;
+  const ra = L.made(await quick.getAccountInfo(e.request, "processed"));
   if (!ra) return had;
   const r = L.decodeRequest(ra.data);
-  const job: Job = { label: `${r.id} size ${r.size}`, first: had?.first ?? slot, tries: had?.tries ?? 0, sentAt: had?.sentAt ?? 0 };
+  const job: Job = { label: `${r.id} size ${r.size}`, first: had?.first ?? slot, tries: had?.tries ?? 0, sentAt: had?.sentAt ?? 0, readAt: had?.tries ?? 0 };
   if (r.kind === 1) Object.assign(job, { settle: r.wallet, label: "settlement" });
   else {
     const acct = acctFor(r.wallet, k.vault, e.request, "request");
     if (!acct) return undefined;
-    const [pa, snap] = await conn.getMultipleAccountsInfo([acct.portfolio, L.snapAddress(dex, r.wallet)], "processed");
+    const [pa, snap] = (await quick.getMultipleAccountsInfo([acct.portfolio, L.snapAddress(dex, r.wallet)], "processed")).map(L.made);
     const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
     const order = r.kind === 2 ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
     job.fill = L.fill(payer.publicKey, k, r.wallet, others, order, snap && !acct.sub ? L.recordAccounts(dex, r.wallet) : [], acct);
@@ -430,52 +553,101 @@ async function jobFor(k: L.LeanVaultKeys, e: L.BookEntry, slot: number): Promise
 }
 /** A settlement's instruction: it names the vault's epoch, read when it is due. */
 async function settleIx(k: L.LeanVaultKeys, wallet: PublicKey) {
-  const va = await conn.getAccountInfo(k.vault, "processed");
+  const va = await quick.getAccountInfo(k.vault, "processed");
   return va ? L.settle(payer.publicKey, wallet, k, mint, C.decodeVault(k.vault, va.data).epoch) : undefined;
 }
-async function serve(k: L.LeanVaultKeys, book: ReturnType<typeof L.decodeBook>, slot: number) {
+const jobId = (e: L.BookEntry) => `${e.request.toBase58()}:${e.id}`;
+async function serve(k: L.LeanVaultKeys, book: ReturnType<typeof L.decodeBook>, slot: number, stepped: boolean) {
   const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
   const ready = L.markAtTarget(book, earliest);
-  const list = book.entries.filter(e => (ready ? L.markAtTarget(book, e.target) : e.target === earliest)).slice(0, 6);
-  await Promise.all(list.map(async (e, i) => {
-    const job = await jobFor(k, e, slot);
-    // A read is a slot or so behind, and what is sent now lands one or two slots later. The price
-    // is taken by the first request's transaction; the others follow once the mark holds it.
-    if (!job || slot < Number(earliest) - 1 || (!ready && i > 0)) return;
-    if (slot - job.sentAt < (ready ? 2 : 1) || (job.tries > 12 && slot - job.sentAt < 10)) return;
-    job.sentAt = slot;
-    const n = job.tries++;
-    if (ready) {
-      const ix = job.settle ? await settleIx(k, job.settle) : job.fill;
-      if (ix) await fire([ix]);
-      return;
-    }
+  // At most six at once, those tried least first, so some that keep failing starve nobody.
+  const tried = (e: L.BookEntry) => jobs.get(jobId(e))?.tries ?? 0;
+  const list = book.entries.filter(e => (ready ? L.markAtTarget(book, e.target) : e.target === earliest)).sort((a, b) => tried(a) - tried(b)).slice(0, 6);
+  if (slot < Number(earliest) - 1) { await Promise.all(list.map(e => jobFor(k, e, slot))); return; }
+  if (!ready) {
+    // The price is taken by the first request's transaction; the others follow once the mark holds it.
+    const at = priceAt.get(k.feedHex);
+    const n = at?.target === earliest ? at.tries : 0;
+    if (at?.target === earliest && (slot <= at.slot || (n > 12 && slot - at.slot < 5))) return;
+    priceAt.set(k.feedHex, { target: earliest, slot, tries: n + 1 });
+    const job = (await Promise.all(list.map(e => jobFor(k, e, slot).catch(() => undefined)))).find(j => j);
     // Every fourth try takes the median as it stands: one somebody else set may be the price
-    // this request is due, and setting a newer one over it would lose it.
+    // this request is due, and setting a newer one over it would lose it. Every other try is the
+    // price alone: a fill that cannot go through must not keep the price from the others.
     const price = [...(n % 4 === 3 ? [] : await median(k.feedHex)), L.advance(k)];
-    if (job.settle || !await fire([...price, job.fill!])) await fire(price);
+    if (job) { job.sentAt = slot; job.tries++; }
+    if (!job?.fill || n % 2 === 1 || !await fire([...price, job.fill])) await fire(price, MARK_CU);
+    return;
+  }
+  await Promise.all(list.map(async e => {
+    const job = await jobFor(k, e, slot);
+    if (!job) return;
+    // (While the market still steps toward the price, a try did its work: not counted.)
+    if (stepped) job.tries = Math.min(job.tries, 3);
+    if (slot - job.sentAt < 2 || (job.tries > 12 && slot - job.sentAt < 10)) return;
+    job.sentAt = slot;
+    job.tries++;
+    const ix = job.settle ? await settleIx(k, job.settle) : job.fill;
+    if (ix) await fire([ix]);
   }));
 }
+/** The price a book waits for: which target, when it was last asked for, how often. */
+const priceAt = new Map<string, { target: bigint; slot: number; tries: number }>();
 async function fastLane() {
   const busy = new Set<number>();
+  const marks = new Map<number, bigint>();
   for (;;) {
     let waiting = false;
     try {
-      const res = await conn.getMultipleAccountsInfoAndContext(keys.map(k => k.book), "processed");
+      const res = await quick.getMultipleAccountsInfoAndContext([...keys.map(k => k.book), ...keys.map(k => k.market)], "processed");
       const open = new Set<string>();
-      res.value.forEach((a, i) => {
+      keys.forEach((k, i) => {
+        const a = L.made(res.value[i]), ma = L.made(res.value[keys.length + i]);
         if (!a) return;
         const book = L.decodeBook(a.data);
-        book.entries.forEach(e => open.add(`${e.request.toBase58()}:${e.id}`));
+        const mark = ma ? L.decodeMarket(ma.data).mark : 0n;
+        const stepped = marks.has(i) && marks.get(i) !== mark;
+        marks.set(i, mark);
+        book.entries.forEach(e => open.add(jobId(e)));
         if (!book.entries.length) return;
         waiting = true;
         if (busy.has(i)) return;
         busy.add(i);
-        serve(keys[i], book, res.context.slot).catch(e => log("fast lane", String(e?.message ?? e).slice(0, 120))).finally(() => busy.delete(i));
+        serve(k, book, res.context.slot, stepped).catch(e => log("fast lane", String(e?.message ?? e).slice(0, 120))).finally(() => busy.delete(i));
       });
       for (const [id, j] of jobs) if (!open.has(id)) { if (j.tries) log(`done ${j.label} in ${res.context.slot - j.first} slots, ${j.tries} tries`); jobs.delete(id); }
     } catch (e: any) { log("fast lane", String(e?.message ?? e).slice(0, 120)); }
     await new Promise(r => setTimeout(r, waiting ? BUSY_MS : WATCH_MS));
+  }
+}
+
+// ---- the price follower (slot time): with nothing queued, a market's price is brought to the
+// reporters' prices whenever it is `FOLLOW_BPS` off, a step every other slot (the engine moves only so
+// far at a time). Liquidations, shields, orders, quotes and withdrawals all use that price: before
+// 2026-12-29 it moved once in ~53 s, and after a 10% move was wrong for a quarter of an hour.
+const FOLLOW_BPS = Number(process.env.FOLLOW_BPS ?? 15), FOLLOW_MS = Number(process.env.FOLLOW_MS ?? 450);
+async function followPrices() {
+  const sent = new Map<number, number>();
+  for (;;) {
+    try {
+      await C.loadReporterSet(quick).catch(() => {});
+      const seats = C.reporterSlots(), n = 2 + seats.length;
+      const res = await quick.getMultipleAccountsInfoAndContext(keys.flatMap(k => [k.market, k.book, ...seats.map(i => C.submissionAddress(k.feedHex, i))]), "processed");
+      const slot = res.context.slot;
+      keys.forEach((k, i) => {
+        const [ma, ba, ...subs] = res.value.slice(i * n, i * n + n).map(L.made);
+        if (!ma || !ba) return;
+        const m = L.decodeMarket(ma.data);
+        if (m.status !== L.STATUS_ACTIVE || L.decodeBook(ba.data).entries.length) return;
+        const fresh = subs.flatMap(a => { const d = a && Buffer.from(a.data); return d && d.length >= 88 && slot - Number(d.readBigUInt64LE(72)) <= 4 ? [Number(d.readBigUInt64LE(40))] : []; }).sort((a, b) => a - b);
+        if (fresh.length < C.reportQuorum()) return;
+        const ref = fresh[fresh.length >> 1], off = Math.abs(Number(m.mark) / ref - 1) * 10_000;
+        if (off < FOLLOW_BPS || slot - (sent.get(i) ?? 0) < 2) return;
+        sent.set(i, slot);
+        median(k.feedHex).then(ixs => fire([...ixs, L.advance(k)], MARK_CU)).catch(() => {});
+      });
+    } catch (e: any) { log("price follower", String(e?.message ?? e).slice(0, 120)); }
+    await new Promise(r => setTimeout(r, FOLLOW_MS));
   }
 }
 
@@ -495,17 +667,16 @@ async function main() {
       if (Date.now() - (said.get(key) ?? 0) > 60_000) { said.set(key, Date.now()); log(`${label} error`, m); }
     }
   };
-  if (C.SLOT_TIME) void fastLane();
-  for (;;) {
-    let slot = 0n;
-    await step("slot", async () => { slot = BigInt(await conn.getSlot("confirmed")); });
-    if (slot > 0n) for (const k of keys) await step(`vault ${k.feedHex.slice(0, 6)}`, () => tickVault(k, slot));
-    await step("orders", scanOrders);
-    await step("copies", scanCopies);
-    await step("shields", scanShields);
-    await step("liquidations", scanLiquidations);
-    await step("dead legs", clearDeadLegs);
-    await new Promise(r => setTimeout(r, POLL_MS));
-  }
+  // Each kind of work in a loop of its own, so none of it waits for another.
+  const loop = async (every: number, f: () => Promise<unknown>) => { for (;;) { await f(); await new Promise(r => setTimeout(r, every)); } };
+  void watchWallet();
+  if (C.SLOT_TIME) { void fastLane(); void followPrices(); }
+  const vault = (k: L.LeanVaultKeys) => step(`vault ${k.feedHex.slice(0, 6)}`, async () => tickVault(k, BigInt(await conn.getSlot("confirmed"))));
+  if (C.SLOT_TIME) for (const k of keys) void loop(POLL_MS, () => vault(k));
+  // (On the public devnet RPC one after the other: its limits are low.)
+  else void loop(POLL_MS, async () => { for (const k of keys) await vault(k); });
+  void loop(POLL_MS, async () => { await step("shields", scanShields); await step("liquidations", scanLiquidations); });
+  void loop(POLL_MS, async () => { await step("orders", scanOrders); await step("copies", scanCopies); });
+  void loop(POLL_MS, () => step("dead legs", clearDeadLegs));
 }
 main();

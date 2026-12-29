@@ -3,7 +3,8 @@
 // in the slot it lands in. Used by GET /api/quote and by scripts/maker.ts (serve, for drills).
 //
 // The asset is read from the vault on chain (never taken from the caller), the price from the
-// exchange-median service, refused when older than PRICE_MAX_AGE_MS; the spread grows with the
+// exchange-median service, refused when older than PRICE_MAX_AGE_MS (on lean it is also never better for the taker
+// than the reporters' own median); the spread grows with the
 // size and leans against the maker's position; no quote above MAX_NOTIONAL, or one that would take
 // the maker's position on the asset past MAX_POSITION. The maker's margin is Percolator's: a quote
 // the maker cannot afford fails on chain and the trade goes through the vault queue instead.
@@ -27,7 +28,7 @@ export const QUOTE_SLOTS = () => env("MAKER_QUOTE_SLOTS", 6);
  *  quote as an option for that long. */
 export const MAX_LIFE = () => env("MAKER_MAX_LIFE", 40);
 export const LIFE_BPS_PER_SEC = () => env("MAKER_LIFE_BPS_PER_SEC", 0.5);
-const PRICE_MAX_AGE_MS = 10_000;
+const PRICE_MAX_AGE_MS = 2_000;
 /** No quote while the exchanges' price is further than this (bps) from the market's mark: a
  *  trading key's quote must be within its band (0.5% by default) of Percolator's price, so such a
  *  quote would fail; the order then queues and fills at the oracle price instead. */
@@ -162,6 +163,15 @@ export const leanMakerPortfolio = (makerAcc: PublicKey) => PublicKey.findProgram
 export const leanMakerOwner = (makerAcc: PublicKey) => PublicKey.findProgramAddressSync([Buffer.from("lean_mkr"), makerAcc.toBuffer()], new PublicKey(VAULT_PROGRAM))[0];
 /** Lean marks can trail the exchanges by a heartbeat (the router's band is 1% of the mark). */
 export const LEAN_MAX_DRIFT_BPS = () => env("MAKER_LEAN_MAX_DRIFT_BPS", 60);
+/** The most the exchanges' price and the reporters' median may differ for a quote (bps). */
+const LEAN_MAX_APART_BPS = () => env("MAKER_LEAN_MAX_APART_BPS", 30);
+/** Quote ids on lean: 64 a slot, so the vault program's window of 4,096 ids holds 64 slots of
+ *  quotes, more than the longest life (MAX_LIFE). At 256 a slot it held 16: a newer quote taken
+ *  first made an older, still good one useless. The first part keeps ids above every one already used
+ *  on either network (devnet was at slot 538 million on 2026-12-29), since a window never moves back. */
+const LEAN_ID_FROM = 540_000_000n * 192n;
+/** Quotes signed and still good, by trading account: at most two of the largest at once. */
+const outstanding = new Map<string, { until: number; notional: number }[]>();
 export type LeanQuoteOut = { lean: true; maker: string; wallet: string; portfolio: string; owner: string; market: string; trader: string; asset: number; size: string; price: string; expiry: string; id: string; signature: string; symbol: string; spreadBps: number };
 
 /** A quote on the lean `market` (one of `markets`) for the trading account `trader`. */
@@ -180,20 +190,26 @@ export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { sy
   // 1.5 s of a 2 s quote, and takes failed with QuoteExpired).
   const asked = priceOf(entry.symbol);
   asked.catch(() => {});
-  const [[ma, pa, ...sa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, ...subs], "processed"), conn.getSlot("processed")]);
-  if (!ma || !pa) throw new Error("no maker on this lean market");
+  const [[ma, pa, ta, ...sa], slot] = await Promise.all([conn.getMultipleAccountsInfo([market, pf, trader, ...subs], "processed"), conn.getSlot("processed")]);
+  if (!ma || !pa || pa.data.length < 904) throw new Error("no maker on this lean market");
+  if (!ta || !ta.owner.equals(new PublicKey(ROUTER))) throw new Error("no such trading account");
   const md = new Uint8Array(ma.data), pd = new Uint8Array(pa.data);
   const asset = Number(u64(md, 8)), mark = Number(u64(md, 280)) / 1e6;
-  // The exchanges' price; when that service fails, the median of the reporters' posts (price at
-  // 40, posted slot at 72) from the last 10 slots, when at least two reporters posted.
-  const ref = await asked.catch(e => {
+  // The median of the reporters' posts (price at 40, posted slot at 72) from the last 6 slots,
+  // when at least two reporters posted.
+  const median = (() => {
     const fresh = sa.map(a => (a ? new Uint8Array(a.data) : undefined))
-      .filter((d): d is Uint8Array => !!d && d.length >= 88 && slot - Number(u64(d, 72)) <= 10)
+      .filter((d): d is Uint8Array => !!d && d.length >= 88 && slot - Number(u64(d, 72)) <= 6)
       .map(d => Number(u64(d, 40)) / 1e6).filter(x => x > 0).sort((a, b) => a - b);
-    if (fresh.length < 2) throw e;
+    if (fresh.length < 2) return undefined;
     const h = fresh.length >> 1;
     return fresh.length % 2 ? fresh[h] : (fresh[h - 1] + fresh[h]) / 2;
-  });
+  })();
+  // The exchanges' price and that median: the one that is worse for the taker, so that neither
+  // being behind for a moment gives a price away; the median alone when the service fails.
+  const seen = await asked.catch(e => { if (median === undefined) throw e; return median; });
+  if (median !== undefined && Math.abs(seen / median - 1) * 10_000 > LEAN_MAX_APART_BPS()) throw new Error("the exchanges' price and the reporters' differ too much for a quote");
+  const ref = median === undefined ? seen : size > 0n ? Math.max(seen, median) : Math.min(seen, median);
   if (mark > 0 && Math.abs(ref - mark) / mark * 10_000 > LEAN_MAX_DRIFT_BPS()) throw new Error("the lean mark is too far from the exchanges' price for a quote");
   const notional = (Math.abs(Number(size)) / 1e6) * ref;
   if (notional > MAX_NOTIONAL()) throw new Error("too large for a quote");
@@ -208,13 +224,28 @@ export async function makeLeanQuote(conn: Connection, kp: Keypair, markets: { sy
   }
   const after = Number(held - size) / 1e6;
   if (Math.abs(after) * ref > MAX_POSITION()) throw new Error("maker position limit");
+  // What the maker can carry: its money (collateral and locked margin; an open loss taken off, a
+  // gain not counted) has to cover the initial margin of the position it would hold, and a little.
+  let money = Number(u64(pd, 104)) + Number(u64(pd, 112));
+  for (let i = 0; i < 8; i++) {
+    const b = 136 + i * 96, side = pd[b + 1];
+    if (pd[b] === 0) continue;
+    const k = Number(u64(md, side === 1 ? 304 : 312)) - Number(u64(pd, b + 56));
+    money += Number(u64(pd, b + 64)) + Math.min(0, Number(u64(pd, b + 48)) * k / (1e6 * 10_000));
+  }
+  if (Math.abs(after) > Math.abs(Number(held)) / 1e6 && Math.abs(after) * ref * Number(u64(md, 208)) / 10_000 * 1.05 > money / 1e6) throw new Error("the maker has too little margin for this size");
+  const mine = (outstanding.get(trader.toBase58()) ?? []).filter(x => x.until >= slot);
+  if (mine.reduce((t, x) => t + x.notional, notional) > 2 * MAX_NOTIONAL()) throw new Error("this account holds quotes it has not used yet");
+  mine.push({ until: slot + life, notional });
+  outstanding.set(trader.toBase58(), mine);
+  if (outstanding.size > 1_000) for (const [t, xs] of outstanding) if (!xs.some(x => x.until >= slot)) outstanding.delete(t);
   const adds = Math.sign(after) === Math.sign(Number(held)) || held === 0n;
   const skew = adds ? (Math.abs(Number(held)) / 1e6 * ref / 10_000) * SKEW_BPS() : 0;
   const longer = Math.max(0, life - QUOTE_SLOTS()) * 0.36 * LIFE_BPS_PER_SEC();
   const spreadBps = SPREAD_BPS() + (notional / 10_000) * IMPACT_BPS() + skew + longer;
   const price = BigInt(Math.round(ref * (1 + (size > 0n ? 1 : -1) * spreadBps / 10_000) * 1e6));
   const expiry = BigInt(slot + life);
-  const id = BigInt(slot) * 256n + BigInt(nextId++ % 256);
+  const id = LEAN_ID_FROM + BigInt(slot) * 64n + BigInt(nextId++ % 64);
   const msg = quoteMessage(maker, trader, asset, size, price, expiry, id);
   const signature = ed25519.sign(msg, kp.secretKey.slice(0, 32));
   return {

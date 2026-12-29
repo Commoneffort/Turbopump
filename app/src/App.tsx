@@ -69,6 +69,7 @@ function useSend(onDone: () => void): [Send, string | undefined, Toast | undefin
     async (label, build, opts) => {
       if (!wallet.publicKey) return;
       setBusy(label);
+      let final = !!opts?.key; // a failure now means this trade can never fill
       try {
         if (opts?.key) {
           // The trading key signs alone (it pays the fee): no wallet popup. As nothing has to be
@@ -131,6 +132,7 @@ function useSend(onDone: () => void): [Send, string | undefined, Toast | undefin
         } else sig = await wallet.sendTransaction(tx, connection);
         // (On X1 the status is asked for every 0.25 s: the subscription the library waits on
         // can take seconds longer to report it.)
+        final = true; // (sent: a program error from here on is the chain's own answer)
         const shown = opts?.preview?.();
         if (shown) setToast({ ok: true, pending: true, text: `${shown}: filled, confirming on chain…`, sig });
         if (C.X1) await C.confirmFast(connection, sig);
@@ -142,9 +144,10 @@ function useSend(onDone: () => void): [Send, string | undefined, Toast | undefin
       } catch (e: any) {
         const logs: string[] = e?.logs ?? [];
         const code = logs.map(l => l.match(/custom program error: (0x[0-9a-f]+)/)?.[1]).find(Boolean) ?? String(e?.message ?? "").match(/custom program error: (0x[0-9a-f]+)/)?.[1];
-        // The quote ran out before the trade arrived. It can never fill later (the router refuses it
-        // in every slot after its last), so the same trade may go to the queue without filling twice.
-        if (code === "0x5721" && opts?.expired) return await opts.expired();
+        // An instant trade that failed goes to the queue instead, when it can never fill later (or it
+        // could fill twice): it failed on chain, or the page alone held it and the check before sending
+        // refused it, or its quote ran out or was used up.
+        if (code && opts?.expired && (final || code === "0x5721" || code === "0x5720")) return await opts.expired();
         // (Signed by the trading key, a lack of coin is the key's, not the wallet's.)
         const why = code === "0x1" && e?.byKey ? `the one-click trading key has too little ${C.COIN} for this order's deposit (it comes back to your wallet): add ${C.COIN} to the key, below the ticket` : code ? ERRORS[code] ?? code : e?.message ?? e;
         setToast({ ok: false, text: `${label} failed: ${why}` });

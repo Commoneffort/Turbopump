@@ -15,10 +15,12 @@ export function medianMaker(conn: Connection, payer: Keypair, log: (...a: unknow
   const POST_PRICES = process.env.LEAN_POST_PRICES ?? "http://127.0.0.1:8091";
   /** The instructions that set a fresh median for `feedHex` (with our post first when configured). */
   async function median(feedHex: string): Promise<TransactionInstruction[]> {
+    // The seats now, from the chain (read at most once a minute): a median that names a seat somebody
+    // left is refused, and no trade would fill.
+    await C.loadReporterSet(conn).catch(() => {});
     const agg = [C.aggregatePrice(payer.publicKey, feedHex)];
     if (!postKey) return agg;
     try {
-      await C.loadReporterSet(conn);
       const seat = C.reporterIndex(postKey.publicKey);
       const f = C.FEEDS.find(x => x.id === feedHex);
       if (seat < 0 || !f) return agg;

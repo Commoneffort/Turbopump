@@ -452,7 +452,7 @@ async function loadLean(conn: Connection, wallets: PublicKey[]): Promise<{ healt
   const keys = [...mk, ...wallets.map(w => Lean.traderPortfolio(LEAN_DEX!, w))];
   // (An RPC reads 100 accounts a call at most.)
   const parts = await Promise.all(Array.from({ length: Math.ceil(keys.length / 100) }, (_, i) => conn.getMultipleAccountsInfo(keys.slice(i * 100, i * 100 + 100), "confirmed")));
-  const accs = parts.flat();
+  const accs = parts.flat().map(Lean.made);
   const markets = new Map<string, Lean.LeanMarket>();
   mk.forEach((k, i) => {
     const a = accs[i];
@@ -461,10 +461,14 @@ async function loadLean(conn: Connection, wallets: PublicKey[]): Promise<{ healt
     markets.set(k.toBase58(), m);
     noteLeanMarket(m.marketId, LEAN!.vaults[i].symbol);
   });
+  const pfs = wallets.map((_, i) => { const a = accs[mk.length + i]; try { return a && Lean.decodePortfolio(a.data); } catch { return undefined; } });
+  // (Anyone can open a market of their own on the dex: a position there is read too, or its owner is
+  // left out of the board. It never keeps the others from being shown.)
+  const more = [...new Set(pfs.flatMap(p => p?.legs.map(l => l.market.toBase58()) ?? []))].filter(m => !markets.has(m)).slice(0, 100);
+  if (more.length) (await conn.getMultipleAccountsInfo(more.map(m => new PublicKey(m)), "confirmed")).forEach((a, i) => { if (Lean.made(a)) markets.set(more[i], Lean.decodeMarket(a!.data)); });
   wallets.forEach((w, i) => {
-    const a = accs[mk.length + i];
-    if (!a) return;
-    const p = Lean.decodePortfolio(a.data);
+    const p = pfs[i];
+    if (!p || p.legs.some(l => !markets.has(l.market.toBase58()))) return;
     const positions = p.legs.flatMap(l => {
       const m = markets.get(l.market.toBase58());
       if (!m) return [];

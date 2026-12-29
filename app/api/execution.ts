@@ -3,13 +3,15 @@
 // few minutes and shared by everyone, so the page costs the RPC one scan per few minutes.
 import { measure } from "./_execution.js";
 import { networkOf } from "./_config.js";
+import { oddParam, shared } from "./_shared.js";
 
 export const config = { maxDuration: 60 };
 
 export default async function handler(req: any, res: any) {
+  if (oddParam(req, ["network"])) return res.status(400).json({ error: "unknown parameter" });
   const net = networkOf(req), x1 = req?.query?.network === "x1-testnet";
   try {
-    const report = await measure({ rpc: net.rpc, market: net.market, network: x1 ? "x1-testnet" : "devnet", x1 });
+    const report = await shared(`execution ${x1}`, 300_000, () => measure({ rpc: net.rpc, market: net.market, network: x1 ? "x1-testnet" : "devnet", x1 }));
     res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=1800");
     return res.status(200).json(report);
   } catch (e: any) {

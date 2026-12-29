@@ -44,9 +44,9 @@ const payer = read(process.env.KEYPAIR ?? `${HOME}/.config/solana/${C.X1 ? "perc
 const coin = (l: number) => `${(l / LAMPORTS_PER_SOL).toFixed(2)} ${C.COIN}`;
 const say = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
-// Thresholds, in the chain's coin. X1's services spend about 11 XNT an hour, devnet's ~0.05 SOL a day.
+// Thresholds, in the chain's coin. X1's spend about 6.5 XNT an hour (the five price reporters), devnet's ~0.05 SOL a day.
 const T = C.X1
-  ? { warn: 60, alarm: 15 }
+  ? { warn: 150, alarm: 30 }
   : { warn: 1.5, alarm: 0.3 };
 /** The v16 markets were retired on 2026-12-28: their checks run only where their services do. */
 const V16 = !!(C.X1 ? process.env.X1_V16 : process.env.DEVNET_V16);
@@ -119,7 +119,7 @@ async function witness(): Promise<number> {
 async function wallet() {
   let have = await conn.getBalance(payer.publicKey);
   if (C.X1) have -= await witness();
-  const hours = C.X1 ? have / LAMPORTS_PER_SOL / (V16 ? 11 : 1) : have / LAMPORTS_PER_SOL / 0.05 * 24;
+  const hours = C.X1 ? have / LAMPORTS_PER_SOL / (V16 ? 17 : 6.5) : have / LAMPORTS_PER_SOL / 0.05 * 24;
   await problem("paying wallet empty", have < T.alarm * LAMPORTS_PER_SOL, `🚨 paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h). Everything stops when it is empty. Send ${C.COIN} to it.`);
   await problem("paying wallet low", have >= T.alarm * LAMPORTS_PER_SOL && have < T.warn * LAMPORTS_PER_SOL, `paying wallet ${payer.publicKey.toBase58()} has ${coin(have)} left (about ${hours.toFixed(1)} h). Send ${C.COIN} to it.`);
   return have;
@@ -257,12 +257,13 @@ async function lean(): Promise<string> {
   const dex = LEAN_DEX;
   const vs = LEAN.vaults;
   const keys = vs.flatMap(v => [new PublicKey(v.market), L.leanVaultAddress(dex, v.feed)]);
-  const [accs, pf, tok, slot] = await Promise.all([
+  const [accs_, pf, tok, slot] = await Promise.all([
     conn.getMultipleAccountsInfo(keys),
     conn.getProgramAccounts(L.LEAN_PROGRAM, { filters: [{ dataSize: L.PORTFOLIO_LEN }, { memcmp: { offset: L.PORTFOLIO_DEX_AT, bytes: dex.toBase58() } }] }),
     conn.getAccountInfo(L.dexVault(dex)),
     conn.getSlot(),
   ]);
+  const accs = accs_.map(L.made);
   const markets = new Map<string, L.LeanMarket>();
   const stale: string[] = [], flat: string[] = [];
   vs.forEach((v, i) => {
@@ -277,7 +278,11 @@ async function lean(): Promise<string> {
   // What the engine owes: every account's equity (a losing account's shortfall is not money the
   // dex holds, so only positive equity counts) against the tokens it holds.
   let owed = 0n;
-  for (const a of pf) { const e = L.equity(L.decodePortfolio(a.account.data), markets); if (e > 0n) owed += e; }
+  // (Accounts on a market that is not ours cannot be valued here: read it once, else count them.)
+  const others = [...new Set(pf.flatMap(a => L.decodePortfolio(a.account.data).legs.map(l => l.market.toBase58())))].filter(m => !markets.has(m)).slice(0, 100);
+  if (others.length) (await conn.getMultipleAccountsInfo(others.map(m => new PublicKey(m)))).forEach((a, i) => { if (L.made(a)) markets.set(others[i], L.decodeMarket(a!.data)); });
+  let unknown = 0;
+  for (const a of pf) try { const e = L.equity(L.decodePortfolio(a.account.data), markets); if (e > 0n) owed += e; } catch { unknown++; }
   const tokens = tok ? new DataView(tok.data.buffer, tok.data.byteOffset).getBigUint64(64, true) : 0n;
   await problem("lean dex short", tokens + 1_000_000n < owed, `🚨 the lean dex holds ${usdc(tokens)} but its accounts are worth ${usdc(owed)}: short by ${usdc(owed - tokens)}.`);
   await problem("lean mark stale", stale.length > 0, `a lean market with open positions has an old mark: ${stale.join(", ")}. Check the lean keeper and the reporters.`);
@@ -285,7 +290,7 @@ async function lean(): Promise<string> {
   // A request still in a book 5 minutes past its price time: the keeper neither fills nor expires
   // it, and every trade on that market waits behind it (2026-12-07: an order's request the keeper
   // could not expire blocked BTC for 2.5 days).
-  const books = await conn.getMultipleAccountsInfo(vs.map(v => L.leanVaultKeys(dex, v.feed, new PublicKey(v.market)).book));
+  const books = (await conn.getMultipleAccountsInfo(vs.map(v => L.leanVaultKeys(dex, v.feed, new PublicKey(v.market)).book))).map(L.made);
   const nowS = Date.now() / 1000;
   const stuck = vs.flatMap((v, i) => {
     const b = books[i];
@@ -305,7 +310,7 @@ async function lean(): Promise<string> {
     const failed = [...latest.values()].filter(l => l.split(" ")[2] === "FAIL");
     await problem("lean soak drill failed", failed.length > 0, `a lean soak drill failed: ${failed.map(l => l.slice(0, 160)).join(" / ")}`);
   }
-  return `lean: ${markets.size} markets, ${pf.length} accounts worth ${usdc(owed)}, dex holds ${usdc(tokens)}`;
+  return `lean: ${markets.size} markets, ${pf.length} accounts worth ${usdc(owed)}${unknown ? ` (${unknown} not valued)` : ""}, dex holds ${usdc(tokens)}`;
 }
 
 let summaryDay = "";
@@ -350,17 +355,23 @@ if (process.argv[2] === "test") {
   await send("test message: alerts reach you.");
   process.exit(0);
 }
+const failing = new Map<string, number>();
+async function check(name: string, f: () => Promise<unknown>) {
+  try { await f(); failing.delete(name); }
+  catch (e: any) { failing.set(name, (failing.get(name) ?? 0) + 1); say(`check failed (${name}):`, String(e?.message ?? e).slice(0, 160)); }
+  await problem(`check ${name} fails`, (failing.get(name) ?? 0) >= 5, `the watchdog's own "${name}" check has failed ${failing.get(name)} times in a row: what it watches is not being watched. See the watchdog's log.`).catch(() => {});
+}
 say(`watchdog for ${NAME}: paying wallet ${payer.publicKey.toBase58()}, alerts ${config().TELEGRAM_BOT_TOKEN ? "to Telegram" : `only in this log (fill in ${ENV_FILE})`}`);
 for (;;) {
-  try {
-    const have = await wallet();
-    if (V16) await prices();
-    await priceServices();
-    await services();
-    await botChecks();
-    await money();
-    if (C.X1) await lean();
-    await summary(have);
-  } catch (e: any) { say("check failed:", String(e?.message ?? e).slice(0, 160)); }
+  // Each check by itself: one that fails neither stops the others nor goes unnoticed.
+  let have = 0;
+  await check("wallet", async () => { have = await wallet(); });
+  if (V16) await check("prices", prices);
+  await check("price services", priceServices);
+  await check("services", services);
+  await check("bots", botChecks);
+  await check("money", money);
+  if (C.X1) await check("lean", lean);
+  await check("summary", () => summary(have));
   await new Promise(r => setTimeout(r, 60_000));
 }

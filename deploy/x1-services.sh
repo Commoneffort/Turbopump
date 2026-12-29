@@ -47,13 +47,14 @@ case "$1" in
         fi
       done
     fi
-    # Price reporters for seats 1-4 (scripts/reporter-node.ts), each key with its own price source,
+    # Price reporters for seats 0-4 (scripts/reporter-node.ts), each key with its own price source,
     # in one process: from one server the public RPC's send limit cannot carry one process per key
-    # posting every slot. Seat 0 is the executor. Outside operators run their own node elsewhere.
+    # posting every slot. (Seat 0 was the v16
+    # executor's; it has posted from here since 2026-12-29.) Outside operators run their own node elsewhere.
     if [ -z "$NO_WITNESS" ] && ! running x1-witness; then
       (cd app && NETWORK=x1-testnet RPC=$RPC REPORTER_SYMBOLS=${PRICE_SYMBOLS:-BTC,ETH,SOL} REPORTER_EVERY_MS=${REPORTER_EVERY_MS:-800} REPORTER_UNITS_PER_POST=${REPORTER_UNITS_PER_POST:-10500} \
-        REPORTER_KEYS=../keys/witness-keypair.json,../keys/reporter-seat2.json,../keys/reporter-seat3.json,../keys/reporter-seat4.json \
-        REPORTER_PRICES=http://127.0.0.1:8092,http://127.0.0.1:8093,http://127.0.0.1:8094,http://127.0.0.1:8095 \
+        REPORTER_KEYS=../keys/witness-keypair.json,../keys/reporter-seat2.json,../keys/reporter-seat3.json,../keys/reporter-seat4.json,../keys/reporter-keypair.json \
+        REPORTER_PRICES=http://127.0.0.1:8092,http://127.0.0.1:8093,http://127.0.0.1:8094,http://127.0.0.1:8095,http://127.0.0.1:8091 \
         setsid sh -c 'echo $$ > ../deploy/logs/x1-witness.pid; while :; do npx tsx scripts/reporter-node.ts; echo "$(date -u +%T) restart: x1-witness exited with status $?, starting it again in 5 s"; sleep 5; done' >> ../deploy/logs/x1-witness.log 2>&1 < /dev/null &)
     fi
     # Telegram alerts for traders (scripts/alerts-bot.ts: /watch <wallet>; reads only, no keys).

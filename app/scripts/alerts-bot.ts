@@ -35,7 +35,22 @@ async function tg(method: string, body: object) {
   const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
   return r.json();
 }
-const say = async (chat: string, text: string) => DRY ? log(`[${chat}]`, text.replace(/\n/g, " | ")) : tg("sendMessage", { chat_id: chat, text, disable_web_page_preview: true }).catch(e => log("send failed", String(e).slice(0, 80)));
+async function say(chat: string, text: string) {
+  if (DRY) return log(`[${chat}]`, text.replace(/\n/g, " | "));
+  for (let i = 0; i < 3; i++) {
+    try {
+      const j: any = await tg("sendMessage", { chat_id: chat, text, disable_web_page_preview: true });
+      if (j?.ok) return;
+      // The bot was blocked or thrown out of the chat: nobody reads its alerts any more.
+      if (j?.error_code === 403) { if (subs.chats[chat]) { delete subs.chats[chat]; save(); log("chat left", chat.slice(0, 3)); } return; }
+      if (j?.error_code !== 429) return log("send refused", String(j?.description).slice(0, 80));
+      await new Promise(r => setTimeout(r, Math.min(60, Number(j.parameters?.retry_after) || 5) * 1000));
+    } catch (e) { log("send failed", String(e).slice(0, 80)); await new Promise(r => setTimeout(r, 2_000)); }
+  }
+}
+/** Wallets watched by everyone together: each costs reads every few seconds. */
+const MAX_WALLETS = 300;
+const watchedWallets = () => new Set(Object.values(subs.chats).flat());
 
 const HELP = `Turbopump alerts (${C.NETWORK_NAME}). I read the chain and tell you when something happens to a trading account:\n` +
   `• a fill (market, limit, stop, take-profit, copy)\n• its margin running thin (under ${THIN}x the liquidation level)\n• a liquidation\n\n` +
@@ -53,17 +68,19 @@ async function commands() {
         let [cmd, arg] = m.text.trim().split(/\s+/);
         // The page's link (t.me/<bot>?start=<wallet>) arrives as "/start <wallet>".
         if (cmd === "/start" && arg) cmd = "/watch";
-        const list = (subs.chats[chat] ??= []);
+        const list = subs.chats[chat] ?? []; // (kept only once it watches something)
         if (cmd === "/watch" || cmd === "/unwatch") {
           let w: PublicKey;
           try { w = new PublicKey(arg); } catch { await say(chat, "That is not a wallet address. Example: /watch 3pevGJPB…"); continue; }
           const k = w.toBase58();
           if (cmd === "/watch") {
             if (list.length >= 10) { await say(chat, "At most 10 wallets per chat."); continue; }
-            if (!list.includes(k)) list.push(k);
-            await say(chat, `Watching ${k.slice(0, 4)}…${k.slice(-4)}. ${(await conn.getAccountInfo(L.traderPortfolio(dex, w))) ? "" : "It has no trading account yet; alerts start with its first trade."}`);
+            if (!watchedWallets().has(k) && watchedWallets().size >= MAX_WALLETS) { await say(chat, "The bot watches as many wallets as it can right now. Try again later."); continue; }
+            if (!list.includes(k)) subs.chats[chat] = [...list, k];
+            await say(chat, `Watching ${k.slice(0, 4)}…${k.slice(-4)}. ${L.made(await conn.getAccountInfo(L.traderPortfolio(dex, w))) ? "" : "It has no trading account yet; alerts start with its first trade."}`);
           } else {
-            subs.chats[chat] = list.filter(x => x !== k);
+            const left = list.filter(x => x !== k);
+            if (left.length) subs.chats[chat] = left; else delete subs.chats[chat];
             await say(chat, `Stopped watching ${k.slice(0, 4)}…${k.slice(-4)}.`);
           }
           save();
@@ -93,7 +110,7 @@ const isolated = new Map<string, { at: number; accts: L.LeanAcct[] }>();
 
 async function many(keys: PublicKey[]) {
   const out = [];
-  for (let i = 0; i < keys.length; i += 100) out.push(...await conn.getMultipleAccountsInfo(keys.slice(i, i + 100)));
+  for (let i = 0; i < keys.length; i += 100) out.push(...(await conn.getMultipleAccountsInfo(keys.slice(i, i + 100))).map(L.made));
   return out;
 }
 async function accountsOf(w: string): Promise<L.LeanAcct[]> {
@@ -122,10 +139,11 @@ async function check() {
   const markets = new Map<string, L.LeanMarket>();
   MARKETS.forEach((m, i) => { if (read[i]) markets.set(m.key.toBase58(), L.decodeMarket(read[i]!.data)); });
   if (markets.size < MARKETS.length) return;
-  for (const [i, { w, a }] of accts.entries()) {
+  // (Account by account: one that cannot be read keeps nobody else's alerts from going out.)
+  for (const [i, { w, a }] of accts.entries()) try {
     const info = read[MARKETS.length + i], id = a.portfolio.toBase58();
     const chats = Object.entries(subs.chats).filter(([, l]) => l.includes(w)).map(([c]) => c);
-    const tell = (text: string) => Promise.all(chats.map(c => say(c, `${w.slice(0, 4)}…${w.slice(-4)}${a.sub ? " (isolated)" : ""}: ${text}\n${PAGE}/#/trader/${w}`)));
+    const tell = (text: string) => Promise.all(chats.map(c => void say(c, `${w.slice(0, 4)}…${w.slice(-4)}${a.sub ? " (isolated)" : ""}: ${text}\n${PAGE}/#/trader/${w}`)));
     const prev = seen.get(id);
     if (!info) { seen.set(id, { sizes: new Map(), liquidatable: false }); continue; }
     const p = L.decodePortfolio(info.data);
@@ -145,7 +163,7 @@ async function check() {
       warnedAt.set(id, Date.now());
       await tell(`margin thin: equity $${usd(eq)}, liquidated below $${usd(mm)}. Add collateral or reduce the position.`);
     }
-  }
+  } catch (e: any) { log("account", a.portfolio.toBase58().slice(0, 8), String(e?.message ?? e).slice(0, 100)); }
 }
 
 log("alerts bot on", C.NETWORK_NAME, "watching", Object.values(subs.chats).flat().length, "wallet(s)");

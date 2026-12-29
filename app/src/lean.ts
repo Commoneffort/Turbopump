@@ -97,6 +97,11 @@ export function leanVaultKeys(dex: PublicKey, feedHex: string, market: PublicKey
 export type LeanVaultKeys = ReturnType<typeof leanVaultKeys>;
 
 // ---- readers ----
+/** An account as read, or undefined when nobody has made it. Anyone can send coins to an address our
+ *  programs have not used yet: it then exists, owned by the system program and empty, and is no more
+ *  ours than before. Every read of a derived address goes through this. */
+export const made = <T extends { owner: PublicKey; data: { length: number } }>(a: T | null | undefined): T | undefined =>
+  a && a.data.length > 0 && !a.owner.equals(SystemProgram.programId) ? a : undefined;
 const u8 = (d: Uint8Array, o: number) => d[o];
 const u64 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readBigUInt64LE(o);
 const key = (d: Uint8Array, o: number) => new PublicKey(d.slice(o, o + 32));
@@ -391,8 +396,8 @@ export function settle(executor: PublicKey, payer: PublicKey, k: LeanVaultKeys, 
 }
 /** Expires a request past its grace time. One a standing order queued must name that order
  *  (`order`: the router clears its queued slice there), else the router refuses it. */
-export const expire = (caller: PublicKey, request: PublicKey, trader: PublicKey, wallet: PublicKey, book: PublicKey, order?: PublicKey) =>
-  rix([s(caller), w(request), w(trader), w(wallet), w(book), ...(order ? [w(order)] : [])], Buffer.from([R_EXPIRE]));
+export const expire = (caller: PublicKey, request: PublicKey, trader: PublicKey, wallet: PublicKey, book: PublicKey, order?: PublicKey, vault?: PublicKey) =>
+  rix([s(caller), w(request), w(trader), w(wallet), w(book), ...(order ? [w(order)] : vault ? [r(vault)] : [])], Buffer.from([R_EXPIRE]));
 
 // ---- standing orders (router place / cancel / trigger, tags 12-14) ----
 export const R_PLACE_ORDER = 12, R_CANCEL_ORDER = 13, R_TRIGGER_ORDER = 14;
@@ -406,7 +411,7 @@ export function decodeOrder(d: Uint8Array) {
   const lo = b.readBigUInt64LE(80), hi = b.readBigInt64LE(88);
   return {
     vault: key(d, 8), wallet: key(d, 40), index: d[72], kind: d[73], reduceOnly: d[74], side: b.readInt8(76), size: (hi << 64n) | lo,
-    trigger: b.readBigUInt64LE(96), peak: b.readBigUInt64LE(104), expiry: Number(b.readBigInt64LE(136)), queuedId: b.readBigUInt64LE(144),
+    trigger: b.readBigUInt64LE(96), peak: b.readBigUInt64LE(104), nextTime: Number(b.readBigInt64LE(128)), expiry: Number(b.readBigInt64LE(136)), queuedId: b.readBigUInt64LE(144),
   };
 }
 /** PlaceOrder. Stop / take-profit / trail: size 0 = the whole position (trail: trigger = distance

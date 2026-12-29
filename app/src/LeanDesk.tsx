@@ -87,14 +87,16 @@ const pricesCurrent = (s: Snap, at: PublicKey[]) => at.every(x => { const m = s.
 async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Promise<Snap> {
   const all = CFG.vaults.map(v => new PublicKey(v.market));
   const res = await conn.getMultipleAccountsInfoAndContext([k.vault, k.shareMint, k.book, k.lp, ...all], "confirmed");
-  const got = res.value;
+  const got = res.value.map(L.made);
+  // (The reporters' seats, for a price this page sets itself: a withdrawal at an old price.)
+  await C.loadReporterSet(conn).catch(() => {});
   const vault = C.decodeVault(k.vault, got[0]!.data);
   const shareSupply = Buffer.from(got[1]!.data).readBigUInt64LE(36);
   const book = got[2] ? L.decodeBook(got[2].data) : undefined;
   const markets = new Map<string, L.LeanMarket>();
   all.forEach((m, i) => { const x = got[4 + i]; if (x) { const d = L.decodeMarket(x.data); markets.set(m.toBase58(), d); noteLeanMarket(d.marketId, symbolOf(m)); } });
   const market = markets.get(k.market.toBase58())!;
-  const reqs = book?.entries.length ? await conn.getMultipleAccountsInfo(book.entries.map(e => e.request), "confirmed") : [];
+  const reqs = book?.entries.length ? (await conn.getMultipleAccountsInfo(book.entries.map(e => e.request), "confirmed")).map(L.made) : [];
   const queue = (book?.entries ?? []).flatMap((e, i) => { const a = reqs[i]; if (!a) return []; const r = L.decodeRequest(a.data); return r.kind === 1 ? [] : [{ address: e.request, r }]; });
   const lpLeg = got[3] ? L.decodePortfolio(got[3].data).legs.find(l => l.market.equals(k.market)) : undefined;
   const vaultHeld = lpLeg ? L.legSize(lpLeg, market) : 0n;
@@ -108,7 +110,7 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
     L.ticketAddress(k.vault, me), getAssociatedTokenAddressSync(k.shareMint, me)];
   const per = accts.flatMap(a => [a.trader, a.portfolio, L.requestAddress(k.vault, a.owner, false)]);
   const ords = orderOwners.flatMap(a => Array.from({ length: ORDER_SLOTS }, (_, i) => L.orderAddress(k.vault, a.owner, i)));
-  const x = await conn.getMultipleAccountsInfo([...head, ...per, ...ords], "confirmed");
+  const x = (await conn.getMultipleAccountsInfo([...head, ...per, ...ords], "confirmed")).map(L.made);
   const [tok, sh, cp, st, sn, tk, shr] = x.slice(0, head.length);
   const accSnaps: AcctSnap[] = accts.map((acct, i) => {
     const [t, p, r] = x.slice(head.length + 3 * i, head.length + 3 * i + 3);
@@ -118,10 +120,10 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
   x.slice(head.length + per.length).forEach((a, i) => { if (a) orders.push({ ...L.decodeOrder(a.data), acct: orderOwners[Math.floor(i / ORDER_SLOTS)], address: ords[i] }); });
   // A leg on a market not in this network's list (an older one): read it so equity is whole.
   const extra = [...new Set(accSnaps.flatMap(a => a.portfolio?.legs ?? []).map(l => l.market.toBase58()))].filter(m => !markets.has(m)).map(m => new PublicKey(m));
-  if (extra.length) (await conn.getMultipleAccountsInfo(extra, "confirmed")).forEach((a, i) => a && markets.set(extra[i].toBase58(), L.decodeMarket(a.data)));
+  if (extra.length) (await conn.getMultipleAccountsInfo(extra, "confirmed")).forEach((a, i) => { if (L.made(a)) markets.set(extra[i].toBase58(), L.decodeMarket(a!.data)); });
   const key = (await loadTradingKey(C.NETWORK, DEX, me)) ?? undefined;
   const [sa, ka] = await conn.getMultipleAccountsInfo([L.sessionAddress(DEX, me), ...(key ? [key.publicKey] : [])], "confirmed");
-  const session = C.decodeSession(sa ? new Uint8Array(sa.data) : null);
+  const session = C.decodeSession(L.made(sa) ? new Uint8Array(sa!.data) : null);
   const approved = !!key && !!session && session.key.equals(key.publicKey) && session.expires > Date.now() / 1000 + 30;
   return {
     ...base,
