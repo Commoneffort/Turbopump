@@ -58,6 +58,9 @@ pub const LEAN_BACKSTOP_BPS: u64 = 2_000;
 /// enough that nobody's money waits long if its reporters are gone for good. What needs a current
 /// price is held to `PRICE_MAX_AGE_SLOTS` by the router, not to this.
 pub const LEAN_MAX_STALENESS: u64 = 216_000;
+/// How long after its last price an ending market's vault waits for the end before it pays its
+/// leavers without it (7 days).
+pub const ENDING_MAX_SLOTS: u64 = 1_512_000;
 /// The oldest price (6 minutes) at which money leaves an account with a position open, or a
 /// position grows, through our programs. The engine itself would take any price up to the market's
 /// `max_staleness`: whoever saw the price move could leave at the old one.
@@ -895,6 +898,15 @@ fn settled(market: &AccountInfo, v: &VaultState, x: &state::LeanExt, lp: &lean::
     }
     let m = lean::market_view(&market.try_borrow_data()?)?;
     let leg = lp.leg(market.key);
+    // A market that is ending pays its vault last: the losers settle, it resolves, every account's
+    // claim is made (`owed`), and with the last one what is left of its buffer becomes a reward.
+    // Leavers paid before that would go without their part, so the roll waits for it. Every step is
+    // anyone's to send; should one be stuck all the same, nobody waits longer than `ENDING_MAX_SLOTS`.
+    let ending = m.status == lean::STATUS_WINDDOWN || (m.status == lean::STATUS_RESOLVED && m.owed > 0);
+    if ending && Clock::get()?.slot <= m.last_oracle_slot.saturating_add(ENDING_MAX_SLOTS) {
+        msg!("the market is still ending");
+        return Err(VaultError::NotFlat.into());
+    }
     if m.status == lean::STATUS_RESOLVED && (leg.is_some_and(|l| lean::leg_pnl(l, &m) > 0) || m.reward_accrued > 0) {
         // What a resolved market still owes the LP is paid by the engine's ClaimResolved (op 17), and
         // with the last claim what is left of its bad-debt buffer becomes a reward (`LeanHarvest`).

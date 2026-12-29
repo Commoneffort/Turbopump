@@ -207,6 +207,17 @@ impl World {
         }
     }
 
+    /// `steps` random calls; in half of the worlds one market ends on the way.
+    fn run(&mut self, steps: u64) {
+        let ends = self.r.chance(50).then(|| (steps / 4 + self.r.below(steps / 2 + 1), self.r.below(self.markets.len() as u64) as usize));
+        for i in 0..steps {
+            match ends {
+                Some((from, mk)) if i >= from && self.r.chance(40) => self.end_step(mk),
+                _ => self.act(),
+            }
+        }
+    }
+
     fn act(&mut self) {
         let before = self.books();
         let nu = self.users.len() as u64;
@@ -363,6 +374,68 @@ impl World {
         }
     }
 
+    /// One step of a market's end while the others go on: it is wound down, its accounts are settled
+    /// and cleared in any order, it is resolved, and what it owes is claimed one account at a time.
+    fn end_step(&mut self, mk: usize) {
+        let m = self.markets[mk];
+        let mv = self.e.market(&m);
+        let before = self.books();
+        let n = self.users.len() as u64;
+        let collateral = |w: &World| -> Vec<u64> { w.users.iter().map(|u| w.e.portfolio(&u.0).collateral()).collect() };
+        let had = collateral(self);
+        let (name, ok, whom) = if mv.status == lean::STATUS_ACTIVE {
+            // Only this market goes without a price: the others get theirs in the same slot.
+            let late = self.e.slot() + 201;
+            self.e.set_slot(late);
+            for k in self.markets.clone() {
+                let v = self.e.market(&k);
+                if k != m && v.status == lean::STATUS_ACTIVE {
+                    let o = Keypair::try_from(&self.oracle.to_bytes()[..]).unwrap();
+                    self.e.send(&[lean::update_oracle(&k, &o.pubkey(), v.mark)], &[&o]).ok();
+                }
+            }
+            ("end: wind down", self.e.send(&[lean::start_wind_down(&m)], &[]).is_ok(), None)
+        } else {
+            // Mostly somebody who still has a leg there.
+            let on: Vec<usize> = (0..self.users.len()).filter(|u| self.e.portfolio(&self.users[*u].0).leg(&m).is_some()).collect();
+            let u = if on.is_empty() || self.r.chance(10) { self.r.below(n) as usize } else { on[self.r.below(on.len() as u64) as usize] };
+            let p = self.users[u].0;
+            let v = self.e.portfolio(&p);
+            if mv.status != lean::STATUS_RESOLVED {
+                match self.r.below(8) {
+                    0..=2 => ("end: refresh", self.e.refresh(&p).is_ok(), Some(u)),
+                    3..=5 => ("end: clear", self.e.send(&[lean::clear_dead_leg(&m, &p)], &[]).is_ok(), Some(u)),
+                    6 => ("end: close broke", self.e.send(&[lean::close_broke(&self.e.dex, &p, &v.leg_markets())], &[]).is_ok(), Some(u)),
+                    _ => ("end: resolve", self.e.send(&[lean::resolve_market(&m)], &[]).is_ok(), None),
+                }
+            } else {
+                let at = v.leg_slot(&m).unwrap_or(self.r.below(8) as usize);
+                let ok = self.e.send(&[lean::claim_resolved(&m, &p, at as u8)], &[]).is_ok();
+                if ok {
+                    assert!(self.e.portfolio(&p).leg(&m).is_none(), "claimed, and the leg is still there");
+                    // Once is once.
+                    self.e.next_slot();
+                    let again = self.e.portfolio(&p).capital;
+                    self.e.send(&[lean::claim_resolved(&m, &p, at as u8)], &[]).ok();
+                    assert!(self.e.portfolio(&p).capital == again, "paid twice");
+                }
+                ("end: claim", ok, Some(u))
+            }
+        };
+        let c = self.done.entry(name).or_default();
+        c.0 += 1;
+        if ok {
+            c.1 += 1;
+            let all: Vec<usize> = (0..self.users.len()).collect();
+            self.check(&before, &all, None, name);
+            for (i, (a, b)) in had.iter().zip(collateral(self)).enumerate() {
+                let own = whom == Some(i);
+                assert!(own || b == *a, "{name}: account {i} went from {a} to {b}, and the call was about {whom:?}");
+                assert!(name != "end: claim" || b >= *a, "claim: account {i} fell from {a} to {b}");
+            }
+        }
+    }
+
     /// Everybody out, by calls strangers may send and each owner's own withdrawal.
     fn everybody_out(&mut self) -> u64 {
         let late = self.e.slot() + 1_000;
@@ -393,6 +466,7 @@ impl World {
                 assert!(r.is_ok(), "resolve: {r:?} {:?}", self.e.market(&m));
             }
         }
+        let ended = |w: &World| w.markets.iter().all(|m| w.e.market(m).owed == 0);
         for u in 0..self.users.len() {
             let p = self.users[u].0;
             for (i, l) in self.e.portfolio(&p).legs {
@@ -409,6 +483,8 @@ impl World {
             }
             self.e.send(&[lean::close_portfolio(&p, &k.pubkey())], &[&k]).expect("close");
         }
+        // (Our vault pays its leavers only then.)
+        assert!(ended(self), "every claim was made, and something is still owed");
         let left = self.e.token_balance(&lean::dex_vault(&self.e.dex).0);
         let named: u64 = self.markets.iter().map(|m| { let v = self.e.market(m); v.insurance + v.buffer + v.reward_accrued + v.pool }).sum();
         assert_eq!(left, named, "what is left is the markets' own");
@@ -436,9 +512,7 @@ fn random_calls_keep_the_money_right_and_everybody_gets_out() {
                         if w.markets.is_empty() {
                             return (w.done, 0);
                         }
-                        for _ in 0..steps {
-                            w.act();
-                        }
+                        w.run(steps);
                         let d = w.everybody_out();
                         (w.done, d)
                     });
@@ -488,8 +562,6 @@ fn one_world_again() {
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
     let Some(seed) = env("FUZZ_WORLD") else { return };
     let mut w = World::new(seed);
-    for _ in 0..env("FUZZ_STEPS").unwrap_or(400) {
-        w.act();
-    }
+    w.run(env("FUZZ_STEPS").unwrap_or(400));
     w.everybody_out();
 }

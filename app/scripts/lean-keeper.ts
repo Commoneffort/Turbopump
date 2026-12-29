@@ -156,7 +156,7 @@ async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMark
   return known;
 }
 
-const resolvedAt = new Map<string, number>();
+const ENDING_MAX_SLOTS = 1_512_000n; // (the vault program's)
 async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   const [va, ma, ba, la] = await read([k.vault, k.market, k.book, k.lp]);
   if (!va || !ba || !la) return;
@@ -234,14 +234,13 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
     if (lpSize === 0n) {
       // (On a resolved market what it owes the vault is claimed first, then its last rewards: the
       // leavers' part is in them. The rest of its bad-debt buffer becomes a reward with the last
-      // claim of all accounts, so those are waited for a while: `clearDeadLegs` sends them.)
+      // claim of all accounts, so those come first: `clearDeadLegs` sends them.)
       if (m.status === L.STATUS_RESOLVED) {
-        const since = resolvedAt.get(k.vault.toBase58()) ?? Date.now();
-        resolvedAt.set(k.vault.toBase58(), since);
         if (lpLeg && L.legPnl(lpLeg, m) > 0n) { await sendIfOk(`claim for the vault ${k.feedHex.slice(0, 6)}`, [L.claimResolved(k.market, k.lp, lpLeg.slot)]); return; }
         if (m.rewardAccrued > 0n) { await sendIfOk(`last harvest ${m.rewardAccrued}`, [L.harvest(k, mint)]); return; }
-        if (m.owed > 0n && Date.now() - since < 600_000) return;
       }
+      // The vault program waits for the market's end (`clearDeadLegs`), at most ENDING_MAX_SLOTS.
+      if ((m.status === L.STATUS_WINDDOWN || (m.status === L.STATUS_RESOLVED && m.owed > 0n)) && slot <= m.lastOracleSlot + ENDING_MAX_SLOTS) return;
       await send(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.rollFlat(payer.publicKey, k, mint, v.epoch)]);
     } else if (await cannotPay(k)) {
       // Close-only until it can pay (`LeanRequireFlat` succeeds only while it cannot).

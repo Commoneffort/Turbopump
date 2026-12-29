@@ -603,3 +603,100 @@ fn a_leaver_gets_the_returned_buffer_of_a_resolved_market() {
     println!("leaver got {}", v.e.token_balance(&coll));
     assert!(v.e.token_balance(&coll) > 10_800 * S);
 }
+
+/// What a vault's cash holds for others (the work pool's part of the harvests).
+fn reserved(v: &V) -> u64 {
+    let d = v.e.data(&v.vault);
+    let at = 632; // VaultState::reserved_assets
+    u64::from_le_bytes(d[at..at + 8].try_into().unwrap())
+}
+
+/// A market ends under a vault with traders on both sides of it, and strangers send everything that
+/// is anyone's to send, in any order. The only depositor asked for all of it: whenever the roll goes
+/// through, it pays what the vault is worth once everything is settled, whoever sent what first.
+/// (ENDS_SEED, ENDS_WORLDS: another set of worlds, or more.)
+#[test]
+fn an_ending_market_pays_the_leaver_in_any_order() {
+    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (seed, worlds) = (env("ENDS_SEED", 1), env("ENDS_WORLDS", 12));
+    let mut worst = 0u64;
+    for n in 0..worlds {
+        let mut x = (seed * 1_000_003 + n).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |k: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) % k };
+        let (mut v, user, coll, shares) = funded();
+        let buffer = below(3) * 200 * S;
+        if buffer > 0 {
+            let k = Keypair::new();
+            let from = v.e.token_account(&k.pubkey(), buffer);
+            let ix = lean::deposit_buffer(&v.e.dex, &v.e.mint, &v.market, &k.pubkey(), &from, buffer);
+            v.e.send(&[ix], &[&k]).unwrap();
+        }
+        let mut accounts = vec![v.lp];
+        for _ in 0..1 + below(4) {
+            // (Some so thin that the last price leaves them broke.)
+            let (o, t) = trader(&mut v, [150, 600, 2_000][below(3) as usize] * S);
+            let size = ((1 + below(13)) * S) as i128;
+            v.trade(&t, &o, if below(3) == 0 { -size } else { size }).ok();
+            v.e.next_slot();
+            accounts.push(t);
+        }
+        let price = (80 + below(41)) * S;
+        v.walk(price);
+        let last = v.e.market(&v.market).last_oracle_slot;
+        v.e.set_slot(last + 216_001);
+        v.e.send(&[lean::start_wind_down(&v.market)], &[]).unwrap();
+        let all = v.e.token_balance(&shares);
+        request_withdraw(&mut v, &user, &shares, all);
+        let (mut paid, mut early) = (false, false);
+        for step in 0..4_000 {
+            v.e.next_slot();
+            let p = accounts[below(accounts.len() as u64) as usize];
+            let pf = v.e.portfolio(&p);
+            let before = v.e.market(&v.market);
+            match below(7) {
+                0 => { v.e.refresh(&p).ok(); }
+                1 => { v.e.send(&[lean::clear_dead_leg(&v.market, &p)], &[]).ok(); }
+                2 => { v.e.send(&[lean::close_broke(&v.e.dex, &p, &pf.leg_markets())], &[]).ok(); }
+                3 => { v.e.send(&[lean::resolve_market(&v.market)], &[]).ok(); }
+                4 => if let Some(at) = pf.leg_slot(&v.market) { v.e.send(&[lean::claim_resolved(&v.market, &p, at as u8)], &[]).ok(); },
+                5 => { let ix = v.harvest_ix(); v.e.send(&[ix], &[]).ok(); }
+                _ if !paid => if v.roll(1).is_ok() { paid = true; early = before.owed > 0; },
+                _ => {}
+            }
+            let m = v.e.market(&v.market);
+            if paid && m.status == lean::STATUS_RESOLVED && m.reward_accrued == 0 && accounts.iter().all(|a| v.e.portfolio(a).leg(&v.market).is_none()) { break; }
+            assert!(step < 3_999, "world {n}: never settled: paid {paid} {m:?}");
+        }
+        v.claim(&user, 1, &coll, &shares).unwrap();
+        // Everything is settled: what is still the vault's was the leaver's too.
+        let left = v.e.token_balance(&v.buffer) - reserved(&v) + v.e.portfolio(&v.lp).collateral();
+        let m = v.e.market(&v.market);
+        println!("world {n}: buffer {} price {} traders {}: leaver {:.2}, left in the vault {:.4}, pool {} owed {} early {early}", buffer / S, price / S, accounts.len() - 1, v.e.token_balance(&coll) as f64 / S as f64, left as f64 / S as f64, m.pool, m.owed);
+        worst = worst.max(left);
+    }
+    println!("most left behind: {}", worst as f64 / S as f64);
+    assert!(worst < S / 100, "{worst} atoms of the leaver's stayed behind");
+}
+
+/// A market whose end is stuck holds its vault's leavers for seven days after its last price at most.
+#[test]
+fn a_stuck_end_does_not_lock_the_depositors() {
+    let (mut v, user, coll, shares) = funded();
+    let (o, t) = trader(&mut v, 1_000 * S);
+    v.trade(&t, &o, 10 * S as i128).unwrap();
+    let last = v.e.market(&v.market).last_oracle_slot;
+    v.e.set_slot(last + 216_001);
+    v.e.send(&[lean::start_wind_down(&v.market)], &[]).unwrap();
+    let lp = v.lp;
+    v.e.refresh(&lp).unwrap();
+    v.e.send(&[lean::clear_dead_leg(&v.market, &lp)], &[]).unwrap();
+    let all = v.e.token_balance(&shares);
+    request_withdraw(&mut v, &user, &shares, all);
+    // (Nobody clears the trader, so the market never resolves.)
+    v.e.set_slot(last + 1_512_000 - 25); // (`roll` waits 25 slots)
+    assert!(v.roll(1).unwrap_err().contains("Custom(22030)"), "it waits for the end");
+    v.e.set_slot(last + 1_512_001);
+    v.roll(1).expect("and no longer");
+    v.claim(&user, 1, &coll, &shares).unwrap();
+    assert!(v.e.token_balance(&coll) > 9_990 * S);
+}
