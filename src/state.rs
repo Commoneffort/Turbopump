@@ -362,7 +362,11 @@ pub struct LeanExt {
     pub _pad: [u8; 1],
     /// The lean market's id (its `marketId`).
     pub market_id: u64,
-    pub _reserved: [u8; 64],
+    /// The LP's equity on the engine right after the last roll, plus what `LeanTopUp` has moved in
+    /// since: what the vault lost since the roll is what is missing from it. 0 before the first roll
+    /// that wrote it (2026-12-29).
+    pub lp_at_roll: u64,
+    pub _reserved: [u8; 56],
 }
 pub const LEAN_EXT_LEN: usize = core::mem::size_of::<LeanExt>();
 pub const LEAN_EXT_OFF: usize = VAULT_ACCOUNT_LEN;

@@ -191,6 +191,15 @@ pub const SEED_REPORT: &[u8] = b"report";
 /// An account written before then is `REPORT_LEN_V1` long; the next post extends it.
 pub const REPORT_LEN: usize = 8 + 32 + 8 + 8 + 8 + 8 + 8 + 8;
 pub const REPORT_LEN_V1: usize = 8 + 32 + 8 + 8 + 8 + 8;
+/// A feed's report (not a submission) also keeps its last `HISTORY` medians, newest first
+/// (since 2026-12-29): router time i64, price u64, spread in bps u64. A queued trade fills at the
+/// first median at or after its target; with only the last one kept, anybody who set another
+/// before that one was used made the trade's price unprovable, and the queue stood still.
+/// As many as the slots a request may wait after its target (the router's `GRACE_SLOTS`), so even one
+/// median a slot pushes none out in time.
+pub const HISTORY: usize = 250;
+pub const HISTORY_ENTRY: usize = 24;
+pub const REPORT_LEN_HISTORY: usize = REPORT_LEN + HISTORY * HISTORY_ENTRY;
 pub const REPORT_FEED_OFF: usize = 8;
 pub const REPORT_PRICE_OFF: usize = 40;
 pub const REPORT_PUBLISH_OFF: usize = 48;
@@ -212,7 +221,7 @@ pub fn report_address(feed: &[u8; 32]) -> (Pubkey, u8) {
 }
 
 pub fn decode(data: &[u8]) -> Result<PriceUpdate, VaultError> {
-    if (data.len() != REPORT_LEN && data.len() != REPORT_LEN_V1) || data[..8] != REPORT_MAGIC.to_le_bytes() {
+    if !matches!(data.len(), REPORT_LEN | REPORT_LEN_V1 | REPORT_LEN_HISTORY) || data[..8] != REPORT_MAGIC.to_le_bytes() {
         return Err(VaultError::BadOracle);
     }
     let rd8 = |o: usize| <[u8; 8]>::try_from(&data[o..o + 8]).unwrap();
@@ -234,11 +243,43 @@ pub fn decode(data: &[u8]) -> Result<PriceUpdate, VaultError> {
 /// The slot a report was posted in and the slot of the post before it (both 0 in an account
 /// last written before posts recorded them).
 pub fn posted_slots(data: &[u8]) -> (u64, u64) {
-    if data.len() != REPORT_LEN {
+    if data.len() < REPORT_LEN {
         return (0, 0);
     }
     let rd8 = |o: usize| u64::from_le_bytes(<[u8; 8]>::try_from(&data[o..o + 8]).unwrap());
     (rd8(REPORT_SLOT_OFF), rd8(REPORT_PREV_SLOT_OFF))
+}
+
+/// Puts a median set at router time `at` at the head of a report's history.
+pub fn remember(data: &mut [u8], at: i64, price: u64, spread_bps: u64) {
+    if data.len() != REPORT_LEN_HISTORY {
+        return;
+    }
+    data.copy_within(REPORT_LEN..REPORT_LEN_HISTORY - HISTORY_ENTRY, REPORT_LEN + HISTORY_ENTRY);
+    data[REPORT_LEN..REPORT_LEN + 8].copy_from_slice(&at.to_le_bytes());
+    data[REPORT_LEN + 8..REPORT_LEN + 16].copy_from_slice(&price.to_le_bytes());
+    data[REPORT_LEN + 16..REPORT_LEN + 24].copy_from_slice(&spread_bps.to_le_bytes());
+}
+/// The first median set at or after `target`: its time, price and spread. `None` when the history
+/// does not prove it is the first (it has to hold an earlier one too).
+pub fn first_at_or_after(data: &[u8], target: i64) -> Option<(i64, u64, u64)> {
+    if data.len() != REPORT_LEN_HISTORY {
+        return None;
+    }
+    let rd8 = |o: usize| u64::from_le_bytes(<[u8; 8]>::try_from(&data[o..o + 8]).unwrap());
+    let mut found = None;
+    for i in 0..HISTORY {
+        let o = REPORT_LEN + i * HISTORY_ENTRY;
+        let at = rd8(o) as i64;
+        if at == 0 {
+            return None;
+        }
+        if at < target {
+            return found;
+        }
+        found = Some((at, rd8(o + 8), rd8(o + 16)));
+    }
+    None
 }
 
 /// Reads the reported price for `feed` from the router's account for it.
@@ -315,5 +356,22 @@ mod tests {
     fn empty_slots_never_match() {
         assert_eq!(reporter_index(&Pubkey::default()), None);
         assert_eq!(reporter_index(&REPORTERS[0]), Some(0));
+    }
+
+    #[test]
+    fn the_first_median_after_a_target_is_found_in_the_history() {
+        let mut d = vec![0u8; REPORT_LEN_HISTORY];
+        for at in [10i64, 12, 13, 17] {
+            remember(&mut d, at, at as u64 * 100, 1);
+        }
+        assert_eq!(first_at_or_after(&d, 12), Some((12, 1_200, 1)));
+        assert_eq!(first_at_or_after(&d, 14), Some((17, 1_700, 1)));
+        assert_eq!(first_at_or_after(&d, 18), None, "not set yet");
+        assert_eq!(first_at_or_after(&d, 9), None, "no proof that 10 was the first");
+        for at in 18..18 + HISTORY as i64 {
+            remember(&mut d, at, 1, 1);
+        }
+        assert_eq!(first_at_or_after(&d, 17), None, "gone from the history");
+        assert_eq!(first_at_or_after(&d, 20), Some((20, 1, 1)));
     }
 }

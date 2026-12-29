@@ -18,8 +18,8 @@
 //! - A vault's epoch with a position open settles through the router at a delayed price, as on
 //!   v16 (`RequestSettle` + `Settle`, which branch on the vault's engine).
 //!
-//! Not yet on lean (v16 only for now): standing orders, copy trading, shield, the holding fee
-//! ledger, track records, maker quotes, the sponsored-gas ledger.
+//! Not on lean (v16 only): the holding fee ledger, the sponsored-gas ledger, and orders on
+//! liquidations or on another asset.
 use super::*;
 use percolator_vault::lean;
 use percolator_vault::processor::lean_vault as lv;
@@ -378,6 +378,14 @@ pub fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> P
     let mut infos = vec![dex.clone(), portfolio.clone(), trader_ai.clone(), to.clone(), mint.clone(), dex_vault.clone(), token.clone(), engine.clone()];
     lv::push_markets(&mut infos, &legs, trailing)?;
     invoke_signed(&lean::withdraw(dex.key, mint.key, portfolio.key, trader_ai.key, to.key, amount, &legs), &infos, &[trader_seeds!(t)])?;
+    // What an account opened before 2026-12-29 still holds of the keeper deposit (nothing on lean is
+    // paid from it) goes back to the wallet, when both are passed writable.
+    if trader_ai.is_writable && wallet.is_writable {
+        let extra = trader_ai.lamports().saturating_sub(Rent::get()?.minimum_balance(trader_ai.data_len()));
+        if extra > 0 {
+            pay(trader_ai, wallet, extra)?;
+        }
+    }
     crate::lean_record::after(program_id, accounts, &t, portfolio, 0, 0, 0, amount)
 }
 
@@ -437,8 +445,9 @@ pub fn request(program_id: &Pubkey, accounts: &[AccountInfo], mut size: i128, re
         }
     }
     let reducing = held_now != 0 && (held_now > 0) != (size > 0) && size.unsigned_abs() <= held_now.unsigned_abs();
-    // A vault that must get flat for its leavers takes nothing that grows its position.
-    if v.needs_flat == 1 && !reducing {
+    // A vault that must get flat for its leavers takes only what shrinks its position: a close, or
+    // someone new taking it over (the other side may be a maker's, which nobody can close for it).
+    if v.needs_flat == 1 && !reducing && !shrinks({ v.inventory }, size) {
         return Err(RouterError::CloseOnly.into());
     }
     let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
@@ -453,12 +462,19 @@ pub fn request(program_id: &Pubkey, accounts: &[AccountInfo], mut size: i128, re
     let price = if b.mark_price != 0 { b.mark_price } else { m.mark };
     session::authorize(program_id, accounts, wallet, &owner, &t.market, session::notional(size, price), reducing)?;
     enqueue(program_id, wallet, &owner, Some((trader_ai, &mut t)), vault_ai, book_ai, &mut b, request_ai, system, size, None, expiry_deposit(size, price))?;
-    if reduce_only {
+    // (A close that costs a trading key no allowance stays a close: the position may change before
+    // it fills.)
+    if reduce_only || reducing {
         let mut r: Request = load(request_ai, program_id, REQUEST_MAGIC)?;
         r.reduce_only = 1;
         store(request_ai, &r)?;
     }
     Ok(())
+}
+
+/// Whether a trader's trade of `size` only takes from what the vault holds.
+fn shrinks(vault_holds: i128, size: i128) -> bool {
+    size != 0 && (vault_holds > 0) == (size > 0) && size.unsigned_abs() <= vault_holds.unsigned_abs()
 }
 
 /// For a standing order on a lean vault: checks the accounts an order handler names (`market` the
@@ -489,7 +505,7 @@ pub fn may_queue(vault_ai: &AccountInfo, b: &Book, t: &TraderState, market: &Acc
     if before != 0 && (before > 0) != (size > 0) && size.unsigned_abs() <= before.unsigned_abs() {
         return Ok(());
     }
-    if v.needs_flat == 1 || m.status != 0 || m.mark == 0 {
+    if (v.needs_flat == 1 && !shrinks({ v.inventory }, size)) || m.status != 0 || m.mark == 0 {
         return Err(RouterError::CloseOnly.into());
     }
     let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
@@ -580,6 +596,7 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     crate::lean_record::before(program_id, accounts, &t, portfolio)?;
     let before = held(portfolio, market.key, &m)?;
     let mut size = r.size;
+    let mut wait = crate::RETRY_NO_ROOM_SECS;
     if let Some(o) = &order {
         // As in v16: the position may have changed since the order was carried out (a
         // reduce-only order never opens or enlarges one), and a limit order does not trade at a
@@ -593,6 +610,10 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         }
         if matches!(o.kind, ORDER_LIMIT | ORDER_GRID) && ((size > 0 && b.mark_price > o.trigger) || (size < 0 && b.mark_price < o.trigger)) {
             size = 0;
+            wait = crate::RETRY_SECS;
+        }
+        if o.reduce_only != 0 {
+            wait = crate::RETRY_SECS;
         }
     }
     if r.reduce_only != 0 && size != 0 {
@@ -602,6 +623,19 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
             size = before.checked_neg().ok_or(RouterError::Overflow)?;
         }
     }
+    if v.needs_flat == 1 && size != 0 {
+        // Only what does not grow the vault's position (`LeanTrade` refuses the rest, and the
+        // request would stay in the queue).
+        let lp_held = held(lp, market.key, &m)?;
+        // (A close may turn the vault over to the same size; a new position takes what it holds.)
+        let closes = before != 0 && (before > 0) != (size > 0) && size.unsigned_abs() <= before.unsigned_abs();
+        let room = if (lp_held > 0) == (size > 0) { lp_held.unsigned_abs().saturating_mul(if closes { 2 } else { 1 }) } else { 0 };
+        if room == 0 {
+            wait = crate::RETRY_NO_ROOM_SECS;
+        }
+        let q = size.unsigned_abs().min(room) as i128;
+        size = if size > 0 { q } else { -q };
+    }
     let reduces = before != 0 && (before > 0) != (size > 0) && size.unsigned_abs() <= before.unsigned_abs();
     let dial = risk::dial(b.price_dial, tier_of_feed(&v.oracle_feeds[0]), Clock::get()?.unix_timestamp);
     if size != 0 && !reduces {
@@ -610,14 +644,14 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         markets.push((*market.key, m));
         let other = t.sub != 0 && pv.legs.iter().any(|(_, l)| l.market != *market.key && l.raw_basis != 0);
         let spread = v.spread_bps.saturating_add(percolator_vault::math::SIDE_FEE_BPS);
-        if other || v.needs_flat == 1 || m.status != 0 || !engine_takes(&pv, &markets, market.key, size, dial, spread)? {
+        if other || m.status != 0 || !engine_takes(&pv, &markets, market.key, size, dial, spread)? {
             size = 0;
         } else {
             prices_current(portfolio, trailing, Some(market.key))?;
         }
     }
     if size != 0 {
-        trade_through_vault(accounts, trailing, abump, &t, size, dial, reduces)?;
+        trade_through_vault(accounts, trailing, abump, &t, size, dial, reduces, false)?;
     }
     let traded = held(portfolio, market.key, &lean_market(market)?)? - before;
     crate::lean_record::after(program_id, accounts, &t, portfolio, m.market_id.min(u16::MAX as u64) as u16, traded, b.mark_price, 0)?;
@@ -628,7 +662,7 @@ pub fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     store(trader_ai, &t)?;
     let order_ai = if order.is_some() { Some(acc(accounts, 15)?) } else { None };
     if let Some(oa) = order_ai {
-        finish_order(program_id, oa, traded, wallet)?;
+        finish_order(program_id, oa, traded, before + traded, wait, wallet)?;
     }
     // The bond is the executor's. The rent goes back to who paid it (as v16 `fill`): the
     // wallet for its own request; for one paid out of an order's budget, the order (or the
@@ -672,19 +706,20 @@ fn order_terms(program_id: &Pubkey, accounts: &[AccountInfo], r: &Request, t: &T
 }
 /// Books what the order's request traded (`settle_order`, as v16).
 #[inline(never)]
-fn finish_order(program_id: &Pubkey, order_ai: &AccountInfo, traded: i128, wallet: &AccountInfo) -> ProgramResult {
+fn finish_order(program_id: &Pubkey, order_ai: &AccountInfo, traded: i128, position: i128, wait: i64, wallet: &AccountInfo) -> ProgramResult {
     let o: Order = load(order_ai, program_id, ORDER_MAGIC)?;
-    settle_order(order_ai, o, traded, wallet)
+    settle_order(order_ai, o, traded, position, wait, wallet)
 }
 /// The fill's trade: the vault's tolerant `LeanTrade`, signed by the router authority and the
 /// trader, with the markets of the account's other legs. Accounts as `fill`.
 #[inline(never)]
-fn trade_through_vault<'a>(accounts: &[AccountInfo<'a>], trailing: &[AccountInfo<'a>], abump: u8, t: &TraderState, size: i128, dial: u8, reduces: bool) -> ProgramResult {
+#[allow(clippy::too_many_arguments)]
+fn trade_through_vault<'a>(accounts: &[AccountInfo<'a>], trailing: &[AccountInfo<'a>], abump: u8, t: &TraderState, size: i128, dial: u8, reduces: bool, at_the_mark: bool) -> ProgramResult {
     let (trader_ai, vault_ai, dex, market, portfolio) = (acc(accounts, 2)?, acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?);
     let (lp, lp_owner, authority, vault_program, engine) = (acc(accounts, 9)?, acc(accounts, 10)?, acc(accounts, 12)?, acc(accounts, 13)?, acc(accounts, 14)?);
     let mut data = vec![lv::TAG_LEAN_TRADE];
     data.extend_from_slice(&size.to_le_bytes());
-    data.extend_from_slice(&[dial, reduces as u8, 1]);
+    data.extend_from_slice(&[dial, reduces as u8, 1, at_the_mark as u8]);
     let mut metas = vec![
         AccountMeta::new_readonly(*authority.key, true),
         AccountMeta::new(*vault_ai.key, false),
@@ -795,6 +830,75 @@ fn copy_size(market: &AccountInfo, portfolio: &AccountInfo, leader_portfolio: &A
 }
 
 pub const TAG_LEAN_TAKE_QUOTE: u8 = 65;
+pub const TAG_LEAN_UNWIND: u8 = 66;
+/// How far (bps) the lean mark may be from the reporters' median for `LeanUnwind`.
+const UNWIND_NEAR_BPS: u128 = 5;
+
+/// LeanUnwind: a vault that has had to get flat for its leavers for `UNWIND_GRACE_EPOCHS`
+/// (`unwind_allowed_slot`) closes a trader on the other side of it: as much as the two hold against
+/// each other, at the mark, no spread, while the mark is at the reporters' current median. Without it
+/// one trader that stays put would keep every leaver waiting. Anyone may call it, for any trader.
+///
+/// Accounts as `LeanFill`, with 1 = the feed's report (read), 3 = the trader's wallet (read), 11 unused:
+/// 0 caller [s], 1 report, 2 trader, 3 wallet, 4 book, 5 vault [w], 6 dex, 7 lean market [w],
+/// 8 portfolio [w], 9 LP portfolio [w], 10 LP owner, 11 (any), 12 router authority, 13 vault program,
+/// 14 lean engine, then the markets of the account's other legs [w] and its track record.
+#[inline(never)]
+pub fn unwind(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let (caller, report, trader_ai, wallet) = (acc(accounts, 0)?, acc(accounts, 1)?, acc(accounts, 2)?, acc(accounts, 3)?);
+    let (vault_ai, dex, market, portfolio, lp) = (acc(accounts, 5)?, acc(accounts, 6)?, acc(accounts, 7)?, acc(accounts, 8)?, acc(accounts, 9)?);
+    let (lp_owner, authority, vault_program, engine) = (acc(accounts, 10)?, acc(accounts, 12)?, acc(accounts, 13)?, acc(accounts, 14)?);
+    signer(caller)?;
+    for w in [vault_ai, market, portfolio, lp] {
+        writable(w)?;
+    }
+    key_is(vault_program, &percolator_vault::id())?;
+    key_is(engine, &lean::LEAN_PROGRAM_ID)?;
+    let (ak, abump) = authority_address(program_id);
+    key_is(authority, &ak)?;
+    let t = load_trader(program_id, trader_ai, wallet.key)?;
+    let (v, x) = load_lean(vault_ai)?;
+    if t.market != v.market {
+        return Err(RouterError::BadAccount.into());
+    }
+    key_is(dex, &v.market)?;
+    key_is(market, &x.market)?;
+    key_is(portfolio, &t.portfolio)?;
+    key_is(lp, &v.lp_portfolio)?;
+    key_is(lp_owner, &lv::lp_owner_address(&percolator_vault::id(), vault_ai.key).0)?;
+    let now = Clock::get()?.slot;
+    if v.needs_flat != 1 || now < percolator_vault::processor::unwind_allowed_slot(&v) {
+        return Err(RouterError::TooEarly.into());
+    }
+    at_the_median(report, &v.oracle_feeds[0], lean_market(market)?.mark, now)?;
+    settle_account(dex, lp, engine, accounts)?;
+    settle_account(dex, portfolio, engine, accounts)?;
+    let m = lean_market(market)?;
+    crate::lean_record::before(program_id, accounts, &t, portfolio)?;
+    let (theirs, ours) = (held(portfolio, market.key, &m)?, held(lp, market.key, &m)?);
+    if theirs == 0 || ours == 0 || (theirs > 0) == (ours > 0) {
+        return Err(RouterError::NotReducing.into());
+    }
+    let q = theirs.unsigned_abs().min(ours.unsigned_abs()) as i128;
+    trade_through_vault(accounts, accounts.get(15..).unwrap_or(&[]), abump, &t, if theirs > 0 { -q } else { q }, 1, true, true)?;
+    let traded = held(portfolio, market.key, &lean_market(market)?)? - theirs;
+    crate::lean_record::after(program_id, accounts, &t, portfolio, m.market_id.min(u16::MAX as u64) as u16, traded, m.mark, 0)?;
+    msg!("unwind {} {} {}", t.wallet, traded, m.mark);
+    Ok(())
+}
+/// Fails unless `mark` is within `UNWIND_NEAR_BPS` of the feed's median, set in the last few slots.
+#[inline(never)]
+fn at_the_median(report: &AccountInfo, feed: &[u8; 32], mark: u64, now: u64) -> ProgramResult {
+    let u = percolator_vault::reporter::read(report, feed).map_err(|_| RouterError::BadOracle)?;
+    let (slot, _) = percolator_vault::reporter::posted_slots(&report.try_borrow_data()?);
+    if u.price <= 0 || now > slot.saturating_add(lv::REPORT_MAX_AGE_SLOTS) {
+        return Err(RouterError::BadOracle.into());
+    }
+    if (mark as u128).abs_diff(u.price as u128) * 10_000 > u.price as u128 * UNWIND_NEAR_BPS {
+        return Err(RouterError::NotConverged.into());
+    }
+    Ok(())
+}
 
 /// LeanTakeQuote: the instant lane on a lean dex (`quote` for v16). The taker's transaction
 /// carries a maker's signed quote (an Ed25519 verification just before this instruction) and the
@@ -836,8 +940,14 @@ pub fn take_quote(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) ->
     key_is(dex, &t.market)?;
     key_is(portfolio, &t.portfolio)?;
     let m = lean_market(market)?;
-    if m.dex != *dex.key {
+    // Only one of our vaults' markets: anyone may open a market of their own on the dex, and its
+    // price is then what they say it is.
+    if m.dex != *dex.key || !lv::is_a_vaults_market(&percolator_vault::id(), &m) {
         return Err(RouterError::BadAccount.into());
+    }
+    // Not beside a queued trade: that one was checked against the account as it is now.
+    if t.has_pending != 0 {
+        return Err(RouterError::RequestPending.into());
     }
     let [m_market, m_wallet, m_portfolio, m_owner] = percolator_vault::maker::keys(maker_ai, &percolator_vault::id())?;
     if m_market != *market.key || m_portfolio != *maker_pf.key || m_owner != *maker_owner.key || m_wallet == owner || m_wallet == *wallet.key {

@@ -65,11 +65,11 @@ fn k_of(m: &lean::MarketView, side: u8) -> u64 {
 /// The account's equity, and what trading alone made of the snapshot's equity by now (see
 /// `expected`).
 #[inline(never)]
-fn equity_and_expected(program_id: &Pubkey, portfolio: &AccountInfo, snap_ai: &AccountInfo, markets: &[(Pubkey, lean::MarketView)]) -> Result<(i128, i128), ProgramError> {
+fn equity_and_expected(program_id: &Pubkey, accounts: &[AccountInfo], portfolio: &AccountInfo, snap_ai: &AccountInfo, markets: &[(Pubkey, lean::MarketView)]) -> Result<(i128, i128), ProgramError> {
     let pv = lean::portfolio_view(&portfolio.try_borrow_data()?)?;
     let eq = lean::equity(&pv, markets)?;
     let now = |market: &Pubkey, side: u8| pv.legs.iter().find(|(_, l)| l.market == *market && l.side == side).map_or(0, |(_, l)| l.raw_basis);
-    Ok((eq, expected(program_id, snap_ai, markets, &now)?))
+    Ok((eq, expected(program_id, accounts, snap_ai, markets, &now)?))
 }
 
 /// The account's equity and its legs (every leg's market must be among `markets`).
@@ -97,14 +97,21 @@ fn equity_and_legs(portfolio: &AccountInfo, markets: &[(Pubkey, lean::MarketView
 /// a deposit is never hidden behind a gain the account did not hold the position for (a
 /// liquidated account is at worst booked a deposit it did not make: a record reads worse, never
 /// better).
-fn expected(program_id: &Pubkey, snap_ai: &AccountInfo, markets: &[(Pubkey, lean::MarketView)], basis_now: &dyn Fn(&Pubkey, u8) -> u64) -> Result<i128, ProgramError> {
+fn expected(program_id: &Pubkey, accounts: &[AccountInfo], snap_ai: &AccountInfo, markets: &[(Pubkey, lean::MarketView)], basis_now: &dyn Fn(&Pubkey, u8) -> u64) -> Result<i128, ProgramError> {
     let snap: Box<LeanSnap> = Box::new(load(snap_ai, program_id, LEAN_SNAP_MAGIC)?);
     let mut e = snap.equity as i128;
     for l in &snap.legs[..snap.count as usize] {
         if l.basis == 0 {
             continue;
         }
-        let m = markets.iter().find(|(k, _)| *k == l.market).map(|(_, m)| m).ok_or(ProgramError::NotEnoughAccountKeys)?;
+        let Some(m) = markets.iter().find(|(k, _)| *k == l.market).map(|(_, m)| m) else {
+            // A market that ended and was closed on the engine is still named, but tells nothing
+            // more: without this the wallet could never withdraw again.
+            if accounts.iter().any(|a| *a.key == l.market && a.owner != &lean::LEAN_PROGRAM_ID) {
+                continue;
+            }
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
         let now = k_of(m, l.side);
         let s = lean::POS_SCALE as u128 * lean::K_SCALE as u128;
         let held = basis_now(&l.market, l.side);
@@ -153,7 +160,7 @@ fn markets_of(accounts: &[AccountInfo]) -> Result<Vec<(Pubkey, lean::MarketView)
 pub fn before(program_id: &Pubkey, accounts: &[AccountInfo], t: &TraderState, portfolio: &AccountInfo) -> ProgramResult {
     let Some((stats_ai, snap_ai)) = find(program_id, accounts, t)? else { return Ok(()) };
     let markets = markets_of(accounts)?;
-    let (eq, exp) = equity_and_expected(program_id, portfolio, snap_ai, &markets)?;
+    let (eq, exp) = equity_and_expected(program_id, accounts, portfolio, snap_ai, &markets)?;
     let extra = eq - exp;
     if extra > ROUNDING_ATOMS {
         let mut s: Stats = load(stats_ai, program_id, STATS_MAGIC)?;

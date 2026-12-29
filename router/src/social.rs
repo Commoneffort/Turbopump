@@ -488,7 +488,8 @@ pub(crate) fn set_copy(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8
     // A copy opens positions for the account without the wallet: its keeper deposit (what a
     // liquidator is paid from) is filled in now, while the wallet signs (when the trader account
     // is passed writable, as the clients do).
-    if trader_ai.is_writable {
+    // (Not on lean: nothing there is paid from it.)
+    if trader_ai.is_writable && t.collateral != Pubkey::default() {
         crate::top_up_deposit(wallet, trader_ai, system)?;
     }
     let now = Clock::get()?.unix_timestamp;

@@ -2,7 +2,7 @@
 //! the account layouts they read, and encoders for the instructions they call. The lean
 //! counterpart of `percolator.rs` (the Rust v16 engine), which stays for the markets still on it.
 //!
-//! Offsets are hardcoded from upstream `Percolator/Layout.lean` (percolator-lean 1ca436a9, built
+//! Offsets are hardcoded from upstream `Percolator/Records.lean` (percolator-lean 1ca436a9, built
 //! unmodified from our fork github.com/Commoneffort/percolator-lean; see `LEAN_ENGINE.md`). `lean-tests/` runs that exact binary in LiteSVM
 //! and checks every offset and encoder here against it, so a layout change upstream fails those
 //! tests instead of being misread on chain.

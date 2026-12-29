@@ -222,6 +222,11 @@ pub fn claim_keeper_pay(program_id: &Pubkey, accounts: &[AccountInfo]) -> Progra
     if here == 0 {
         return Err(VaultError::NotKeeperWork.into());
     }
+    // (Only as an instruction of the transaction itself: called by another program, `here` is that
+    // program's instruction, and it could claim many times for one piece of work.)
+    if solana_program::instruction::get_stack_height() != solana_program::instruction::TRANSACTION_LEVEL_STACK_HEIGHT {
+        return Err(VaultError::NotKeeperWork.into());
+    }
     let work = ixs::load_instruction_at_checked(here as usize - 1, sysvar)?;
     let tag = *work.data.first().ok_or(VaultError::NotKeeperWork)?;
     let vault_index = match tag {

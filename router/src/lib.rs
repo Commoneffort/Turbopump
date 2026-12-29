@@ -608,6 +608,7 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
             lean_core::request(program_id, accounts, i128::from_le_bytes(b.try_into().unwrap()), reduce_only)
         }
         lean_core::TAG_LEAN_FILL => lean_core::fill(program_id, accounts),
+        lean_core::TAG_LEAN_UNWIND => lean_core::unwind(program_id, accounts),
         lean_core::TAG_LEAN_TAKE_QUOTE => lean_core::take_quote(program_id, accounts, rest),
         _ => Err(RouterError::InvalidInstruction.into()),
     }
@@ -1520,6 +1521,11 @@ fn place_order(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
     let t = load_trader(program_id, trader_ai, &owner)?;
     // A lean vault: `market` is its lean market and the trader an account on its dex.
     let lean_held = lean_core::order_accounts(vault_ai, market, &t, portfolio)?;
+    // On lean an order needs the wallet itself: what it trades later is not held to a trading key's
+    // limits (a grid turns over again and again).
+    if lean_held.is_some() && *wallet.key != owner {
+        return Err(RouterError::SessionInvalid.into());
+    }
     let v = lean_core::load_any_vault(vault_ai)?;
     let b: Book = load_book(book_ai, program_id)?;
     if lean_held.is_none() {
@@ -1713,6 +1719,10 @@ fn trigger_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
         return Err(RouterError::RequestPending.into());
     }
     let now = Clock::get()?.unix_timestamp;
+    // (After a fill that traded nothing: `settle_order`.)
+    if o.kind != ORDER_TWAP && now < o.interval {
+        return Err(RouterError::NotTriggered.into());
+    }
     let held = match lean_held { Some(h) => h, None => position_on(market, portfolio, v.asset_index)? };
     let protective = matches!(o.kind, ORDER_STOP | ORDER_TAKE | ORDER_TRAIL);
     if (o.expiry != 0 && now > o.expiry) || (protective && (held == 0 || (held > 0) != (o.side > 0))) {
@@ -1818,7 +1828,8 @@ fn trigger_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     // An order that can open a position fills in the account's keeper deposit first, when it
     // lacks one (the wallet may have had it refunded while flat): out of the order's budget,
     // which the page sizes to hold it, and only when the keeper's share is still there after.
-    if matches!(o.kind, ORDER_LIMIT | ORDER_TWAP | ORDER_GRID | ORDER_CROSS | ORDER_RATIO | ORDER_LIQ) && o.reduce_only == 0 {
+    // (Not on lean: nothing there is paid from that deposit.)
+    if lean_held.is_none() && matches!(o.kind, ORDER_LIMIT | ORDER_TWAP | ORDER_GRID | ORDER_CROSS | ORDER_RATIO | ORDER_LIQ) && o.reduce_only == 0 {
         let short = deposit_short(trader_ai)?;
         if short > 0 && spare(order_ai, ORDER_LEN)? >= short.saturating_add(cost + KEEPER_FEE) {
             pay(order_ai, trader_ai, short)?;
@@ -1843,13 +1854,30 @@ fn remove_order<'a>(order_ai: &AccountInfo<'a>, payer: &AccountInfo<'a>, wallet:
     close(order_ai, 0, wallet, wallet)
 }
 
+/// How soon (seconds) an order whose fill traded nothing may be carried out again: when the price
+/// went past its limit, or for a protective order; and when there was no room or margin for it.
+pub const RETRY_SECS: i64 = 5;
+pub const RETRY_NO_ROOM_SECS: i64 = 60;
+
 /// Books what a request queued by a standing order traded, and removes the order once it has
 /// nothing left to do (its rent goes to the wallet).
 #[inline(never)]
-fn settle_order(order_ai: &AccountInfo, mut o: Order, traded: i128, wallet: &AccountInfo) -> ProgramResult {
+fn settle_order(order_ai: &AccountInfo, mut o: Order, traded: i128, position: i128, wait: i64, wallet: &AccountInfo) -> ProgramResult {
     o.queued_id = 0;
+    if traded == 0 && o.kind != ORDER_TWAP {
+        // Nothing traded: not again for `wait` seconds (each round costs the order's budget; only a
+        // TWAP uses `interval` otherwise).
+        o.interval = Clock::get()?.unix_timestamp.saturating_add(wait);
+    }
     let done = match o.kind {
-        ORDER_STOP | ORDER_TAKE | ORDER_TRAIL => traded != 0,
+        // Until the position is gone, or the part the order was for is closed (size 0 = all of it).
+        ORDER_STOP | ORDER_TAKE | ORDER_TRAIL => {
+            let part = o.size != 0;
+            if part {
+                o.size = (o.size - traded.unsigned_abs() as i128).max(0);
+            }
+            position == 0 || (part && o.size == 0)
+        }
         _ => {
             let left = o.size.checked_sub(traded).ok_or(RouterError::Overflow)?;
             // Never past zero: what is left keeps the order's side.
@@ -2019,7 +2047,17 @@ fn aggregate_price(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -
         prev = stored.publish_time;
     }
     write_price(program_id, payer, report_ai, system, &[reporter::SEED_REPORT, &feed, &[bump]], bump, &feed, a.price, publish, prev, &clock)?;
+    // Kept with the last ones: a queued trade fills at the first at or after its target, whoever
+    // sets another meanwhile (`reporter::first_at_or_after`).
+    if report_ai.data_len() < reporter::REPORT_LEN_HISTORY {
+        let need = Rent::get()?.minimum_balance(reporter::REPORT_LEN_HISTORY).saturating_sub(report_ai.lamports());
+        if need > 0 {
+            invoke(&system_instruction::transfer(payer.key, report_ai.key, need), &[payer.clone(), report_ai.clone(), system.clone()])?;
+        }
+        report_ai.realloc(reporter::REPORT_LEN_HISTORY, true)?;
+    }
     let mut d = report_ai.try_borrow_mut_data()?;
+    reporter::remember(&mut d, if SLOT_TIME { clock.slot as i64 } else { publish }, a.price, a.spread_bps);
     d[reporter::REPORT_INDEX_OFF] = 0;
     d[reporter::REPORT_SPREAD_OFF..reporter::REPORT_SPREAD_OFF + 2].copy_from_slice(&(a.spread_bps.min(u16::MAX as u64) as u16).to_le_bytes());
     d[reporter::REPORT_COUNT_OFF] = a.count as u8;
@@ -2117,10 +2155,10 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
         pyth::read(pyth_ai, &v.oracle_feeds[0])
     }
     .map_err(|_| RouterError::BadOracle)?;
-    let price = u.price_e6().ok_or(RouterError::BadOracle)?;
+    let mut price = u.price_e6().ok_or(RouterError::BadOracle)?;
     // The price's place in router time: in slot time the slot it was posted in, and the slot of
     // the post before it (see `SLOT_TIME`); otherwise its publish times.
-    let (at, at_prev) = if SLOT_TIME {
+    let (mut at, mut at_prev) = if SLOT_TIME {
         let (slot, prev_slot) = if reported { reporter::posted_slots(&pyth_ai.try_borrow_data()?) } else { (0, 0) };
         if slot == 0 {
             return Err(RouterError::BadOracle.into());
@@ -2129,6 +2167,22 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     } else {
         (u.publish_time, u.prev_publish_time)
     };
+    // How far the price's sources disagree (see `risk`): Pyth's own confidence interval, or the
+    // reporters' spread, which a report carries as its confidence.
+    let mut disagreement = u.conf_bps();
+    let earliest = earliest_target(book_ai, &b)?;
+    if let (true, true, Some(target)) = (reported, lean_x.is_some(), earliest) {
+        // Medians were set since the one the queue waits for: that one, out of the report's history.
+        if target <= at_prev {
+            let (t, p, spread) = reporter::first_at_or_after(&pyth_ai.try_borrow_data()?, target).ok_or(RouterError::WrongUpdate)?;
+            let clock = Clock::get()?;
+            // (Not one older than a request may wait: the market would take it for a new price.)
+            if (if SLOT_TIME { clock.slot as i64 } else { clock.unix_timestamp }) > t.saturating_add(grace()) {
+                return Err(RouterError::WrongUpdate.into());
+            }
+            (at, at_prev, price, disagreement) = (t, target - 1, p, spread);
+        }
+    }
     let (mark_at, _) = mark_times(&b);
     if at <= mark_at {
         return Err(RouterError::WrongUpdate.into());
@@ -2137,9 +2191,6 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     // reporters). Where Pyth exists it only rescues a queued request that Pyth has not served for
     // `FALLBACK_SECS` after its target, and only as that request's price. In an X1 build it is the
     // price source and follows the same rules as a Pyth update.
-    // How far the price's sources disagree (see `risk`): Pyth's own confidence interval, or the
-    // reporters' spread, which a report carries as its confidence.
-    let mut disagreement = u.conf_bps();
     // A lean vault prices only from the reporters' median (the vault program reads nothing else),
     // so on a lean book the median is the price source on every network, as on X1.
     if reported && !cfg!(feature = "x1") && lean_x.is_none() {
@@ -2149,7 +2200,7 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
             return Err(RouterError::FallbackNotAllowed.into());
         }
     }
-    if let Some(earliest) = earliest_target(book_ai, &b)? {
+    if let Some(earliest) = earliest {
         // (A request queued by a build before slot time has a target in unix seconds, far above
         // any slot: it does not hold the mark back, and it expires by the clock.)
         if earliest <= at && !(at_prev < earliest && earliest <= at) {
@@ -2161,7 +2212,7 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
     let band_secs = if SLOT_TIME {
         if mark_at == 0 && b.mark_price != 0 { 0 } else { (at.saturating_sub(mark_at).saturating_mul(2) + 4) / 5 }
     } else {
-        u.publish_time.saturating_sub(b.mark_publish_time)
+        at.saturating_sub(b.mark_publish_time)
     };
     if !within_band(b.mark_price, price, band_secs) {
         return Err(RouterError::PriceBand.into());
@@ -2427,7 +2478,7 @@ fn fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     if let Some((order_ai, o)) = order {
         // A liquidation is not the order's trade: a limit or TWAP order keeps what it had left.
         let protective = matches!(o.kind, ORDER_STOP | ORDER_TAKE | ORDER_TRAIL);
-        settle_order(order_ai, o, if liquidated && !protective { 0 } else { traded }, wallet)?;
+        settle_order(order_ai, o, if liquidated && !protective { 0 } else { traded }, before + traded, RETRY_SECS, wallet)?;
     }
     // A fill that liquidated the account (a trader's own request turned into a liquidation, or a
     // queued forced close while the account is still below its level) pays the executor

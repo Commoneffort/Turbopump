@@ -54,13 +54,17 @@ timelock; Stage 4, key removal, is not planned without counsel).
 | Roll an epoch (vault flat) | vault `LeanRollEpoch` (54) | anyone |
 | Roll an epoch (vault holds a position) | router `RequestSettle` (9) then `Settle` (10): at a delayed price | anyone |
 | Leavers cannot be paid | vault `LeanRequireFlat` (56): the vault only reduces until flat | anyone |
+| ... and a trader stays put | router `LeanUnwind` (66), 6 epochs later: closes that trader against the vault at the current price, no spread | anyone |
 | Quiet market | vault `LeanHeartbeat` (52) | anyone |
 | Thin vault liquidity | vault `LeanTopUp` (57): the vault's cash reserve into its liquidity | anyone |
 | Fees into the vault | vault `LeanHarvest` (55) | anyone |
 | Liquidation | vault `LeanLiquidate` (58): the vault takes over what makes the account whole again, caller gets the engine's fee | anyone |
 | Instant trade | router `LeanTakeQuote` (65) with a maker's signature | the trader (or a session key) |
 
-**Partial fills.** `LeanFill` cuts a trade to the room the vault has (its position limit: 2x its value on BTC
+The feed's report account keeps its last 250 medians, so a request still fills at the first one at or
+after its target when more were taken before anyone advanced.
+
+**Partial fills.** `LeanFill` cuts a trade to the room the vault has (its position limit: 2x its value, now or at the last epoch if that was less, on BTC
 and ETH, 1x elsewhere, 80% of that for ordinary trades; and its limit per fill). The rest is not traded.
 The page says only "confirmed".
 
@@ -86,6 +90,15 @@ Status (read-only): `NETWORK=x1-testnet npx tsx scripts/lean-status.ts`.
 Drill (a test trader buys, closes and withdraws): `scripts/lean-drill.ts`.
 Opening a new lean vault (10 XNT opening fee, burned): `FEEDS=SOL scripts/lean-setup.ts`.
 
+## Upgrading the programs
+
+- **Vault first, then router**, on each network, and restart the keeper with the vault: since
+  2026-12-29 a feed's report is longer (its last 250 medians), and a vault program from before cannot
+  read it.
+- **No way back past 2026-12-29** for the same reason: a rollback build must read the longer reports.
+- Once a wallet has a record, its fills and withdrawals also name the markets of the record's last
+  snapshot (`L.recordWith`), which a liquidation may have closed since.
+
 ## Talk to the chain directly
 
 The page is a convenience. `app/src/lean.ts` builds every instruction above from public data,
@@ -96,7 +109,9 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
 
 - **Standing orders**: stop, take-profit, trailing stop, limit, grid, TWAP (`PlaceOrder` /
   `CancelOrder` / `TriggerOrder`). Cross, ratio and liquidation orders read v16 data and are
-  refused on lean. The keeper triggers them and keeps the book's mark fresh (every 15 s while
+  refused on lean, and so are orders placed by a one-click key (the wallet signs them). A stop or
+  take-profit filled in part stays for the rest. After a fill that traded nothing an order waits 5 s
+  (the price went past its limit) or 60 s (no room). The keeper triggers them and keeps the book's mark fresh (every 15 s while
   orders or shields wait, 60 s with open positions). Live drill: `scripts/lean-drill-orders.ts`.
 - **Copy trading**: leader and follower main accounts on the same dex (`SetCopy` / `TriggerCopy`).
 - **Liquidation shield**: steps of the wallet's own approved USDC into its account near the
@@ -118,7 +133,8 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
   `LeanLiquidate` refuses an older one too. The page sends `LeanHeartbeat` along when it is needed.
 - **Liquidation**: `LeanLiquidate` takes over what makes the account's margin whole (engine op 15)
   and gives the caller the fee; where the vault was not the other side it takes the position on, up
-  to its position limit. An account that cannot pay its loss: engine op 12, sent by the keeper.
+  to its position limit, but only with the feed's report passed and the mark within 0.05% of the
+  current median (send `AggregatePrice` and `LeanHeartbeat` first in the same transaction). An account that cannot pay its loss: engine op 12, sent by the keeper.
 - **One-click trading**: `OpenSession` on the lean dex; the browser key signs `LeanRequest`s
   (`L.requestAs`) and quotes within the session's limits (from the page: 1 day, $5,000 a trade, 200
   trades and $100,000 a day, quotes within 50 bps). It is sent 1 XNT, which covers the 0.1% queue

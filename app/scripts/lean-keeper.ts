@@ -158,8 +158,13 @@ async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMark
 
 async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   const [va, ma, ba, la] = await read([k.vault, k.market, k.book, k.lp]);
-  if (!va || !ma || !ba || !la) return;
+  if (!va || !ba || !la) return;
   const v = C.decodeVault(k.vault, va.data);
+  if (!ma) {
+    // Its market ended and is gone from the engine: its depositors are still paid, epoch by epoch.
+    if (slot >= v.epochStart + v.epochLen && (v.pendingDeposit > 0n || v.pendingWithdraw > 0n)) await sendIfOk(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch} (market gone)`, [L.rollFlat(payer.publicKey, k, mint, v.epoch)]);
+    return;
+  }
   const m = L.decodeMarket(ma.data);
   const book = L.decodeBook(ba.data);
   const lp = L.decodePortfolio(la.data);
@@ -196,7 +201,7 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
           const order = r.kind === 2 ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
           // A wallet with a track record: the fill of its main account must name it (and books the
           // trade in it). An isolated account's trades are not in the record.
-          const record = snap && !acct.sub ? L.recordAccounts(dex, r.wallet) : [];
+          const record = snap && !acct.sub ? L.recordWith(dex, r.wallet, snap.data, [k.market, ...others]) : [];
           await send(`fill ${r.id} size ${r.size}${acct.sub ? ` (isolated ${acct.sub})` : ""}${order ? ` (order ${r.orderIndex})` : ""}${record.length ? " +record" : ""}`, [L.fill(payer.publicKey, k, r.wallet, others, order, record, acct)]);
         }
       } else if (C.SLOT_TIME ? slot > BigInt(e.target) + GRACE_SLOTS : BigInt(Math.floor(Date.now() / 1000)) > BigInt(e.target) + BigInt(C.ROUTER_GRACE_SECS)) {
@@ -226,12 +231,19 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   const over = slot >= v.epochStart + v.epochLen;
   if (over && (v.pendingDeposit > 0n || v.pendingWithdraw > 0n)) {
     if (lpSize === 0n) {
-      const ok = await send(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.rollFlat(payer.publicKey, k, mint, v.epoch)]);
-      if (!ok && !v.needsFlat) await send("require-flat", [L.requireFlat(k)]);
+      // (On a resolved market what it owes the vault, and its last fees, are taken first: the leavers'
+      // part is in them.)
+      const first = m.status !== L.STATUS_RESOLVED ? [] : [...(lpLeg && L.legPnl(lpLeg, m) > 0n ? [L.claimResolved(k.market, k.lp, lpLeg.slot)] : []), ...(m.rewardAccrued > 0n ? [L.harvest(k, mint)] : [])];
+      await send(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [...first, L.rollFlat(payer.publicKey, k, mint, v.epoch)], 600_000);
+    } else if (await cannotPay(k)) {
+      // Close-only until it can pay (`LeanRequireFlat` succeeds only while it cannot).
+      if (!v.needsFlat) await sendIfOk(`require-flat ${k.feedHex.slice(0, 6)}`, [L.requireFlat(k)]);
     } else if (!book.entries.some(e => e.request.equals(L.requestAddress(k.vault, payer.publicKey, true))) && v.frozenUntil < Date.now() / 1000) {
       await send(`request-settle ${k.feedHex.slice(0, 6)}`, [L.requestSettle(payer.publicKey, k)]);
     }
   }
+
+  if (v.needsFlat && lpSize !== 0n && slot > L.unwindFrom(v)) await unwindVault(k, lpSize, m);
 
   // 3. Heartbeat (instant quotes and withdrawals need a price at most L.PRICE_MAX_AGE slots old),
   //    top-up, harvest.
@@ -245,14 +257,23 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
 
 /** Sends only what simulates cleanly (an order whose condition does not hold fails its simulation
  *  and costs nothing; nothing is logged for it). */
-async function sendIfOk(label: string, ixs: TransactionInstruction[]) {
+async function sendIfOk(label: string, ixs: TransactionInstruction[], cu = 400_000) {
   if (broke) return null;
-  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: cu }), ...ixs);
   tx.feePayer = payer.publicKey;
   tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
   const sim = await conn.simulateTransaction(tx);
   if (sim.value.err) return null;
-  return send(label, ixs);
+  return send(label, ixs, cu);
+}
+
+/** Whether a vault with a position open owes its leavers more than it can free (LeanRequireFlat,
+ *  simulated only). */
+async function cannotPay(k: L.LeanVaultKeys) {
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), L.requireFlat(k));
+  tx.feePayer = payer.publicKey;
+  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+  return !(await conn.simulateTransaction(tx)).value.err;
 }
 
 /** Standing orders on the lean vaults: each one not waiting on a request it queued is triggered
@@ -427,6 +448,24 @@ const unsettledLoss = (p: L.LeanPortfolio, markets: Map<string, L.LeanMarket>) =
 /** The markets of an account's legs other than `k`'s. */
 const othersOf = (p: L.LeanPortfolio, k: L.LeanVaultKeys) => L.legMarkets(p).filter(m => !m.equals(k.market));
 
+/** A vault that has waited out the grace to pay its leavers: the traders on the other side of it are
+ *  closed at the current price (`LeanUnwind`, open to anyone), largest first, until it can. */
+const TRADER_SUB_AT = 140; // (router TraderState::sub)
+async function unwindVault(k: L.LeanVaultKeys, lpSize: bigint, m: L.LeanMarket) {
+  const size = (p: L.LeanPortfolio) => { const l = p.legs.find(l => l.market.equals(k.market)); return l ? L.legSize(l, m) : 0n; };
+  const abs = (x: bigint) => (x < 0n ? -x : x);
+  const across = (await holders()).filter(x => size(x.p) !== 0n && size(x.p) > 0n !== lpSize > 0n).sort((a, b) => (abs(size(a.p)) > abs(size(b.p)) ? -1 : 1));
+  // (Only accounts of the router: a portfolio's owner is then its trader account.)
+  for (const { key, p } of across.slice(0, 8)) {
+    const [ta] = await read([p.owner]);
+    if (!ta || !ta.owner.equals(L.ROUTER_PROGRAM)) continue;
+    const wallet = new PublicKey(ta.data.subarray(40, 72)), acct = L.acctOf(dex, wallet, ta.data[TRADER_SUB_AT]);
+    const [snap] = await read([L.snapAddress(dex, wallet)]);
+    await sendIfOk(`unwind ${key.toBase58().slice(0, 8)} size ${size(p)} for the leavers`, [...(await median(k.feedHex)), L.advance(k), L.unwind(payer.publicKey, k, wallet, othersOf(p, k), snap && !acct.sub ? L.recordWith(dex, wallet, snap.data, L.legMarkets(p)) : [], acct)], 700_000)
+      .catch(e => log(`unwind ${key.toBase58().slice(0, 8)}`, String(e?.message ?? e).slice(0, 120)));
+  }
+}
+
 let lastScan = 0;
 const SETTLE_MIN = 1_000_000n; // 1 USDC of a loss not yet settled
 async function scanLiquidations() {
@@ -463,7 +502,13 @@ async function scanLiquidations() {
       const legs = p.legs.filter(l => value(l) > 0n && keys.some(k => k.market.equals(l.market))).sort((a, b) => (value(a) > value(b) ? -1 : 1));
       for (const leg of legs) {
         const k = keys.find(k => k.market.equals(leg.market))!;
-        if (await send(`liquidate ${name} eq ${eq} < mm ${mm}`, [L.liquidate(k, mint, key, feeTo, othersOf(p, k))], 600_000)) break;
+        // With the price brought up to date in the same transaction: the vault takes on a position it
+        // does not hold the other side of only with the mark at the current median. (Without the
+        // step, or the median too, where that does not go: a trade queued, no room in the transaction.)
+        const liq = L.liquidate(k, mint, key, feeTo, othersOf(p, k)), what = `liquidate ${name} eq ${eq} < mm ${mm}`;
+        let done: string | null = null;
+        for (const step of [[L.advance(k)], []]) done ??= await median(k.feedHex).then(ixs => sendIfOk(what, [...ixs, ...step, liq], 800_000)).catch(() => null);
+        if (done || await send(what, [liq], 600_000)) break;
       }
     });
   }
@@ -546,7 +591,7 @@ async function jobFor(k: L.LeanVaultKeys, e: L.BookEntry, slot: number): Promise
     const [pa, snap] = (await quick.getMultipleAccountsInfo([acct.portfolio, L.snapAddress(dex, r.wallet)], "processed")).map(L.made);
     const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
     const order = r.kind === 2 ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
-    job.fill = L.fill(payer.publicKey, k, r.wallet, others, order, snap && !acct.sub ? L.recordAccounts(dex, r.wallet) : [], acct);
+    job.fill = L.fill(payer.publicKey, k, r.wallet, others, order, snap && !acct.sub ? L.recordWith(dex, r.wallet, snap.data, [k.market, ...others]) : [], acct);
   }
   jobs.set(id, job);
   return job;

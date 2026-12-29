@@ -66,6 +66,8 @@ type Snap = {
   copy?: ReturnType<typeof L.decodeCopy>;
   stats?: ReturnType<typeof L.decodeStats>;
   hasRecord: boolean;
+  /** What a trade or withdrawal of a main account with a record names. */
+  record: PublicKey[];
   /** One-click trading: the browser's key for this dex, when the router's session approves it. */
   key?: TradingKey;
   keyLamports: number;
@@ -74,6 +76,8 @@ type Snap = {
   vault: C.Vault;
   /** The vault's own position, and the router's risk dial: how much it takes now (`L.vaultRoom`). */
   vaultHeld: bigint;
+  /** Its money on the engine now (`L.vaultRoom`). */
+  vaultEquity: bigint;
   dial: number;
   shareSupply: bigint;
   myShares: bigint;
@@ -98,11 +102,13 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
   const market = markets.get(k.market.toBase58())!;
   const reqs = book?.entries.length ? (await conn.getMultipleAccountsInfo(book.entries.map(e => e.request), "confirmed")).map(L.made) : [];
   const queue = (book?.entries ?? []).flatMap((e, i) => { const a = reqs[i]; if (!a) return []; const r = L.decodeRequest(a.data); return r.kind === 1 ? [] : [{ address: e.request, r }]; });
-  const lpLeg = got[3] ? L.decodePortfolio(got[3].data).legs.find(l => l.market.equals(k.market)) : undefined;
+  const lp = got[3] ? L.decodePortfolio(got[3].data) : undefined;
+  const lpLeg = lp?.legs.find(l => l.market.equals(k.market));
+  const vaultEquity = lp ? lp.capital + lp.totalLockedMm + (lpLeg ? L.legPnl(lpLeg, market) : 0n) : 0n;
   const vaultHeld = lpLeg ? L.legSize(lpLeg, market) : 0n;
   const dial = C.riskDial(got[2] ? C.decodeBook(new Uint8Array(got[2].data)).priceDial : 1, C.tierOfFeed(k.feedHex), Math.floor(Date.now() / 1000)).dial;
-  const base = { vaultHeld, dial, market, markets, vault, shareSupply, myShares: 0n, slot: res.context.slot, queue };
-  if (!me) return { ...base, accts: [{ acct: L.mainAcct(DEX, PublicKey.default), exists: false }], walletUsdc: 0n, orders: [], hasRecord: false, keyLamports: 0 };
+  const base = { vaultHeld, vaultEquity, dial, market, markets, vault, shareSupply, myShares: 0n, slot: res.context.slot, queue };
+  if (!me) return { ...base, accts: [{ acct: L.mainAcct(DEX, PublicKey.default), exists: false }], walletUsdc: 0n, orders: [], hasRecord: false, record: [], keyLamports: 0 };
   const accts = [L.mainAcct(DEX, me), ...[...markets.values()].map(isoSub).filter(n => n >= 1 && n <= 255).map(n => L.isoAcct(DEX, me, n))];
   const isoHere = accts.find(a => a.sub === isoSub(market));
   const orderOwners = [accts[0], ...(isoHere ? [isoHere] : [])];
@@ -134,6 +140,7 @@ async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Pr
     copy: cp ? L.decodeCopy(cp.data) : undefined,
     stats: st ? L.decodeStats(Buffer.from(st.data)) : undefined,
     hasRecord: !!sn,
+    record: sn ? L.recordWith(DEX, me, sn.data, accSnaps[0].portfolio?.legs.map(l => l.market) ?? []) : [],
     ticket: tk ? C.decodeTicket(tk.data) : undefined,
     myShares: shr && shr.data.length >= 72 ? Buffer.from(shr.data).readBigUInt64LE(64) : 0n,
     key: approved ? key : undefined,
@@ -294,7 +301,7 @@ export default function LeanDesk({ route, send, busy, tick, go }: { route: strin
   const mark = Number(snap.market.mark) / E6;
   const positions = positionsOf(snap);
   const legMarkets = mainOf(snap).portfolio?.legs.map(l => l.market) ?? [];
-  const record = snap.hasRecord && me ? L.recordAccounts(DEX, me) : [];
+  const record = snap.record;
   const priceOf = (s: string) => { const v = CFG.vaults.find(x => x.symbol === s); const m = v && snap.markets.get(v.market); return m ? Number(m.mark) / E6 : 0; };
   const posLine = (x: Pos) => ({ price: x.entry, title: `${x.pnl > 0 ? "▲" : x.pnl < 0 ? "▼" : "•"} ${x.sym}${x.acct.sub ? " ISO" : ""} ${x.size > 0n ? "LONG" : "SHORT"} ${qty(abs(x.size))} · ${signedMoney(x.pnl)}`, color: T.blue });
   const hereAll = positions.filter(x => x.market.equals(k.market));
@@ -462,7 +469,7 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
   const maxCoins = price > 0 && im > 0 ? (iso ? free + walletN : free) / (price * (im + fee)) : 0;
   // What the vault takes on this side now: a queued trade over it is cut to it (a maker's quote
   // may still take the whole of it at once).
-  const room = Number(L.vaultRoom(snap.vault, snap.vaultHeld, m.mark, snap.dial, side > 0n, reduces)) / E6;
+  const room = Number(L.vaultRoom(snap.vault, snap.vaultHeld, m.mark, snap.dial, side > 0n, reduces, snap.vaultEquity)) / E6;
   const best = Math.min(maxCoins, room);
   const each = mode === "twap" ? coins / Math.max(1, Math.round(Number(slices))) : coins;
   const over = mode !== "protect" && mode !== "trail" && want > 0n && each > room + 1e-9;

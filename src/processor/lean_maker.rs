@@ -57,7 +57,11 @@ pub fn lean_open_maker(program_id: &Pubkey, accounts: &[AccountInfo]) -> Program
     }
     key_is(engine, &lean::LEAN_PROGRAM_ID)?;
     key_is(system, &system_program::ID)?;
-    if market.owner != &lean::LEAN_PROGRAM_ID || lean::market_view(&market.try_borrow_data()?)?.dex != *dex.key {
+    if market.owner != &lean::LEAN_PROGRAM_ID {
+        return Err(VaultError::BadAccount.into());
+    }
+    let mv = lean::market_view(&market.try_borrow_data()?)?;
+    if mv.dex != *dex.key || !lean_vault::is_a_vaults_market(program_id, &mv) {
         return Err(VaultError::BadAccount.into());
     }
     let (mk, mbump) = maker::maker_address(program_id, market.key, wallet.key);
@@ -170,6 +174,7 @@ pub fn lean_quote_trade(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u
     if size == 0 || size.unsigned_abs() > u64::MAX as u128 || price == 0 || taker.key == maker_pf.key {
         return Err(VaultError::InvalidParams.into());
     }
+    lean::expect(taker, lean::MAGIC_PORTFOLIO, lean::pfl_off::SIZE)?;
     let mut m = load_boxed(maker_ai, program_id)?;
     if m.market != *market.key || m.portfolio != *maker_pf.key || m.delegate != *maker_owner.key {
         return Err(VaultError::BadAccount.into());

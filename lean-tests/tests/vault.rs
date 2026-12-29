@@ -193,7 +193,7 @@ fn a_large_exit_makes_the_vault_close_only_until_it_can_pay() {
     assert!(err.contains("Custom(22030)"), "NotFlat: {err}");
     let rf = |v: &V| Instruction {
         program_id: VAULT_ID,
-        accounts: vec![w(&v.vault), r(&v.market), r(&v.lp), r(&v.buffer), r(&v.share_mint)],
+        accounts: vec![w(&v.vault), w(&v.market), w(&v.lp), r(&v.buffer), r(&v.share_mint), r(&v.e.dex), r(&lean::LEAN_PROGRAM_ID)],
         data: vec![TAG_REQUIRE_FLAT],
     };
     let ix = rf(&v);
@@ -241,6 +241,7 @@ fn anyone_liquidates_a_trader_into_the_vault() {
             w(&lean::dex_vault(&v.e.dex).0),
             r(&lean::LEAN_PROGRAM_ID),
             r(&TOKEN_PROGRAM),
+            r(&v.report),
         ],
         data: [vec![TAG_LIQUIDATE], 0u64.to_le_bytes().to_vec()].concat(),
     };
@@ -286,7 +287,7 @@ fn the_reserve_tops_up_a_thin_lp() {
     let top = |v: &V| Instruction {
         program_id: VAULT_ID,
         accounts: vec![
-            r(&v.vault),
+            w(&v.vault),
             r(&v.e.dex),
             r(&v.market),
             w(&v.lp),
@@ -346,12 +347,13 @@ fn the_vault_takes_on_a_position_it_was_not_the_other_side_of() {
     let market = v.market;
     v.e.trade(&market, (&tp, &owner), (&mp, &maker), 9 * S, 0).expect("against a maker");
     v.walk(94 * S);
+    v.report(94 * S);
     let fee_to = v.e.token_account(&Keypair::new().pubkey(), 0);
     let ix = Instruction {
         program_id: VAULT_ID,
         accounts: vec![
             w(&fee_to), w(&v.vault), r(&v.e.dex), w(&v.market), w(&tp), w(&v.lp), r(&v.lp_owner), w(&v.liq), r(&v.liq_owner), w(&v.buffer),
-            r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&lean::LEAN_PROGRAM_ID), r(&TOKEN_PROGRAM),
+            r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&lean::LEAN_PROGRAM_ID), r(&TOKEN_PROGRAM), r(&v.report),
         ],
         data: [vec![TAG_LIQUIDATE], 0u64.to_le_bytes().to_vec()].concat(),
     };
@@ -362,4 +364,203 @@ fn the_vault_takes_on_a_position_it_was_not_the_other_side_of() {
     assert!(vault > 0 && left + vault == 9 * S as i128, "the vault holds what was taken");
     assert!(v.e.token_balance(&fee_to) > 0);
     assert!(v.e.portfolio(&v.liq).legs.is_empty());
+}
+
+// ---- found by the 2026-12-29 audit ----
+
+fn liq_ix(v: &V, victim: &Address, fee_to: &Address, report: bool) -> Instruction {
+    let mut accounts = vec![
+        w(fee_to), w(&v.vault), r(&v.e.dex), w(&v.market), w(victim), w(&v.lp), r(&v.lp_owner), w(&v.liq), r(&v.liq_owner), w(&v.buffer),
+        r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&lean::LEAN_PROGRAM_ID), r(&TOKEN_PROGRAM),
+    ];
+    if report {
+        accounts.push(r(&v.report));
+    }
+    Instruction { program_id: VAULT_ID, accounts, data: [vec![TAG_LIQUIDATE], 0u64.to_le_bytes().to_vec()].concat() }
+}
+fn size(v: &V, p: &Address) -> i128 {
+    v.e.portfolio(p).leg(&v.market).map_or(0, |l| lean::leg_size(l, &v.e.market(&v.market)))
+}
+fn nav(v: &V) -> i128 {
+    lean::equity(&v.e.portfolio(&v.lp), &[(v.market, v.e.market(&v.market))]).unwrap() + v.e.token_balance(&v.buffer) as i128
+}
+fn close_market(v: &V) -> Instruction {
+    Instruction { program_id: lean::LEAN_PROGRAM_ID, accounts: vec![w(&v.market), w(&v.e.payer.pubkey())], data: vec![26] }
+}
+
+/// Anyone may close a resolved, empty market on the engine; the depositors are still paid.
+#[test]
+fn a_market_that_is_gone_locks_nobody_in() {
+    let (mut v, user, coll, shares) = funded();
+    let last = v.e.market(&v.market).last_oracle_slot;
+    v.e.set_slot(last + 216_001);
+    v.e.send(&[lean::start_wind_down(&v.market)], &[]).unwrap();
+    v.e.send(&[lean::resolve_market(&v.market)], &[]).unwrap();
+    let ix = close_market(&v);
+    v.e.send(&[ix], &[]).expect("a stranger closes the market");
+    let ix = v.harvest_ix();
+    assert!(v.e.send(&[ix], &[]).is_err(), "nothing to harvest");
+    let all = v.e.token_balance(&shares);
+    request_withdraw(&mut v, &user, &shares, all);
+    v.roll(1).expect("LeanRollEpoch without the market");
+    v.claim(&user, 1, &coll, &shares).expect("claim");
+    assert!(v.e.token_balance(&coll) >= 9_999 * S, "all of it: {}", v.e.token_balance(&coll));
+}
+
+/// Fees (and what is left of the bad-debt buffer) of a resolved market still reach the vault.
+#[test]
+fn a_resolved_market_is_harvested() {
+    let (mut v, _, _, _) = funded();
+    let (o, t) = trader(&mut v, 1_000 * S);
+    v.trade(&t, &o, 40 * S as i128).unwrap();
+    v.trade(&t, &o, -(40 * S as i128)).unwrap();
+    let k = Keypair::new();
+    let from = v.e.token_account(&k.pubkey(), 500 * S);
+    let ix = lean::deposit_buffer(&v.e.dex, &v.e.mint, &v.market, &k.pubkey(), &from, 500 * S);
+    v.e.send(&[ix], &[&k]).unwrap();
+    let last = v.e.market(&v.market).last_oracle_slot;
+    v.e.set_slot(last + 216_001);
+    v.e.send(&[lean::start_wind_down(&v.market)], &[]).unwrap();
+    v.e.send(&[lean::resolve_market(&v.market)], &[]).unwrap();
+    assert!(v.e.market(&v.market).reward_accrued > 0);
+    let ix = v.harvest_ix();
+    v.e.send(&[ix], &[]).expect("LeanHarvest after the market resolved");
+    assert_eq!(v.e.market(&v.market).reward_accrued, 0);
+}
+
+/// A liquidation while the mark still lags the median does not put a position on the vault.
+#[test]
+fn no_position_for_the_vault_at_a_lagging_mark() {
+    let (mut v, _, _, _) = funded();
+    let units = 1_000 * S;
+    let (ao, a) = trader(&mut v, units * 100 * 1_006 / 10_000);
+    let (bo, b) = trader(&mut v, units * 100 * 2);
+    let market = v.market;
+    v.e.trade(&market, (&a, &ao), (&b, &bo), units, 0).expect("A buys from B, in the engine");
+    v.walk(96 * S);
+    let fee_to = v.e.token_account(&Keypair::new().pubkey(), 0);
+    let truth = 92 * S;
+    let nav0 = nav(&v);
+    let mut mark = v.e.market(&market).mark;
+    while mark > truth {
+        let at = v.e.slot() + 1;
+        v.e.set_slot(at);
+        v.report(truth);
+        let next = v.e.market(&market).next_step(v.e.slot(), truth);
+        let push = v.via_router([vec![TAG_PUSH], next.to_le_bytes().to_vec()].concat(), vec![r(&v.router_auth), r(&v.vault), w(&v.market), r(&v.oracle), r(&lean::LEAN_PROGRAM_ID)]);
+        v.e.send(&[push], &[]).unwrap();
+        mark = next;
+        if mark > truth {
+            for report in [true, false] {
+                let ix = liq_ix(&v, &a, &fee_to, report);
+                let _ = v.e.send_new(&[cu_limit(1_400_000), ix], &[]);
+                assert_eq!(size(&v, &v.lp), 0, "the vault took a position at {mark}, the median at {truth}");
+            }
+        }
+    }
+    assert_eq!(nav(&v), nav0, "and lost nothing");
+}
+
+/// After a loss the vault's limits follow what it has now, not what it had at the last roll.
+#[test]
+fn limits_shrink_with_the_vaults_value() {
+    let (mut v, _, _, _) = funded();
+    let (o, t) = trader(&mut v, 20_000 * S);
+    for _ in 0..3 {
+        v.trade(&t, &o, 30 * S as i128).unwrap();
+        v.e.next_slot();
+    }
+    v.walk(160 * S);
+    v.trade(&t, &o, -(90 * S as i128)).expect("the winner leaves");
+    let now = nav(&v);
+    let (o2, t2) = trader(&mut v, 20_000 * S);
+    for _ in 0..200 {
+        let _ = v.trade(&t2, &o2, S as i128);
+        v.e.next_slot();
+    }
+    let notional = size(&v, &t2).abs() * 160;
+    println!("value {now}, then sold {notional}");
+    assert!(notional > 0 && notional <= now * 2, "{notional} on a value of {now}");
+}
+
+/// The flag that makes a vault close-only (and its leavers pay 0.5%) looks at settled numbers.
+#[test]
+fn unpaid_profit_does_not_flag_the_vault() {
+    let (mut v, user, _, shares) = funded();
+    let (o, t) = trader(&mut v, 2_000 * S);
+    v.trade(&t, &o, 40 * S as i128).unwrap();
+    v.walk(90 * S);
+    v.e.refresh(&t).unwrap();
+    let all = v.e.token_balance(&shares);
+    request_withdraw(&mut v, &user, &shares, (all as u128 * 963 / 1000) as u64);
+    let at = v.e.slot() + 25;
+    v.e.set_slot(at);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![w(&v.vault), w(&v.market), w(&v.lp), r(&v.buffer), r(&v.share_mint), r(&v.e.dex), r(&lean::LEAN_PROGRAM_ID)],
+        data: vec![TAG_REQUIRE_FLAT],
+    };
+    let e = v.e.send(&[ix], &[]).unwrap_err();
+    assert!(e.contains("Custom(22043)"), "CanSettleOpen: {e}");
+    v.roll_by_router(1).expect("the roll goes through with the position open");
+}
+
+/// What a resolved market still owes the vault is claimed before the leavers are priced.
+#[test]
+fn a_leaver_gets_the_gain_a_resolved_market_owes() {
+    let (mut v, user, coll, shares) = funded();
+    let (o, t) = trader(&mut v, 2_000 * S);
+    v.trade(&t, &o, 40 * S as i128).unwrap();
+    v.walk(90 * S); // the vault's short is up 400
+    let last = v.e.market(&v.market).last_oracle_slot;
+    v.e.set_slot(last + 216_001);
+    v.e.send(&[lean::start_wind_down(&v.market)], &[]).unwrap();
+    for p in [t, v.lp] {
+        v.e.refresh(&p).unwrap();
+        v.e.send(&[lean::clear_dead_leg(&v.market, &p)], &[]).unwrap();
+    }
+    v.e.send(&[lean::resolve_market(&v.market)], &[]).unwrap();
+    let all = v.e.token_balance(&shares);
+    request_withdraw(&mut v, &user, &shares, all);
+    assert!(v.roll(1).is_err(), "not before the gain is claimed");
+    let slot = v.e.portfolio(&v.lp).leg_slot(&v.market).unwrap() as u8;
+    let (claim, harvest, roll) = (lean::claim_resolved(&v.market, &v.lp, slot), v.harvest_ix(), v.roll_ix(1));
+    v.e.next_slot();
+    v.e.send(&[cu_limit(600_000), claim, harvest, roll], &[]).expect("claimed, harvested and rolled in one transaction");
+    v.claim(&user, 1, &coll, &shares).unwrap();
+    assert!(v.e.token_balance(&coll) >= 10_400 * S, "{}", v.e.token_balance(&coll));
+}
+
+/// The limits stay right after a roll was recorded and the reserve was moved into the LP.
+#[test]
+fn limits_follow_the_value_after_a_top_up() {
+    let (mut v, _, _, _) = funded();
+    let u = Keypair::new();
+    v.e.svm.airdrop(&u.pubkey(), 1_000_000_000).unwrap();
+    v.request_deposit(&u, S);
+    v.roll(1).expect("a roll records the LP's equity");
+    let (owner, tp) = trader(&mut v, 20_000 * S);
+    for _ in 0..3 {
+        v.trade(&tp, &owner, 13 * S as i128).unwrap();
+        v.e.next_slot();
+    }
+    v.walk(230 * S);
+    let top = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![w(&v.vault), r(&v.e.dex), r(&v.market), w(&v.lp), w(&v.buffer), w(&lean::dex_vault(&v.e.dex).0), r(&v.e.mint), r(&lean::LEAN_PROGRAM_ID), r(&TOKEN_PROGRAM)],
+        data: vec![TAG_TOP_UP],
+    };
+    v.e.send(&[top], &[]).expect("LeanTopUp");
+    let lp = v.lp;
+    v.e.refresh(&lp).unwrap();
+    v.trade(&tp, &owner, -(39 * S as i128)).unwrap();
+    let now = nav(&v);
+    let (o2, t2) = trader(&mut v, 60_000 * S);
+    for _ in 0..400 {
+        let _ = v.trade(&t2, &o2, S as i128 / 4);
+        v.e.next_slot();
+    }
+    let x = (size(&v, &t2).abs() * 230) as f64 / now as f64;
+    println!("position {x:.3}x the vault's value");
+    assert!(x > 1.3 && x <= 1.61, "{x}");
 }

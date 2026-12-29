@@ -37,7 +37,7 @@ export const V_OPEN_LEAN_VAULT = 50, V_PUSH = 51, V_HEARTBEAT = 52, V_TRADE = 53
   V_REQUIRE_FLAT = 56, V_TOP_UP = 57, V_LIQUIDATE = 58, V_OPEN_WORK_POOL = 47, V_REQUEST_DEPOSIT = 17,
   V_REQUEST_WITHDRAW = 18, V_CLAIM = 20;
 export const R_OPEN_BOOK = 3, R_ADVANCE = 5, R_EXPIRE = 7, R_REQUEST_SETTLE = 9, R_SETTLE = 10,
-  R_LEAN_OPEN_ACCOUNT = 60, R_LEAN_WITHDRAW = 61, R_LEAN_REQUEST = 62, R_LEAN_FILL = 64;
+  R_LEAN_OPEN_ACCOUNT = 60, R_LEAN_WITHDRAW = 61, R_LEAN_REQUEST = 62, R_LEAN_FILL = 64, R_LEAN_UNWIND = 66;
 const OP_DEPOSIT = 6, OP_REFRESH = 10, OP_CLOSE_BROKE = 12, OP_CLEAR_DEAD_LEG = 13, OP_WIND_DOWN = 14, OP_RESOLVE = 16, OP_CLAIM_RESOLVED = 17, OP_DEPOSIT_BUFFER = 24;
 export const STATUS_ACTIVE = 0, STATUS_WINDDOWN = 1, STATUS_RESOLVED = 2;
 
@@ -165,17 +165,23 @@ export function legSize(l: LeanLeg, m: LeanMarket): bigint {
   const q = raw === 0n ? 0n : oi >= raw ? l.rawBasis : (l.rawBasis * oi) / raw;
   return l.side === SIDE_LONG ? q : -q;
 }
+/** The share of its value a vault keeps as cash (the program's DEPLOYED_RESERVE_BPS). */
+const RESERVE_BPS = 3_000;
 /** The most of a trade on one side the vault takes right now, in position units: a mirror of its
  *  matcher (`lean_trade` in src/processor/lean_vault.rs, `fill_caps` in src/math.rs). A queued trade
  *  over this is cut to it, and one with no room at all fills with nothing traded.
  *  `held` = the vault's own position, `buys` = the trader buys, `closing` = the trade only shrinks
- *  the trader's position (it may use the whole position limit). */
-export function vaultRoom(v: { lastNav: bigint; positionNavBps: number; fillNavBps: number; needsFlat: boolean }, held: bigint, mark: bigint, dial: number, buys: boolean, closing = false): bigint {
+ *  the trader's position (it may use the whole position limit), `equity` = the vault's money on the
+ *  engine now (its limits follow its value when that is less than at the last roll). */
+export function vaultRoom(v: { lastNav: bigint; positionNavBps: number; fillNavBps: number; needsFlat: boolean; lpAtRoll: bigint }, held: bigint, mark: bigint, dial: number, buys: boolean, closing = false, equity?: bigint): bigint {
   if (mark === 0n) return 0n;
+  const eq = equity === undefined ? v.lpAtRoll : equity > 0n ? equity : 0n;
+  const live = v.lpAtRoll ? v.lastNav - (v.lpAtRoll > eq ? v.lpAtRoll - eq : 0n) : equity === undefined ? v.lastNav : eq * 10_000n / BigInt(10_000 - RESERVE_BPS);
+  const nav = live < 0n ? 0n : live < v.lastNav ? live : v.lastNav;
   const abs = held < 0n ? -held : held;
   const shrink = held !== 0n && held > 0n === buys ? abs : 0n; // (a buy takes from a long vault)
   if (v.needsFlat) return shrink;
-  const cap = (bps: number) => ((v.lastNav * BigInt(dial > 1 ? Math.floor(bps / Math.min(dial, 4)) : bps)) / 10_000n) * POS_SCALE / mark;
+  const cap = (bps: number) => ((nav * BigInt(dial > 1 ? Math.floor(bps / Math.min(dial, 4)) : bps)) / 10_000n) * POS_SCALE / mark;
   const full = cap(v.positionNavBps), limit = closing ? full : full * 8_000n / 10_000n;
   let fill = cap(v.fillNavBps);
   if (!shrink && full > 0n) {
@@ -291,14 +297,15 @@ function rollAccounts(cranker: PublicKey, k: LeanVaultKeys, mint: PublicKey, epo
 export const harvest = (k: LeanVaultKeys, mint: PublicKey) =>
   vix([w(k.vault), r(k.dex), w(k.market), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), w(k.pool)], Buffer.from([V_HARVEST]));
 export const requireFlat = (k: LeanVaultKeys) =>
-  vix([w(k.vault), r(k.market), r(k.lp), r(k.buffer), r(k.shareMint)], Buffer.from([V_REQUIRE_FLAT]));
+  vix([w(k.vault), w(k.market), w(k.lp), r(k.buffer), r(k.shareMint), r(k.dex), r(LEAN_PROGRAM)], Buffer.from([V_REQUIRE_FLAT]));
 export const topUp = (k: LeanVaultKeys, mint: PublicKey) =>
-  vix([r(k.vault), r(k.dex), r(k.market), w(k.lp), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID)], Buffer.from([V_TOP_UP]));
+  vix([w(k.vault), r(k.dex), r(k.market), w(k.lp), w(k.buffer), w(k.dexVault), r(mint), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID)], Buffer.from([V_TOP_UP]));
 /** LeanLiquidate: `feeTo` is the caller's collateral token account; `others` = the markets of the
- *  victim's other legs; qty 0 = what makes its margin whole again. */
+ *  victim's other legs; qty 0 = what makes its margin whole again. The vault takes on a position it
+ *  does not hold the other side of only with the mark at the current median (the report). */
 export const liquidate = (k: LeanVaultKeys, mint: PublicKey, victim: PublicKey, feeTo: PublicKey, others: PublicKey[] = [], qty = 0n) =>
   vix([w(feeTo), w(k.vault), r(k.dex), w(k.market), w(victim), w(k.lp), r(k.lpOwner), w(k.liq), r(k.liqOwner), w(k.buffer), r(mint),
-    w(k.dexVault), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), ...others.map(w)], Buffer.concat([Buffer.from([V_LIQUIDATE]), u64le(qty)]));
+    w(k.dexVault), r(LEAN_PROGRAM), r(TOKEN_PROGRAM_ID), r(k.report), ...others.map(w)], Buffer.concat([Buffer.from([V_LIQUIDATE]), u64le(qty)]));
 
 /** Engine DepositCollateral: `owner` signs for `from`, into any portfolio. */
 export const engineDeposit = (dex: PublicKey, mint: PublicKey, portfolio: PublicKey, owner: PublicKey, from: PublicKey, amount: bigint) =>
@@ -359,7 +366,7 @@ export function withdrawSteps(p: LeanPortfolio | undefined, markets: Map<string,
 /** LeanWithdraw to the wallet's own token account; `legMarkets` = every market the account holds. */
 /** `record`: the wallet's track record (`recordAccounts`), required once it has one. */
 export const withdraw = (wallet: PublicKey, dex: PublicKey, mint: PublicKey, to: PublicKey, amount: bigint, legMarkets: PublicKey[], record: PublicKey[] = [], a = mainAcct(dex, wallet)) =>
-  rix([s(wallet), r(a.trader), w(a.portfolio), r(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
+  rix([s(wallet), w(a.trader), w(a.portfolio), r(dex), w(to), r(mint), w(dexVault(dex)), r(TOKEN_PROGRAM_ID), r(LEAN_PROGRAM),
     ...legMarkets.map(w), ...record.map(w)], Buffer.concat([Buffer.from([R_LEAN_WITHDRAW]), u64le(amount)]));
 /** LeanRequest (`size` + buys); `others` = the markets of the account's other legs. */
 export const request = (wallet: PublicKey, k: LeanVaultKeys, size: bigint, reduceOnly: boolean, others: PublicKey[], a = mainAcct(k.dex, wallet)) =>
@@ -385,6 +392,17 @@ export const fill = (executor: PublicKey, k: LeanVaultKeys, wallet: PublicKey, o
     w(a.portfolio), w(k.lp), r(k.lpOwner), r(k.oracle), r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM),
     ...(order ? [w(order)] : []), ...others.map(w), ...record.map(w)],
     Buffer.from([R_LEAN_FILL]));
+/** LeanUnwind: closes a trader against a vault that has waited `UNWIND_GRACE_EPOCHS` to pay its
+ *  leavers, at the current price. Open to anyone; the median and `advance` go before it. */
+export const unwind = (caller: PublicKey, k: LeanVaultKeys, wallet: PublicKey, others: PublicKey[], record: PublicKey[] = [], a = mainAcct(k.dex, wallet)) =>
+  rix([s(caller), r(k.report), r(a.trader), r(wallet), r(k.book), w(k.vault), r(k.dex), w(k.market), w(a.portfolio), w(k.lp), r(k.lpOwner), r(k.oracle),
+    r(routerAuthority()), r(VAULT_PROGRAM), r(LEAN_PROGRAM), ...others.map(w), ...record.map(w)], Buffer.from([R_LEAN_UNWIND]));
+/** The vault program's UNWIND_GRACE_EPOCHS and `unwind_allowed_slot`. */
+export const UNWIND_GRACE_EPOCHS = 6n;
+export const unwindFrom = (v: { epochStart: bigint; epochLen: bigint; flatRequired: bigint }) => {
+  const end = v.epochStart + v.epochLen;
+  return (end > v.flatRequired ? end : v.flatRequired) + v.epochLen * UNWIND_GRACE_EPOCHS;
+};
 export const requestSettle = (payer: PublicKey, k: LeanVaultKeys) =>
   rix([s(payer), w(k.vault), w(k.book), w(requestAddress(k.vault, payer, true)), r(SystemProgram.programId), r(routerAuthority()), r(VAULT_PROGRAM)],
     Buffer.from([R_REQUEST_SETTLE]));
@@ -549,6 +567,16 @@ export const statsAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.f
 export const snapAddress = (dex: PublicKey, wallet: PublicKey) => pda([Buffer.from("lean_snap"), dex.toBuffer(), wallet.toBuffer()], ROUTER_PROGRAM);
 /** What a fill or withdrawal of a wallet with a track record must name. */
 export const recordAccounts = (dex: PublicKey, wallet: PublicKey) => [statsAddress(dex, wallet), snapAddress(dex, wallet)];
+/** The markets of a record's last snapshot: a fill or withdrawal names them too (a position may have
+ *  been liquidated away since). Record accounts and these, in one list. */
+export const recordWith = (dex: PublicKey, wallet: PublicKey, snap: Uint8Array, legs: PublicKey[]) => {
+  const d = Buffer.from(snap), more: PublicKey[] = [];
+  for (let i = 0; i < d[80]; i++) {
+    const at = 88 + 56 * i, m = key(d, at);
+    if (d.readBigUInt64LE(at + 32) > 0n && !legs.some(x => x.equals(m)) && !more.some(x => x.equals(m))) more.push(m);
+  }
+  return [...recordAccounts(dex, wallet), ...more];
+};
 /** Opens `wallet`'s track record (anyone pays); `legMarkets` = every market it holds. */
 export const openStats = (payer: PublicKey, dex: PublicKey, wallet: PublicKey, legMarkets: PublicKey[]) =>
   rix([s(payer), w(traderAddress(dex, wallet)), r(wallet), w(statsAddress(dex, wallet)), r(dex), r(traderPortfolio(dex, wallet)), r(SystemProgram.programId),

@@ -450,7 +450,8 @@ fn trigger_order(v: &mut V, t: &T, index: u8, keeper: &Keypair) -> Result<u64, S
 }
 /// Fills the order's queued request at `price` (the order account at 15).
 fn fill_order(v: &mut V, t: &T, index: u8, price: u64, executor: &Keypair) {
-    let s0 = v.e.slot() + 8;
+    // (Up to 24 slots' delay after a large jump: the risk dial.)
+    let s0 = v.e.slot() + 30;
     v.e.set_slot(s0);
     advance(v, price).expect("Advance");
     for _ in 0..50 {
@@ -1169,4 +1170,461 @@ fn a_lean_maker_quote_fills_at_once_at_its_price_and_only_once() {
     assert!(v.e.send(&[to_theirs], &[&m.kp]).is_err(), "only to the maker's own account");
     v.e.send(&[to_mine], &[&m.kp]).expect("LeanMakerWithdraw");
     assert_eq!(v.e.token_balance(&mine), 100 * S);
+}
+
+// ---- found by the 2026-12-29 audit ----
+
+fn exec_kp(v: &mut V) -> Keypair {
+    let k = Keypair::new();
+    v.e.svm.airdrop(&k.pubkey(), 5_000_000_000).unwrap();
+    k
+}
+fn dex_session(v: &V, t: &T) -> Address {
+    pda(&[b"session", v.e.dex.as_ref(), t.wallet.pubkey().as_ref()], &ROUTER_ID)
+}
+/// The wallet approves a key: `max` a trade, `day` a day, a day long.
+fn open_session(v: &mut V, t: &T, max: u64, day: u64) -> Keypair {
+    let key = Keypair::new();
+    v.e.svm.airdrop(&key.pubkey(), 10_000_000_000).unwrap();
+    let mut d = vec![R_OPEN_SESSION];
+    d.extend_from_slice(key.pubkey().as_ref());
+    d.extend_from_slice(&(v.e.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp + 86_400).to_le_bytes());
+    d.extend_from_slice(&max.to_le_bytes());
+    d.extend_from_slice(&100u32.to_le_bytes());
+    d.extend_from_slice(&day.to_le_bytes());
+    d.extend_from_slice(&50u16.to_le_bytes());
+    let ix = Instruction { program_id: ROUTER_ID, accounts: vec![s(&t.wallet.pubkey()), w(&dex_session(v, t)), r(&v.e.dex), r(&SYSTEM)], data: d };
+    v.e.send(&[ix], &[&t.wallet]).expect("OpenSession");
+    key
+}
+/// `LeanTakeQuote` signed by `actor` (the wallet or its key).
+fn quote_as(v: &mut V, t: &T, actor: &Keypair, m: &Mk, size: i128, id: u64) -> Result<u64, String> {
+    let price = v.e.market(&v.market).mark;
+    let expiry = v.e.slot() + 10;
+    let asset = v.e.market(&v.market).market_id as u16;
+    let msg = quote_msg(&m.account, &t.trader, asset, size, price, expiry, id);
+    let mut d = vec![R_LEAN_TAKE_QUOTE];
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&price.to_le_bytes());
+    d.extend_from_slice(&expiry.to_le_bytes());
+    d.extend_from_slice(&id.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&actor.pubkey()), w(&t.trader), w(&t.portfolio), r(&v.e.dex), w(&v.market),
+            w(&m.account), w(&m.portfolio), r(&m.owner), r(&v.router_auth), r(&VAULT_ID), r(&lean::LEAN_PROGRAM_ID), r(&INSTRUCTIONS_SYSVAR),
+            w(&dex_session(v, t)),
+        ],
+        data: d,
+    };
+    v.e.send(&[signed(&m.kp, &msg), ix], &[actor])
+}
+fn request_as(v: &mut V, t: &T, actor: &Keypair, size: i128) -> Result<u64, String> {
+    let mut d = vec![R_LEAN_REQUEST];
+    d.extend_from_slice(&size.to_le_bytes());
+    d.push(0);
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&actor.pubkey()), w(&t.trader), r(&v.vault), w(&book(v)), w(&request_addr(v, &t.req(), false)), r(&v.market), r(&t.portfolio), r(&SYSTEM), w(&dex_session(v, t))],
+        data: d,
+    };
+    v.e.send(&[ix], &[actor])
+}
+
+/// Rule 3: a trading key opens at most its largest trade ($1,000 here), whatever it combines.
+#[test]
+fn rule3_a_key_cannot_open_more_than_its_limit() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let exec = exec_kp(&mut v);
+    let wallet = Keypair::try_from(&t.wallet.to_bytes()[..]).unwrap();
+    quote_as(&mut v, &t, &wallet, &m, 20 * S as i128, 1).expect("the wallet itself opens a 20 long ($2,000)");
+    let key = open_session(&mut v, &t, 1_000 * S, 1_000 * S);
+    v.e.next_slot();
+    assert!(request_as(&mut v, &t, &key, 20 * S as i128).is_err(), "$2,000 is over the key's limit");
+    request_as(&mut v, &t, &key, -(20 * S as i128)).expect("the key queues a close (never limited)");
+    let q = quote_as(&mut v, &t, &key, &m, -(20 * S as i128), 2);
+    println!("quote while the close is queued: {q:?}");
+    trade_queued(&mut v, &t, 100 * S, &exec);
+    let p = position(&v, &t.portfolio);
+    println!("position after the key's two closes: {p}");
+    assert!(p.unsigned_abs() * 100 <= 1_000 * S as u128, "the key opened {p} units at $100: over its $1,000 limit");
+}
+
+/// SECURITY.md: "Traders cannot cancel a queued trade". What a trader does meanwhile must not void it.
+#[test]
+fn rule2_a_queued_trade_cannot_be_voided_by_a_quote() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 300 * S);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let exec = exec_kp(&mut v);
+    let wallet = Keypair::try_from(&t.wallet.to_bytes()[..]).unwrap();
+    request(&mut v, &t, 10 * S as i128, false).expect("queues a buy of 10");
+    let q = quote_as(&mut v, &t, &wallet, &m, 21 * S as i128, 1);
+    println!("quote while a buy is queued: {q:?}");
+    let before = position(&v, &t.portfolio);
+    trade_queued(&mut v, &t, 100 * S, &exec);
+    let got = position(&v, &t.portfolio) - before;
+    assert_eq!(got, 10 * S as i128, "the queued buy traded {got}");
+}
+
+/// Rule 7: a queued close that would grow a vault that must get flat ends when it is filled.
+#[test]
+fn rule7_a_close_against_a_vault_getting_flat_ends_at_its_fill() {
+    let (mut v, lp_user, _, shares) = setup();
+    let exec = exec_kp(&mut v);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let a = open_trader(&mut v, 1_000 * S);
+    let wa = Keypair::try_from(&a.wallet.to_bytes()[..]).unwrap();
+    quote_as(&mut v, &a, &wa, &m, -(5 * S as i128), 1).expect("A short 5 against the maker");
+    let b = open_trader(&mut v, 1_000 * S);
+    trade(&mut v, &b, 20 * S as i128, 100 * S, &exec);
+    trade(&mut v, &b, 15 * S as i128, 100 * S, &exec);
+    println!("vault holds {}", position(&v, &v.lp));
+    let all = v.e.token_balance(&shares);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![s(&lp_user.pubkey()), w(&v.vault), w(&v.ticket(&lp_user.pubkey())), w(&shares), w(&v.escrow), r(&TOKEN_PROGRAM), r(&SYSTEM)],
+        data: [vec![TAG_REQUEST_WITHDRAW], all.to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[&lp_user]).expect("RequestWithdraw");
+    let s0 = v.e.slot() + 30;
+    v.e.set_slot(s0);
+    let ix = Instruction { program_id: VAULT_ID, accounts: vec![w(&v.vault), w(&v.market), w(&v.lp), r(&v.buffer), r(&v.share_mint), r(&v.e.dex), r(&lean::LEAN_PROGRAM_ID)], data: vec![TAG_REQUIRE_FLAT] };
+    v.e.send(&[ix], &[]).expect("LeanRequireFlat");
+    // A closes its short (a reduce-only request, which the router accepts now).
+    request(&mut v, &a, 5 * S as i128, true).expect("close queued");
+    let s0 = v.e.slot() + 8;
+    v.e.set_slot(s0);
+    advance(&mut v, 100 * S).expect("Advance");
+    let mut last = String::new();
+    for _ in 0..20 {
+        v.e.next_slot();
+        match fill(&mut v, &a, &exec) {
+            Ok(_) if gone(&v, &request_addr(&v, &a.req(), false)) => { last.clear(); break; }
+            Ok(_) => last = "stepping".into(),
+            Err(e) => last = e,
+        }
+    }
+    assert!(last.is_empty(), "the request is still queued after 20 fills: {last}");
+}
+
+fn expire(v: &mut V, t: &T, caller: &Keypair) -> Result<u64, String> {
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&caller.pubkey()), w(&request_addr(v, &t.req(), false)), w(&t.trader), w(&t.wallet.pubkey()), w(&book(v))],
+        data: vec![7],
+    };
+    v.e.send(&[ix], &[caller])
+}
+
+/// Rule 7: a request ends (here: expires) whatever its wallet's account has become.
+#[test]
+fn rule7_a_request_ends_whatever_its_wallet_account_is() {
+    let (mut v, _, _, _) = setup();
+    // The runtime as X1 runs it (the check of the executable flag still on; see the report).
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = exec_kp(&mut v);
+    request(&mut v, &t, S as i128, false).expect("queued");
+    let mut a = v.e.svm.get_account(&t.wallet.pubkey()).unwrap();
+    a.executable = true;
+    a.owner = Address::from_str_const("BPFLoader2111111111111111111111111111111111");
+    let r0 = v.e.svm.set_account(t.wallet.pubkey(), a);
+    println!("set executable: {r0:?}");
+    let s0 = v.e.slot() + 1_000;
+    v.e.set_slot(s0);
+    let r = expire(&mut v, &t, &exec);
+    assert!(r.is_ok(), "expiry refused: {r:?}");
+}
+
+/// Rule 7: medians nobody used do not cost a request its price: `Advance` takes the first one at or
+/// after the target out of the report's history, never a later one.
+#[test]
+fn rule7_a_median_nobody_used_does_not_hold_the_queue_up() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = exec_kp(&mut v);
+    move_mark(&mut v, 100 * S);
+    request(&mut v, &t, S as i128, false).expect("queued");
+    let x1 = router_builds().0.contains("x1");
+    let asked = v.e.slot();
+    let time = |v: &V| if x1 { v.e.slot() as i64 } else { v.e.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp };
+    // One median every 4 slots, each at its own price, and nobody advances meanwhile.
+    let mut set: Vec<(i64, u64)> = vec![(time(&v), 100 * S)];
+    for i in 1..=8u64 {
+        v.e.set_slot(asked + 4 * i);
+        set.push((time(&v), 100 * S + i * S / 100));
+    }
+    let ctx = v.report;
+    let price = set.last().unwrap().1;
+    v.report(price);
+    let mut acc = v.e.svm.get_account(&ctx).unwrap();
+    let prev = set[set.len() - 2].0;
+    acc.data[if x1 { 80 } else { 56 }..][..8].copy_from_slice(&prev.to_le_bytes());
+    acc.data.resize(88 + 250 * 24, 0);
+    for (at, p) in &set {
+        // (As `reporter::remember`: newest first.)
+        acc.data.copy_within(88..88 + 249 * 24, 88 + 24);
+        acc.data[88..96].copy_from_slice(&at.to_le_bytes());
+        acc.data[96..104].copy_from_slice(&p.to_le_bytes());
+        acc.data[104..112].copy_from_slice(&1u64.to_le_bytes());
+    }
+    v.e.svm.set_account(ctx, acc).unwrap();
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![r(&v.router_auth), r(&v.vault), w(&book(&v)), w(&v.market), r(&v.report), r(&VAULT_ID), r(&lean::LEAN_PROGRAM_ID), r(&v.oracle)],
+        data: [vec![R_ADVANCE], vec![0; 16]].concat(),
+    };
+    v.e.send(&[ix], &[]).expect("Advance out of the history");
+    for _ in 0..20 {
+        v.e.next_slot();
+        let _ = fill(&mut v, &t, &exec);
+        if gone(&v, &request_addr(&v, &t.req(), false)) { break; }
+    }
+    assert_eq!(position(&v, &t.portfolio), S as i128, "filled");
+    let mark = v.e.market(&v.market).mark;
+    assert!(mark > 100 * S && mark < price, "at an earlier median than the last one: {mark}");
+}
+
+fn place_funded(v: &mut V, t: &T, signer: &Keypair, index: u8, kind: u8, size: i128, trigger: u64, interval: i64, slices: u32, budget: u64) -> Result<u64, String> {
+    let mut d = vec![R_PLACE_ORDER, index, kind, 0];
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&trigger.to_le_bytes());
+    d.extend_from_slice(&interval.to_le_bytes());
+    d.extend_from_slice(&slices.to_le_bytes());
+    d.extend_from_slice(&0i64.to_le_bytes());
+    d.extend_from_slice(&budget.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&signer.pubkey()), w(&t.trader), r(&v.vault), r(&book(v)), w(&order_addr(v, t, index)), r(&v.market), r(&t.portfolio), r(&SYSTEM), w(&dex_session(v, t))],
+        data: d,
+    };
+    v.e.send(&[ix], &[signer])
+}
+fn lam(v: &V, k: &Address) -> u64 {
+    v.e.svm.get_balance(k).unwrap_or(0)
+}
+
+/// Rule 8 / 6: what an order's budget does not spend goes back to the wallet.
+#[test]
+fn rule8_an_orders_unspent_budget_goes_back_to_the_wallet() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = exec_kp(&mut v);
+    let wallet = Keypair::try_from(&t.wallet.to_bytes()[..]).unwrap();
+    move_mark(&mut v, 100 * S);
+    let trader0 = lam(&v, &t.trader);
+    place_funded(&mut v, &t, &wallet, 0, ORDER_LIMIT, S as i128, 101 * S, 0, 0, 200_000_000).expect("limit with a budget");
+    trigger_order(&mut v, &t, 0, &exec).expect("trigger");
+    fill_order(&mut v, &t, 0, 100 * S, &exec);
+    assert!(gone(&v, &order_addr(&v, &t, 0)), "order done");
+    trade(&mut v, &t, -(S as i128), 100 * S, &exec);
+    let to = v.e.token_account(&t.wallet.pubkey(), 0);
+    let free = v.e.portfolio(&t.portfolio).capital;
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&t.wallet.pubkey()), w(&t.trader), w(&t.portfolio), r(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID), w(&v.market)],
+        data: [vec![R_LEAN_WITHDRAW], free.to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[&t.wallet]).expect("everything withdrawn");
+    let kept = lam(&v, &t.trader) - trader0;
+    assert_eq!(kept, 0, "{kept} lamports of the budget stay in the flat, emptied trading account");
+}
+
+/// Rule 6: an order that trades nothing does not spend its budget over and over.
+#[test]
+fn rule6_an_order_that_trades_nothing_keeps_its_budget() {
+    let (mut v, _, _, _) = setup();
+    let exec = exec_kp(&mut v);
+    // The vault filled to its limit for ordinary trades (others long, the vault short).
+    for i in 0..12 {
+        let o = open_trader(&mut v, 1_000 * S);
+        trade(&mut v, &o, 20 * S as i128, 100 * S, &exec);
+        if i == 11 { println!("vault holds {}", position(&v, &v.lp)); }
+    }
+    let t = open_trader(&mut v, 1_000 * S);
+    let wallet = Keypair::try_from(&t.wallet.to_bytes()[..]).unwrap();
+    move_mark(&mut v, 100 * S);
+    place_funded(&mut v, &t, &wallet, 0, ORDER_LIMIT, S as i128, 101 * S, 0, 0, 300_000_000).expect("limit with a budget");
+    let (b0, e0) = (lam(&v, &order_addr(&v, &t, 0)), lam(&v, &exec.pubkey()));
+    let mut n = 0;
+    for _ in 0..5 {
+        if trigger_order(&mut v, &t, 0, &exec).is_err() { break; }
+        fill_order(&mut v, &t, 0, 100 * S, &exec);
+        n += 1;
+        if gone(&v, &order_addr(&v, &t, 0)) { break; }
+    }
+    let (b1, e1) = (lam(&v, &order_addr(&v, &t, 0)), lam(&v, &exec.pubkey()));
+    println!("{n} rounds, traded {}, budget {b0} -> {b1}, the keeper {e0} -> {e1}", position(&v, &t.portfolio));
+    assert!(n <= 1 || position(&v, &t.portfolio) != 0 || b1 >= b0 - 45_000_000, "{n} empty rounds in a row took {} lamports from the budget", b0 - b1);
+}
+
+/// Rule 6: a stop that closed only part of the position still protects the rest.
+#[test]
+fn rule6_a_partly_filled_stop_stays_for_the_rest() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 2_000 * S);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let exec = exec_kp(&mut v);
+    let wallet = Keypair::try_from(&t.wallet.to_bytes()[..]).unwrap();
+    quote_as(&mut v, &t, &wallet, &m, 100 * S as i128, 1).expect("long 100 against the maker");
+    place_order(&mut v, &t, 0, ORDER_STOP, true, 0, 99 * S, 0, 0).expect("stop for all of it");
+    move_mark(&mut v, 98 * S);
+    trigger_order(&mut v, &t, 0, &exec).expect("stop fires");
+    fill_order(&mut v, &t, 0, 98 * S, &exec);
+    let left = position(&v, &t.portfolio);
+    println!("left open {left}, stop removed: {}", gone(&v, &order_addr(&v, &t, 0)));
+    assert!(left == 0 || !gone(&v, &order_addr(&v, &t, 0)), "{left} units left open with no stop");
+}
+
+/// Rule 3: orders a key places are held to its size limit, also before the book's first mark.
+#[test]
+fn rule3_a_keys_order_before_the_first_mark_is_limited() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let key = open_session(&mut v, &t, 1_000 * S, 1_000 * S);
+    let r = place_funded(&mut v, &t, &key, 0, ORDER_LIMIT, 20 * S as i128, 101 * S, 0, 0, 0);
+    assert!(r.is_err(), "a $2,000 order by a key limited to $1,000 was taken");
+}
+
+/// Orders on lean need the wallet: a key's grid would trade past its day limit turn after turn.
+#[test]
+fn rule3_a_key_places_no_orders() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let key = open_session(&mut v, &t, 1_000 * S, 1_000 * S);
+    move_mark(&mut v, 100 * S);
+    let e = place_funded(&mut v, &t, &key, 0, 5, S as i128, 100 * S, S as i64, 0, 0).unwrap_err();
+    assert!(e.contains("Custom(22306)"), "SessionInvalid: {e}");
+}
+
+/// Rule 8: starting to copy on lean leaves no lamports in an account they cannot leave.
+#[test]
+fn rule8_set_copy_locks_nothing_in_the_trading_account() {
+    let (mut v, _, _, _) = setup();
+    let leader = open_trader(&mut v, 1_000 * S);
+    let f = open_trader(&mut v, 1_000 * S);
+    v.e.svm.airdrop(&f.wallet.pubkey(), 30_000_000_000).unwrap();
+    let b0 = lam(&v, &f.trader);
+    let mut d = vec![R_SET_COPY];
+    d.extend_from_slice(&10_000u32.to_le_bytes());
+    d.extend_from_slice(&0u64.to_le_bytes());
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&f.wallet.pubkey()), w(&copy_addr(&v, &f)), w(&f.trader), w(&leader.wallet.pubkey()), r(&leader.trader), r(&SYSTEM), w(&BURN)],
+        data: d,
+    };
+    v.e.send(&[ix], &[&f.wallet]).expect("SetCopy");
+    let ix = Instruction { program_id: ROUTER_ID, accounts: vec![s(&f.wallet.pubkey()), w(&copy_addr(&v, &f))], data: vec![20] };
+    v.e.send(&[ix], &[&f.wallet]).expect("StopCopy");
+    let to = v.e.token_account(&f.wallet.pubkey(), 0);
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![s(&f.wallet.pubkey()), w(&f.trader), w(&f.portfolio), r(&v.e.dex), w(&to), r(&v.e.mint), w(&lean::dex_vault(&v.e.dex).0), r(&TOKEN_PROGRAM), r(&lean::LEAN_PROGRAM_ID)],
+        data: [vec![R_LEAN_WITHDRAW], (1_000 * S).to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[&f.wallet]).expect("all withdrawn");
+    assert_eq!(lam(&v, &f.trader) - b0, 0, "lamports left behind in the trading account");
+}
+
+/// Only markets of our vaults: anyone can open one on the dex with a price key of their own.
+#[test]
+fn a_quote_on_a_market_without_a_vault_is_refused() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let ours = v.market;
+    let oracle = Keypair::new();
+    let other = v.e.create_market(&oracle, &params(), 100 * S);
+    let slot = v.e.slot();
+    v.ks[0].market = other;
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_lean_maker(&mut v, 5_000 * S)));
+    assert!(opened.is_err(), "nor a maker account on it (the helper expects LeanOpenMaker to succeed)");
+    assert!(take_quote(&mut v, &t, &m, &m.kp, 2 * S as i128, 100 * S, slot + 10, 1).is_err(), "a foreign market");
+    v.ks[0].market = ours;
+    assert_eq!(position(&v, &t.portfolio), 0);
+}
+
+fn unwind(v: &mut V, t: &T, caller: &Keypair) -> Result<u64, String> {
+    let ix = Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![
+            s(&caller.pubkey()), r(&v.report), r(&t.trader), r(&t.wallet.pubkey()), r(&book(v)), w(&v.vault), r(&v.e.dex), w(&v.market),
+            w(&t.portfolio), w(&v.lp), r(&v.lp_owner), r(&v.oracle), r(&v.router_auth), r(&VAULT_ID), r(&lean::LEAN_PROGRAM_ID),
+        ],
+        data: vec![66],
+    };
+    v.e.send(&[ix], &[caller])
+}
+
+/// A trader that stays put cannot keep the vault's leavers waiting for ever.
+#[test]
+fn a_trader_that_stays_is_closed_after_the_grace() {
+    let (mut v, lp_user, coll, shares) = setup();
+    let exec = exec_kp(&mut v);
+    let t = open_trader(&mut v, 1_000 * S);
+    trade(&mut v, &t, 10 * S as i128, 100 * S, &exec);
+    assert!(unwind(&mut v, &t, &exec).is_err(), "nobody is waiting");
+    let all = v.e.token_balance(&shares);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![s(&lp_user.pubkey()), w(&v.vault), w(&v.ticket(&lp_user.pubkey())), w(&shares), w(&v.escrow), r(&TOKEN_PROGRAM), r(&SYSTEM)],
+        data: [vec![TAG_REQUEST_WITHDRAW], all.to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[&lp_user]).expect("RequestWithdraw");
+    let at = v.e.slot() + 30;
+    v.e.set_slot(at);
+    let ix = Instruction { program_id: VAULT_ID, accounts: vec![w(&v.vault), w(&v.market), w(&v.lp), r(&v.buffer), r(&v.share_mint), r(&v.e.dex), r(&lean::LEAN_PROGRAM_ID)], data: vec![TAG_REQUIRE_FLAT] };
+    v.e.send(&[ix], &[]).expect("LeanRequireFlat");
+    v.report(100 * S);
+    let e = unwind(&mut v, &t, &exec).unwrap_err();
+    assert!(e.contains("Custom(22283)"), "TooEarly inside the grace: {e}");
+    let at = v.e.slot() + 400;
+    v.e.set_slot(at);
+    let e = unwind(&mut v, &t, &exec).unwrap_err();
+    assert!(e.contains("Custom(22286)"), "an old median: {e}");
+    v.report(103 * S);
+    let e = unwind(&mut v, &t, &exec).unwrap_err();
+    assert!(e.contains("Custom(22282)"), "the mark is not at the median: {e}");
+    advance(&mut v, 100 * S).expect("Advance");
+    let e0 = equity_of(&v, &t.portfolio);
+    unwind(&mut v, &t, &exec).expect("LeanUnwind");
+    assert_eq!(position(&v, &t.portfolio), 0);
+    assert_eq!(position(&v, &v.lp), 0);
+    println!("trader's equity {e0} -> {}", equity_of(&v, &t.portfolio));
+    assert!(e0 - equity_of(&v, &t.portfolio) <= 10 * 100 * S as i128 / 1_000, "at most the engine's 0.1% fee");
+    v.e.next_slot();
+    assert!(unwind(&mut v, &t, &exec).is_err(), "nothing left to close");
+    let _ = coll;
+}
+
+/// A position the vault holds against a maker, which nobody can close for the maker: under
+/// `needs_flat` a new trader may take it over, and nothing else.
+#[test]
+fn a_new_trader_can_take_over_what_a_closing_vault_holds() {
+    let (mut v, lp_user, _, shares) = setup();
+    let exec = exec_kp(&mut v);
+    let m = open_lean_maker(&mut v, 5_000 * S);
+    let a = open_trader(&mut v, 1_000 * S);
+    let wa = Keypair::try_from(&a.wallet.to_bytes()[..]).unwrap();
+    quote_as(&mut v, &a, &wa, &m, 5 * S as i128, 1).expect("A long 5 against the maker");
+    trade(&mut v, &a, -(5 * S as i128), 100 * S, &exec);
+    assert_eq!((position(&v, &a.portfolio), position(&v, &v.lp)), (0, 5 * S as i128));
+    let all = v.e.token_balance(&shares);
+    let ix = Instruction {
+        program_id: VAULT_ID,
+        accounts: vec![s(&lp_user.pubkey()), w(&v.vault), w(&v.ticket(&lp_user.pubkey())), w(&shares), w(&v.escrow), r(&TOKEN_PROGRAM), r(&SYSTEM)],
+        data: [vec![TAG_REQUEST_WITHDRAW], all.to_le_bytes().to_vec()].concat(),
+    };
+    v.e.send(&[ix], &[&lp_user]).unwrap();
+    let at = v.e.slot() + 30;
+    v.e.set_slot(at);
+    let ix = Instruction { program_id: VAULT_ID, accounts: vec![w(&v.vault), w(&v.market), w(&v.lp), r(&v.buffer), r(&v.share_mint), r(&v.e.dex), r(&lean::LEAN_PROGRAM_ID)], data: vec![TAG_REQUIRE_FLAT] };
+    v.e.send(&[ix], &[]).expect("LeanRequireFlat");
+    let b = open_trader(&mut v, 1_000 * S);
+    assert!(request(&mut v, &b, -(5 * S as i128), false).is_err(), "would grow the vault");
+    assert!(request(&mut v, &b, 6 * S as i128, false).is_err(), "more than it holds");
+    trade(&mut v, &b, 5 * S as i128, 100 * S, &exec);
+    assert_eq!((position(&v, &b.portfolio), position(&v, &v.lp)), (5 * S as i128, 0), "the vault is flat");
 }

@@ -245,6 +245,10 @@ export type Vault = {
   openerFeesTotal: bigint;
   /** The epoch is overdue and its withdrawals exceed the vault's cash: closing-only until flat. */
   needsFlat: boolean;
+  /** The slot it was told to get flat (0 = never). */
+  flatRequired: bigint;
+  /** A lean vault's equity on the engine at its last roll (`LeanExt::lp_at_roll`; 0 = not recorded). */
+  lpAtRoll: bigint;
   /** Unix time until which the vault takes no deposit or withdrawal requests (its epoch's
    *  settlement is queued and its price fixed); 0 when it takes them. */
   frozenUntil: number;
@@ -291,6 +295,9 @@ export function decodeVault(k: PublicKey, d: Uint8Array): Vault {
     openerFeesOwed: u64(d, v.opener_fees_owed),
     openerFeesTotal: u64(d, v.opener_fees_total),
     needsFlat: d[v.needs_flat] === 1,
+    flatRequired: u64(d, v.flat_required_slot),
+    // (A lean vault's extension is the account's last 152 bytes.)
+    lpAtRoll: d.length > 152 ? u64(d, d.length - 64) : 0n,
     frozenUntil: u32(d, v.requests_frozen_until),
   };
 }
