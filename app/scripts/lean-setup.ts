@@ -22,7 +22,8 @@ const CONFIG = process.env.LEAN_CONFIG ?? `${HERE}/../../deploy/${NETWORK}.lean.
 const conn = new Connection(process.env.RPC ?? C.RPC_URL, "confirmed");
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(
   process.env.KEYPAIR ?? `${process.env.HOME}/.config/solana/percolator-x1/deployer.json`, "utf8"))));
-const mint = C.MINT;
+/** LEAN_MINT: a throwaway dex on another coin (scripts/lean-end-drill.ts), with a LEAN_CONFIG of its own. */
+const mint = process.env.LEAN_MINT ? new PublicKey(process.env.LEAN_MINT) : C.MINT;
 const SYMBOLS = (process.env.FEEDS ?? "BTC").split(",").map(s => s.trim());
 const SEED = BigInt(Math.round(Number(process.env.SEED_USDC ?? 0) * 1e6));
 const BUFFER = BigInt(Math.round(Number(process.env.BUFFER_USDC ?? 0) * 1e6));
