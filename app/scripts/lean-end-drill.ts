@@ -86,15 +86,23 @@ for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => process.exit
 const t1 = keyFor("trader1"), t2 = keyFor("trader2"), e1 = keyFor("eth-long"), e2 = keyFor("eth-short");
 let mint: PublicKey, dex: PublicKey, btc: L.LeanVaultKeys, eth: L.LeanVaultKeys;
 const ata = (o: PublicKey, m = mint) => getAssociatedTokenAddressSync(m, o);
-const bal = async (a: PublicKey) => BigInt((await conn.getTokenAccountBalance(a).catch(() => ({ value: { amount: "0" } }))).value.amount);
-const vaultOf = async (k: L.LeanVaultKeys) => C.decodeVault(k.vault, (await conn.getAccountInfo(k.vault))!.data);
-const marketOf = async (k: L.LeanVaultKeys) => { const a = await conn.getAccountInfo(k.market); return a?.owner.equals(L.LEAN_PROGRAM) ? L.decodeMarket(a.data) : undefined; };
+/** Reads as of at least the drill's last transaction: the RPC is several nodes, one can be behind. */
+let minSlot = 0;
+async function info(k: PublicKey) {
+  for (let i = 0; ; i++) {
+    try { return await conn.getAccountInfo(k, { commitment: "confirmed", minContextSlot: minSlot }); }
+    catch (e: any) { if (i > 40 || !/Minimum context slot/.test(String(e?.message))) throw e; await sleep(0.3); }
+  }
+}
+const bal = async (a: PublicKey) => { const d = (await info(a))?.data; return d ? Buffer.from(d).readBigUInt64LE(64) : 0n; };
+const vaultOf = async (k: L.LeanVaultKeys) => C.decodeVault(k.vault, (await info(k.vault))!.data);
+const marketOf = async (k: L.LeanVaultKeys) => { const a = await info(k.market); return a?.owner.equals(L.LEAN_PROGRAM) ? L.decodeMarket(a.data) : undefined; };
 const sizeOf = async (p: PublicKey, k: L.LeanVaultKeys) => {
-  const m = await marketOf(k), l = L.decodePortfolio((await conn.getAccountInfo(p))!.data).legs.find(l => l.market.equals(k.market));
+  const m = await marketOf(k), l = L.decodePortfolio((await info(p))!.data).legs.find(l => l.market.equals(k.market));
   return m && l ? L.legSize(l, m) : 0n;
 };
 const meta = (pubkey: PublicKey, isWritable = true, isSigner = false) => ({ pubkey, isWritable, isSigner });
-const send = async (what: string, ixs: TransactionInstruction[], signers = [me]) => { const { sig } = await sendRetry(conn, what, ixs, signers); log(what, sig); };
+const send = async (what: string, ixs: TransactionInstruction[], signers = [me]) => { const { sig, slot } = await sendRetry(conn, what, ixs, signers); minSlot = Math.max(minSlot, slot); log(what, sig); };
 const request = (k: L.LeanVaultKeys, tag: number, from: PublicKey, to: PublicKey, amount: bigint) => {
   const data = Buffer.alloc(9);
   data.writeUInt8(tag, 0);
@@ -104,7 +112,7 @@ const request = (k: L.LeanVaultKeys, tag: number, from: PublicKey, to: PublicKey
 /** Waits for the epoch a request is in, then claims it. Returns the coins that came back. */
 async function settled(k: L.LeanVaultKeys, secs: number) {
   const t = L.ticketAddress(k.vault, me.publicKey);
-  const epoch = C.decodeTicket((await conn.getAccountInfo(t))!.data).epoch;
+  const epoch = C.decodeTicket((await info(t))!.data).epoch;
   await until(`epoch ${epoch} settles`, secs, async () => (await vaultOf(k)).epoch > epoch);
   const before = await bal(ata(me.publicKey));
   const shares = ata(me.publicKey, k.shareMint);
@@ -122,7 +130,7 @@ const withdraw = async (k: L.LeanVaultKeys, part: bigint) => {
 async function open(t: Keypair, k: L.LeanVaultKeys, size: bigint, usdc: bigint) {
   const p = L.traderPortfolio(dex, t.publicKey);
   if ((await conn.getBalance(t.publicKey)) < 3e9) await send("coins for a trader", [SystemProgram.transfer({ fromPubkey: me.publicKey, toPubkey: t.publicKey, lamports: 3e9 })]);
-  if (!(await conn.getAccountInfo(p))) await send("open an account", [L.openAccount(t.publicKey, dex)], [t]);
+  if (!(await info(p))) await send("open an account", [L.openAccount(t.publicKey, dex)], [t]);
   await send(`fund it with ${usdc / U}`, [L.engineDeposit(dex, mint, p, me.publicKey, ata(me.publicKey), usdc)]);
   const want = (await sizeOf(p, k)) + size;
   await send(`request ${Number(size) / 1e6}`, [L.request(t.publicKey, k, size, false, [])], [t]);
@@ -136,10 +144,10 @@ async function watchEth() {
     await sleep(15);
     try {
       // (The live ETH market stays within a few bps of the reporters' prices.)
-      const real = L.decodeMarket((await conn.getAccountInfo(new PublicKey(live.market)))!.data).mark, m = (await marketOf(eth))!;
+      const real = L.decodeMarket((await info(new PublicKey(live.market)))!.data).mark, m = (await marketOf(eth))!;
       const who = [];
       for (const [name, t] of [["long", e1], ["short", e2]] as const) {
-        const p = L.decodePortfolio((await conn.getAccountInfo(L.traderPortfolio(dex, t.publicKey)))!.data);
+        const p = L.decodePortfolio((await info(L.traderPortfolio(dex, t.publicKey)))!.data);
         const eq = Number(L.equity(p, new Map([[eth.market.toBase58(), m]]))), size = Number(await sizeOf(L.traderPortfolio(dex, t.publicKey), eth)) / 1e6, mark = Number(m.mark), mm = Number(m.mmBps) / 1e4;
         // equity(p) = eq + size x (p - mark); liquidated under mm x |size| x p.
         const at = size === 0 ? 0 : size > 0 ? (size * mark - eq) / (size * (1 - mm)) : (eq - size * mark) / (-size * (1 + mm));
@@ -226,7 +234,7 @@ async function main() {
     const got = await settled(btc, 1_800);
     log(`the leaver got ${usd(got)} for 1000 (0.5% exit fee)`);
     must(got > 960n * U && got < 1_040n * U, "the leaver is paid");
-    const left = L.decodePortfolio((await conn.getAccountInfo(p))!.data);
+    const left = L.decodePortfolio((await info(p))!.data);
     log(`the trader keeps ${usd(left.capital + left.totalLockedMm)} of 100`);
     must(left.capital + left.totalLockedMm > 70n * U, "the trader keeps its money");
   });
@@ -282,7 +290,7 @@ async function main() {
   });
   await step("the traders take their money home", async () => {
     for (const t of [t1, t2]) {
-      const p = L.decodePortfolio((await conn.getAccountInfo(L.traderPortfolio(dex, t.publicKey)))!.data);
+      const p = L.decodePortfolio((await info(L.traderPortfolio(dex, t.publicKey)))!.data);
       must(p.legs.length === 0, "no position left");
       await send(`withdraw ${usd(p.capital)}`, [createAssociatedTokenAccountIdempotentInstruction(t.publicKey, ata(t.publicKey), t.publicKey, mint), L.withdraw(t.publicKey, dex, mint, ata(t.publicKey), p.capital, [])], [t]);
     }
