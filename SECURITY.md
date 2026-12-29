@@ -46,7 +46,7 @@ On X1, hourly live drills and a watchdog cover the deployed programs. The watchd
 - **Upgrade keys.** We can still replace the programs on both networks. Before mainnet they must go behind several signers and a public delay, or be given up.
 - **Reporters.** All of them are run by us today. X1 has 5 seats and needs 3 within 1.5% of the median; Solana devnet has 2 seats and needs 1, so there one key can set the price.
 - **Liveness.** Without a keeper nothing fills, triggers or is liquidated. Without reporters there is no price; after 216,000 slots anyone can wind the market down at its last price.
-- **Partial fills.** The router cuts a queued trade to the room the vault has. The page reports it as confirmed, so check the position.
+- **Partial fills.** The router cuts a queued trade to the room the vault has. The page shows that room and warns when an order is over it.
 - **Bad debt.** A loss an account cannot pay comes out of the market's buffer. A loss that empties the buffer winds the market down.
 - **Directional risk.** The vault is the other side of every queued trade. If traders win overall, depositors lose. At its full 2× limit a 30% move costs a BTC or ETH vault 60% of its value.
 - **One maker** on X1, run by us; none on devnet.

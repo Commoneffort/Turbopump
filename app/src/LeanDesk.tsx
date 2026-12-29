@@ -72,6 +72,9 @@ type Snap = {
   sessionExpires?: number;
   /** The market's vault, as a depositor sees it. */
   vault: C.Vault;
+  /** The vault's own position, and the router's risk dial: how much it takes now (`L.vaultRoom`). */
+  vaultHeld: bigint;
+  dial: number;
   shareSupply: bigint;
   myShares: bigint;
   ticket?: C.Ticket;
@@ -83,17 +86,20 @@ const pricesCurrent = (s: Snap, at: PublicKey[]) => at.every(x => { const m = s.
 
 async function readAll(conn: Connection, k: L.LeanVaultKeys, me?: PublicKey): Promise<Snap> {
   const all = CFG.vaults.map(v => new PublicKey(v.market));
-  const res = await conn.getMultipleAccountsInfoAndContext([k.vault, k.shareMint, k.book, ...all], "confirmed");
+  const res = await conn.getMultipleAccountsInfoAndContext([k.vault, k.shareMint, k.book, k.lp, ...all], "confirmed");
   const got = res.value;
   const vault = C.decodeVault(k.vault, got[0]!.data);
   const shareSupply = Buffer.from(got[1]!.data).readBigUInt64LE(36);
   const book = got[2] ? L.decodeBook(got[2].data) : undefined;
   const markets = new Map<string, L.LeanMarket>();
-  all.forEach((m, i) => { const x = got[3 + i]; if (x) { const d = L.decodeMarket(x.data); markets.set(m.toBase58(), d); noteLeanMarket(d.marketId, symbolOf(m)); } });
+  all.forEach((m, i) => { const x = got[4 + i]; if (x) { const d = L.decodeMarket(x.data); markets.set(m.toBase58(), d); noteLeanMarket(d.marketId, symbolOf(m)); } });
   const market = markets.get(k.market.toBase58())!;
   const reqs = book?.entries.length ? await conn.getMultipleAccountsInfo(book.entries.map(e => e.request), "confirmed") : [];
   const queue = (book?.entries ?? []).flatMap((e, i) => { const a = reqs[i]; if (!a) return []; const r = L.decodeRequest(a.data); return r.kind === 1 ? [] : [{ address: e.request, r }]; });
-  const base = { market, markets, vault, shareSupply, myShares: 0n, slot: res.context.slot, queue };
+  const lpLeg = got[3] ? L.decodePortfolio(got[3].data).legs.find(l => l.market.equals(k.market)) : undefined;
+  const vaultHeld = lpLeg ? L.legSize(lpLeg, market) : 0n;
+  const dial = C.riskDial(got[2] ? C.decodeBook(new Uint8Array(got[2].data)).priceDial : 1, C.tierOfFeed(k.feedHex), Math.floor(Date.now() / 1000)).dial;
+  const base = { vaultHeld, dial, market, markets, vault, shareSupply, myShares: 0n, slot: res.context.slot, queue };
   if (!me) return { ...base, accts: [{ acct: L.mainAcct(DEX, PublicKey.default), exists: false }], walletUsdc: 0n, orders: [], hasRecord: false, keyLamports: 0 };
   const accts = [L.mainAcct(DEX, me), ...[...markets.values()].map(isoSub).filter(n => n >= 1 && n <= 255).map(n => L.isoAcct(DEX, me, n))];
   const isoHere = accts.find(a => a.sub === isoSub(market));
@@ -452,8 +458,14 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
   // Isolated: what the order needs beyond what the account holds comes from the wallet with it.
   const topUp = iso && needs > free ? Math.ceil((needs - free) * 1.02 * 100) / 100 : 0;
   const maxCoins = price > 0 && im > 0 ? (iso ? free + walletN : free) / (price * (im + fee)) : 0;
+  // What the vault takes on this side now: a queued trade over it is cut to it (a maker's quote
+  // may still take the whole of it at once).
+  const room = Number(L.vaultRoom(snap.vault, snap.vaultHeld, m.mark, snap.dial, side > 0n, reduces)) / E6;
+  const best = Math.min(maxCoins, room);
+  const each = mode === "twap" ? coins / Math.max(1, Math.round(Number(slices))) : coins;
+  const over = mode !== "protect" && mode !== "trail" && want > 0n && each > room + 1e-9;
   const setShare = (f: number) => {
-    const c = reduces ? Math.abs(heldN) * f : maxCoins * f;
+    const c = reduces ? Math.abs(heldN) * f : best * f;
     setText(c > 0 ? String(unit === "coin" ? +c.toFixed(6) : +(c * price).toFixed(2)) : "");
   };
   const others = (a.portfolio?.legs ?? []).map(l => l.market).filter(x => !x.equals(k.market));
@@ -531,7 +543,7 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
         <button className="unit" onClick={() => { setText(typed > 0 && price > 0 ? String(unit === "coin" ? +(typed * price).toFixed(2) : +(typed / price).toFixed(6)) : ""); setUnit(unit === "coin" ? "usd" : "coin"); }} title="Switch between coins and dollars">{unit === "coin" ? sym : "USD"}</button>
       </label>
       <div className="quick">
-        {[0.25, 0.5, 0.75, 1].map(f => <button key={f} disabled={reduces ? held === 0n : maxCoins === 0} onClick={() => setShare(f)} title={reduces ? `${f * 100}% of your position` : `${f * 100}% of the margin you can use`}>{f * 100}%</button>)}
+        {[0.25, 0.5, 0.75, 1].map(f => <button key={f} disabled={reduces ? held === 0n : best === 0} onClick={() => setShare(f)} title={reduces ? `${f * 100}% of your position` : `${f * 100}% of the largest order now`}>{f * 100}%</button>)}
       </div>
     </>
   );
@@ -578,7 +590,8 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
           <div><span>Fee ({Number(m.tradeFeeBps) / 100}%)</span><b className="mono">{money(notional * fee)}</b></div>
           {mode === "market" && <div><span>Position after</span><b className="mono">{Math.abs(after) < 1e-12 ? "flat" : `${after > 0 ? "long" : "short"} ${qtyN(after)} ${sym}`}</b></div>}
           {here?.liq && <div><span>Liquidation price now</span><b className="mono">{fmt(here.liq, dp)}</b></div>}
-          <div><span>Largest order now</span><b className="mono">{me && mainOf(snap).exists ? `${qtyN(maxCoins)} ${sym}` : "—"}</b></div>
+          <div><span>Largest order now</span><b className="mono">{me && mainOf(snap).exists ? `${qtyN(best)} ${sym}` : "—"}</b></div>
+          <div title="How much the vault takes on this side in one order. It takes less when its position on that side is already large."><span>Vault room to {side > 0n ? "buy" : "sell"}</span><b className="mono">{qtyN(room)} {sym}</b></div>
         </div>
       </>)}
       {me && mainOf(snap).exists && mode === "market" && (
@@ -586,6 +599,14 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
           <input value={note} onChange={e => setNote(e.target.value.slice(0, S.NOTE_MAX))} maxLength={S.NOTE_MAX} placeholder="Note to your followers (optional)" />
           {note && <em>{S.NOTE_MAX - [...note].length}</em>}
         </label>
+      )}
+      {over && (
+        <div className="copy-warn">
+          <b>{room > 0 ? `The vault has room for ${qtyN(room)} ${sym} now` : "The vault has no room on this side now"}</b>
+          <span>{mode === "market" ? `${C.X1 ? "A maker may still take the whole order at once. If none does, " : ""}${room > 0 ? "only that much fills and the rest is dropped" : "nothing is traded"}.`
+            : mode === "twap" ? "Slices larger than this are only partly filled." : "Larger orders fill in parts, as room comes free."}</span>
+          {room > 0 && mode !== "twap" && <button onClick={() => setText(String(unit === "coin" ? Math.floor(room * E6) / E6 : Math.floor(room * price * 100) / 100))}>Use {qtyN(room)} {sym}</button>}
+        </div>
       )}
       {me && snap.copy && !iso && (
         <div className="copy-warn">

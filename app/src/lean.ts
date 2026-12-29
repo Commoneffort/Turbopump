@@ -160,6 +160,28 @@ export function legSize(l: LeanLeg, m: LeanMarket): bigint {
   const q = raw === 0n ? 0n : oi >= raw ? l.rawBasis : (l.rawBasis * oi) / raw;
   return l.side === SIDE_LONG ? q : -q;
 }
+/** The most of a trade on one side the vault takes right now, in position units: a mirror of its
+ *  matcher (`lean_trade` in src/processor/lean_vault.rs, `fill_caps` in src/math.rs). A queued trade
+ *  over this is cut to it, and one with no room at all fills with nothing traded.
+ *  `held` = the vault's own position, `buys` = the trader buys, `closing` = the trade only shrinks
+ *  the trader's position (it may use the whole position limit). */
+export function vaultRoom(v: { lastNav: bigint; positionNavBps: number; fillNavBps: number; needsFlat: boolean }, held: bigint, mark: bigint, dial: number, buys: boolean, closing = false): bigint {
+  if (mark === 0n) return 0n;
+  const abs = held < 0n ? -held : held;
+  const shrink = held !== 0n && held > 0n === buys ? abs : 0n; // (a buy takes from a long vault)
+  if (v.needsFlat) return shrink;
+  const cap = (bps: number) => ((v.lastNav * BigInt(dial > 1 ? Math.floor(bps / Math.min(dial, 4)) : bps)) / 10_000n) * POS_SCALE / mark;
+  const full = cap(v.positionNavBps), limit = closing ? full : full * 8_000n / 10_000n;
+  let fill = cap(v.fillNavBps);
+  if (!shrink && full > 0n) {
+    const left = (full > abs ? full - abs : 0n) * 10_000n / full;
+    fill = fill * (left > 1_000n ? left : 1_000n) / 10_000n;
+  }
+  const left = shrink ? limit : limit > abs ? limit - abs : 0n;
+  // (A trade that shrinks the vault's position, or turns it over to at most the same size, has no cap.)
+  const open = shrink + (fill < left ? fill : left), free = shrink * 2n;
+  return open > free ? open : free;
+}
 /** A leg's PnL not yet settled (gain floored, loss rounded up, as the engine does). */
 export function legPnl(l: LeanLeg, m: LeanMarket): bigint {
   let p = l.posPnl;
