@@ -331,6 +331,8 @@ fn a_wound_down_market_pays_depositors_after_dead_legs_clear() {
         v.e.send(&[lean::clear_dead_leg(&v.market, &p)], &[]).expect("clear dead leg");
     }
     v.e.send(&[lean::resolve_market(&v.market)], &[]).expect("resolve");
+    let ix = v.harvest_ix();
+    v.e.send(&[ix], &[]).expect("its last fees first");
     v.roll_by_router(1).expect("roll after resolution");
     v.claim(&lp_user, 1, &coll, &shares).expect("claim");
     assert!(v.e.token_balance(&coll) > 9_990 * S, "depositor paid: {}", v.e.token_balance(&coll));
@@ -563,4 +565,41 @@ fn limits_follow_the_value_after_a_top_up() {
     let x = (size(&v, &t2).abs() * 230) as f64 / now as f64;
     println!("position {x:.3}x the vault's value");
     assert!(x > 1.3 && x <= 1.61, "{x}");
+}
+
+/// What is left of a resolved market's buffer becomes a reward with the last claim: the leavers are
+/// paid only after it was harvested.
+#[test]
+fn a_leaver_gets_the_returned_buffer_of_a_resolved_market() {
+    let (mut v, user, coll, shares) = funded();
+    let (o, t) = trader(&mut v, 2_000 * S);
+    v.trade(&t, &o, 40 * S as i128).unwrap();
+    let k = Keypair::new();
+    let from = v.e.token_account(&k.pubkey(), 500 * S);
+    let ix = lean::deposit_buffer(&v.e.dex, &v.e.mint, &v.market, &k.pubkey(), &from, 500 * S);
+    v.e.send(&[ix], &[&k]).unwrap();
+    v.walk(90 * S);
+    let ix = v.harvest_ix();
+    v.e.send(&[ix], &[]).unwrap();
+    let last = v.e.market(&v.market).last_oracle_slot;
+    v.e.set_slot(last + 216_001);
+    v.e.send(&[lean::start_wind_down(&v.market)], &[]).unwrap();
+    for p in [t, v.lp] {
+        v.e.refresh(&p).unwrap();
+        v.e.send(&[lean::clear_dead_leg(&v.market, &p)], &[]).unwrap();
+    }
+    v.e.send(&[lean::resolve_market(&v.market)], &[]).unwrap();
+    let all = v.e.token_balance(&shares);
+    request_withdraw(&mut v, &user, &shares, all);
+    let slot = v.e.portfolio(&v.lp).leg_slot(&v.market).unwrap() as u8;
+    v.e.send(&[lean::claim_resolved(&v.market, &v.lp, slot)], &[]).unwrap();
+    assert!(v.e.market(&v.market).reward_accrued >= 500 * S, "the buffer came back as a reward");
+    assert!(v.roll(1).is_err(), "not before the harvest");
+    let ix = v.harvest_ix();
+    v.e.send(&[ix], &[]).unwrap();
+    v.e.next_slot();
+    v.roll(1).unwrap();
+    v.claim(&user, 1, &coll, &shares).unwrap();
+    println!("leaver got {}", v.e.token_balance(&coll));
+    assert!(v.e.token_balance(&coll) > 10_800 * S);
 }

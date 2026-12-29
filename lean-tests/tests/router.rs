@@ -1628,3 +1628,28 @@ fn a_new_trader_can_take_over_what_a_closing_vault_holds() {
     trade(&mut v, &b, 5 * S as i128, 100 * S, &exec);
     assert_eq!((position(&v, &b.portfolio), position(&v, &v.lp)), (5 * S as i128, 0), "the vault is flat");
 }
+
+/// An old median is no new price: whoever saw the price move on could withdraw at the old one.
+#[test]
+fn an_old_median_is_not_a_new_price() {
+    let (mut v, _, _, _) = setup();
+    let t = open_trader(&mut v, 1_000 * S);
+    let exec = exec_kp(&mut v);
+    trade(&mut v, &t, S as i128, 100 * S, &exec);
+    let at = v.e.slot() + 5;
+    v.e.set_slot(at);
+    v.report(100 * S);
+    let at = v.e.slot() + 5_000;
+    v.e.set_slot(at);
+    let advance_ix = |v: &V| Instruction {
+        program_id: ROUTER_ID,
+        accounts: vec![r(&v.router_auth), r(&v.vault), w(&book(v)), w(&v.market), r(&v.report), r(&VAULT_ID), r(&lean::LEAN_PROGRAM_ID), r(&v.oracle)],
+        data: [vec![R_ADVANCE], vec![0; 16]].concat(),
+    };
+    let ix = advance_ix(&v);
+    let e = v.e.send(&[ix], &[]).unwrap_err();
+    assert!(e.contains("Custom(22280)"), "WrongUpdate: {e}");
+    v.report(100 * S);
+    let ix = advance_ix(&v);
+    v.e.send_new(&[ix], &[]).expect("a current one is taken");
+}

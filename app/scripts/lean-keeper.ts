@@ -156,6 +156,7 @@ async function marketsFor(pfls: L.LeanPortfolio[], known: Map<string, L.LeanMark
   return known;
 }
 
+const resolvedAt = new Map<string, number>();
 async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   const [va, ma, ba, la] = await read([k.vault, k.market, k.book, k.lp]);
   if (!va || !ba || !la) return;
@@ -231,10 +232,17 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   const over = slot >= v.epochStart + v.epochLen;
   if (over && (v.pendingDeposit > 0n || v.pendingWithdraw > 0n)) {
     if (lpSize === 0n) {
-      // (On a resolved market what it owes the vault, and its last fees, are taken first: the leavers'
-      // part is in them.)
-      const first = m.status !== L.STATUS_RESOLVED ? [] : [...(lpLeg && L.legPnl(lpLeg, m) > 0n ? [L.claimResolved(k.market, k.lp, lpLeg.slot)] : []), ...(m.rewardAccrued > 0n ? [L.harvest(k, mint)] : [])];
-      await send(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [...first, L.rollFlat(payer.publicKey, k, mint, v.epoch)], 600_000);
+      // (On a resolved market what it owes the vault is claimed first, then its last rewards: the
+      // leavers' part is in them. The rest of its bad-debt buffer becomes a reward with the last
+      // claim of all accounts, so those are waited for a while: `clearDeadLegs` sends them.)
+      if (m.status === L.STATUS_RESOLVED) {
+        const since = resolvedAt.get(k.vault.toBase58()) ?? Date.now();
+        resolvedAt.set(k.vault.toBase58(), since);
+        if (lpLeg && L.legPnl(lpLeg, m) > 0n) { await sendIfOk(`claim for the vault ${k.feedHex.slice(0, 6)}`, [L.claimResolved(k.market, k.lp, lpLeg.slot)]); return; }
+        if (m.rewardAccrued > 0n) { await sendIfOk(`last harvest ${m.rewardAccrued}`, [L.harvest(k, mint)]); return; }
+        if (m.owed > 0n && Date.now() - since < 600_000) return;
+      }
+      await send(`roll ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.rollFlat(payer.publicKey, k, mint, v.epoch)]);
     } else if (await cannotPay(k)) {
       // Close-only until it can pay (`LeanRequireFlat` succeeds only while it cannot).
       if (!v.needsFlat) await sendIfOk(`require-flat ${k.feedHex.slice(0, 6)}`, [L.requireFlat(k)]);
@@ -269,11 +277,16 @@ async function sendIfOk(label: string, ixs: TransactionInstruction[], cu = 400_0
 
 /** Whether a vault with a position open owes its leavers more than it can free (LeanRequireFlat,
  *  simulated only). */
+const payAsked = new Map<string, { at: number; cannot: boolean }>();
 async function cannotPay(k: L.LeanVaultKeys) {
+  const id = k.vault.toBase58(), had = payAsked.get(id);
+  if (had && Date.now() - had.at < 3_000) return had.cannot;
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), L.requireFlat(k));
   tx.feePayer = payer.publicKey;
   tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-  return !(await conn.simulateTransaction(tx)).value.err;
+  const cannot = !(await conn.simulateTransaction(tx)).value.err;
+  payAsked.set(id, { at: Date.now(), cannot });
+  return cannot;
 }
 
 /** Standing orders on the lean vaults: each one not waiting on a request it queued is triggered
@@ -509,6 +522,9 @@ async function scanLiquidations() {
         let done: string | null = null;
         for (const step of [[L.advance(k)], []]) done ??= await median(k.feedHex).then(ixs => sendIfOk(what, [...ixs, ...step, liq], 800_000)).catch(() => null);
         if (done || await send(what, [liq], 600_000)) break;
+        // The price may be several steps away (a market moves a limited step at a time): one now, so
+        // the next scan starts nearer.
+        await median(k.feedHex).then(ixs => sendIfOk(`price step for ${name}`, [...ixs, L.advance(k)], MARK_CU)).catch(() => null);
       }
     });
   }

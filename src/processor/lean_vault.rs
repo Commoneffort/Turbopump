@@ -895,10 +895,12 @@ fn settled(market: &AccountInfo, v: &VaultState, x: &state::LeanExt, lp: &lean::
     }
     let m = lean::market_view(&market.try_borrow_data()?)?;
     let leg = lp.leg(market.key);
-    if m.status == lean::STATUS_RESOLVED && leg.is_some_and(|l| lean::leg_pnl(l, &m) > 0) {
-        // What a resolved market still owes the LP is paid by the engine's ClaimResolved (op 17,
-        // anyone, in the same transaction if need be): before it the leavers would go without it.
-        msg!("claim the LP's gain first (ClaimResolved)");
+    if m.status == lean::STATUS_RESOLVED && (leg.is_some_and(|l| lean::leg_pnl(l, &m) > 0) || m.reward_accrued > 0) {
+        // What a resolved market still owes the LP is paid by the engine's ClaimResolved (op 17), and
+        // with the last claim what is left of its bad-debt buffer becomes a reward (`LeanHarvest`).
+        // Both are anyone's to send, in the same transaction if need be: before them the leavers
+        // would go without their part.
+        msg!("ClaimResolved and LeanHarvest first");
         return Err(VaultError::NotFlat.into());
     }
     Ok(Settled {

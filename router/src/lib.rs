@@ -2175,12 +2175,15 @@ fn advance(program_id: &Pubkey, accounts: &[AccountInfo], observation_sequence: 
         // Medians were set since the one the queue waits for: that one, out of the report's history.
         if target <= at_prev {
             let (t, p, spread) = reporter::first_at_or_after(&pyth_ai.try_borrow_data()?, target).ok_or(RouterError::WrongUpdate)?;
-            let clock = Clock::get()?;
-            // (Not one older than a request may wait: the market would take it for a new price.)
-            if (if SLOT_TIME { clock.slot as i64 } else { clock.unix_timestamp }) > t.saturating_add(grace()) {
-                return Err(RouterError::WrongUpdate.into());
-            }
             (at, at_prev, price, disagreement) = (t, target - 1, p, spread);
+        }
+    }
+    if reported && lean_x.is_some() {
+        // Never one older than a request may wait: the lean market would take it for a new price, and
+        // whoever saw the price move on could withdraw or trade at the old one.
+        let clock = Clock::get()?;
+        if (if SLOT_TIME { clock.slot as i64 } else { clock.unix_timestamp }) > at.saturating_add(grace()) {
+            return Err(RouterError::WrongUpdate.into());
         }
     }
     let (mark_at, _) = mark_times(&b);
