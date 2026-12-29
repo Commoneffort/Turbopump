@@ -4,8 +4,10 @@
 //   part 1  BTC: a trader stays while the only depositor leaves. The vault is made close-only, and
 //           after its wait anybody closes the trader (`LeanUnwind`); the depositor is paid.
 //   wait    BTC gets no price for 24 hours. ETH meanwhile holds a long and a short at high
-//           leverage under a keeper that lets its price fall behind, so a move liquidates one of
-//           them several price steps away (only if ETH moves enough).
+//           leverage, its price held still. Once the real one is past the point where one of them
+//           is liquidated by a few price steps, the price is brought just past that point, and the
+//           keeper has to step it the rest of the way (`watchEth`; about 2.6% either way. After
+//           ETH_LATE any move that liquidates will do, about 1.8%).
 //   part 2  BTC ends: wound down, a stranger's early payout refused, everybody settled by the
 //           keeper, half of the shares paid; the market is closed and gone, the other half paid.
 //           Both halves must get the same.
@@ -126,6 +128,45 @@ async function open(t: Keypair, k: L.LeanVaultKeys, size: bigint, usdc: bigint) 
   await send(`request ${Number(size) / 1e6}`, [L.request(t.publicKey, k, size, false, [])], [t]);
   await until(`a trade of ${Number(size) / 1e6}`, 240, async () => (await sizeOf(p, k)) === want, 3);
 }
+const ETH_LATE = Date.parse(process.env.ETH_LATE ?? "2026-12-30T13:00:00Z");
+async function watchEth() {
+  const live = JSON.parse(fs.readFileSync(`${HERE}/../../deploy/x1-testnet.lean.json`, "utf8")).vaults.find((v: any) => v.symbol === "ETH");
+  let said = 0;
+  while (!st.ethDone) {
+    await sleep(15);
+    try {
+      // (The live ETH market stays within a few bps of the reporters' prices.)
+      const real = L.decodeMarket((await conn.getAccountInfo(new PublicKey(live.market)))!.data).mark, m = (await marketOf(eth))!;
+      const who = [];
+      for (const [name, t] of [["long", e1], ["short", e2]] as const) {
+        const p = L.decodePortfolio((await conn.getAccountInfo(L.traderPortfolio(dex, t.publicKey)))!.data);
+        const eq = Number(L.equity(p, new Map([[eth.market.toBase58(), m]]))), size = Number(await sizeOf(L.traderPortfolio(dex, t.publicKey), eth)) / 1e6, mark = Number(m.mark), mm = Number(m.mmBps) / 1e4;
+        // equity(p) = eq + size x (p - mark); liquidated under mm x |size| x p.
+        const at = size === 0 ? 0 : size > 0 ? (size * mark - eq) / (size * (1 - mm)) : (eq - size * mark) / (-size * (1 + mm));
+        who.push({ name, size, at, past: size === 0 ? -1 : size > 0 ? at / Number(real) - 1 : Number(real) / at - 1 });
+      }
+      if (Date.now() - said > 3_600_000) { said = Date.now(); log(`ETH really ${usd(real)}, held at ${usd(m.mark)}; liquidated at ${who.map(w => `${w.name} ${(w.at / 1e6).toFixed(2)}`).join(", ")}`); }
+      const step1 = Number(m.maxMoveBps) / 1e4, far = Date.now() > ETH_LATE ? 0.0005 : 1.5 * step1;
+      const hit = who.find(w => w.past > far);
+      if (!hit) continue;
+      const portfolio = L.traderPortfolio(dex, (hit.name === "long" ? e1 : e2).publicKey), before = await sizeOf(portfolio, eth);
+      log(`ETH really ${usd(real)}: the ${hit.name} (size ${hit.size}) is due at ${(hit.at / 1e6).toFixed(2)}; the price goes there step by step`);
+      for (let i = 0; i < 12; i++) {
+        const now = Number((await marketOf(eth))!.mark);
+        if (hit.name === "long" ? now < hit.at : now > hit.at) break;
+        await C.loadReporterSet(conn).catch(() => {});
+        await send(`price step from ${(now / 1e6).toFixed(2)}`, [C.aggregatePrice(me.publicKey, eth.feedHex), L.advance(eth)]);
+      }
+      const mark = (await marketOf(eth))!.mark;
+      log(`now at ${usd(mark)}, ${(Math.abs(Number(real) / Number(mark) - 1) / step1).toFixed(1)} steps behind: the keeper's turn`);
+      await until("the liquidation", 600, async () => (await sizeOf(portfolio, eth)) !== before, 4);
+      const end = (await marketOf(eth))!;
+      log(`PASS the ${hit.name} was liquidated: ${before} -> ${await sizeOf(portfolio, eth)} at ${usd(end.mark)}, vault now holds ${await sizeOf(eth.lp, eth)}`);
+      st.ethDone = true;
+      save();
+    } catch (e: any) { log(`(ETH: ${String(e?.message ?? e).slice(0, 160)})`); }
+  }
+}
 async function simulate(ixs: TransactionInstruction[]) {
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ...ixs);
   tx.feePayer = me.publicKey;
@@ -152,7 +193,8 @@ async function main() {
 
   const part2 = st.done.includes("BTC left without a price");
   if (!part2) keeper("btc", { FOLLOW_BPS: "15" });
-  if (!st.done.includes("ETH set aside")) keeper("eth", { FOLLOW_BPS: "1000000", HELD_MARK_SECS: "900", KEEP_FRESH_SLOTS: "100000" });
+  if (!st.done.includes("ETH set aside")) keeper("eth", { FOLLOW_BPS: "1000000", HELD_MARK_SECS: "100000000", KEEP_FRESH_SLOTS: "1000000000" });
+  if (!st.done.includes("ETH set aside")) void watchEth();
 
   await step("deposits", async () => { await deposit(btc, 1_000n * U); await deposit(eth, 1_000n * U); });
   await step("first epochs", async () => { await settled(btc, 1_500); await settled(eth, 1_500); });
