@@ -162,7 +162,7 @@ export default function Docs() {
           <li><b>Fill.</b> Anyone may carry it out and earns the request's bond. The vault takes the other side.</li>
           <li><b>No backing out.</b> A request cannot be cancelled, or people would cancel the ones that turned out badly. If nobody fills it within about {ROUTER_GRACE_SECS} seconds of its target it expires and nothing is traded.</li>
         </ol>
-        <p><b>How long it takes.</b> {X1 ? "About 2 to 3 seconds from sending to filled." : "Several seconds at best: the wait is 4 to 6 seconds, and the public devnet connection adds more, sometimes much more (20 to 45 seconds in our own test over it)."}</p>
+        <p><b>How long it takes.</b> {X1 ? "About 1.5 seconds from sending to filled." : "Several seconds at best: the wait is 4 to 6 seconds, and the public devnet connection adds more, sometimes much more (20 to 45 seconds in our own test over it)."}</p>
         <p><b>What you pay.</b> The vault fills 0.10% away from the index price, and 0.05% more when the trade makes the vault's own position bigger. The 0.05% trade fee comes on top. Example: a $100 trade costs $0.15 when it brings the vault back toward zero and $0.20 when it does not.</p>
         <p>
           <b>Bond and deposit.</b> A request carries a bond of {coin("0.02", "0.002")}, which pays whoever fills it, and a deposit of 0.10% of
@@ -457,7 +457,7 @@ NETWORK=x1-testnet RPC=https://rpc.testnet.x1.xyz KEYPAIR=~/my-key.json npx tsx 
           <tbody>
             <tr><td>Markets</td><td>BTC, ETH, SOL</td><td>BTC, ETH, SOL</td></tr>
             <tr><td>Wait before a queued trade's price</td><td>3 slots (about a second), on a 2-slot grid</td><td>4 seconds, on a 2-second grid</td></tr>
-            <tr><td>Queued trade, sent to filled</td><td>About 2 to 3 seconds</td><td>Slower, limited by the public connection</td></tr>
+            <tr><td>Queued trade, sent to filled</td><td>About 1.5 seconds</td><td>Slower, limited by the public connection</td></tr>
             <tr><td>Instant trades</td><td>Yes</td><td>Not yet: no maker there</td></tr>
             <tr><td>One-click trading</td><td>Yes</td><td>Yes, through the queue</td></tr>
             <tr><td>Price reporters</td><td>5 seated, 3 must agree</td><td>2 seated, 1 is enough</td></tr>
@@ -493,8 +493,8 @@ NETWORK=x1-testnet RPC=https://rpc.testnet.x1.xyz KEYPAIR=~/my-key.json npx tsx 
           Until December 2026 Turbopump ran on Percolator v16, written in Rust, with our own changes to it for speed. Trading moved
           to Lean v2 on 6 December, and the v16 markets were retired on both networks on 28 December: nothing fills there
           or moves their prices any more. A few things went with them: the Strategies, Execution and Health pages, ladder, pair and
-          cross-market orders, the holding fee, the loss cover and the stock and metal markets. The Telegram alerts bot has not been
-          moved to Lean yet and does not see Lean trades.
+          cross-market orders, the holding fee, the loss cover and the stock and metal markets. The Telegram alerts bot
+          moved to Lean on 29 December.
         </p>
 
         <h2 id="faq">FAQ</h2>

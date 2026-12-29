@@ -1,19 +1,26 @@
 // Telegram alerts for traders. Anyone can talk to the bot (the one in ~/.config/percolator/alerts.env):
-//   /watch <wallet>    alerts for that wallet's trading account: each fill, a margin running thin, a liquidation
+//   /watch <wallet>    alerts for that wallet's Lean trading accounts (the main one and its isolated ones):
+//                      each fill, a margin running thin, a liquidation
 //   /unwatch <wallet>  stop;   /list   what this chat watches;   /help
 // It only reads public accounts, holds no keys and cannot trade. Subscriptions are kept in
 // deploy/logs/alerts-subs-<network>.json.
 //
 //   NETWORK=x1-testnet npx tsx scripts/alerts-bot.ts
+//   DRY_WATCH=<wallet>,<wallet> ...   a test: prints the alerts for these wallets, never talks to Telegram
 import fs from "fs";
 import { Connection, PublicKey } from "@solana/web3.js";
 import * as C from "../src/chain";
-import * as S from "../src/social";
+import * as L from "../src/lean";
+import { LEAN, LEAN_DEX } from "../src/leanConfig";
 
 const ENV_FILE = `${process.env.HOME}/.config/percolator/alerts.env`;
 const env = Object.fromEntries((fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, "utf8") : "").split("\n").map(l => l.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/)).filter(Boolean).map(m => [m![1], m![2]]));
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? env.TELEGRAM_BOT_TOKEN;
-if (!TOKEN) { console.log(`no TELEGRAM_BOT_TOKEN in ${ENV_FILE}`); process.exit(1); }
+const DRY = process.env.DRY_WATCH?.split(",").map(x => x.trim()).filter(Boolean);
+if (!TOKEN && !DRY) { console.log(`no TELEGRAM_BOT_TOKEN in ${ENV_FILE}`); process.exit(1); }
+if (!LEAN || !LEAN_DEX) { console.log(`no Lean markets on ${C.NETWORK}`); process.exit(1); }
+const dex = LEAN_DEX;
+const MARKETS = LEAN.vaults.map(v => ({ symbol: v.symbol, key: new PublicKey(v.market) }));
 const conn = new Connection(process.env.RPC ?? C.RPC_URL, { commitment: "confirmed" });
 const SUBS = `../deploy/logs/alerts-subs-${C.X1 ? "x1" : "devnet"}.json`;
 const PAGE = process.env.PAGE_URL ?? "https://turbopumpx.vercel.app";
@@ -21,14 +28,14 @@ const THIN = 1.25; // warn when equity is under 1.25x the liquidation level
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 type Subs = { offset: number; chats: Record<string, string[]> };
-const subs: Subs = fs.existsSync(SUBS) ? JSON.parse(fs.readFileSync(SUBS, "utf8")) : { offset: 0, chats: {} };
+const subs: Subs = DRY ? { offset: 0, chats: { dry: DRY } } : fs.existsSync(SUBS) ? JSON.parse(fs.readFileSync(SUBS, "utf8")) : { offset: 0, chats: {} };
 const save = () => fs.writeFileSync(SUBS, JSON.stringify(subs, null, 1));
 
 async function tg(method: string, body: object) {
   const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
   return r.json();
 }
-const say = (chat: string, text: string) => tg("sendMessage", { chat_id: chat, text, disable_web_page_preview: true }).catch(e => log("send failed", String(e).slice(0, 80)));
+const say = async (chat: string, text: string) => DRY ? log(`[${chat}]`, text.replace(/\n/g, " | ")) : tg("sendMessage", { chat_id: chat, text, disable_web_page_preview: true }).catch(e => log("send failed", String(e).slice(0, 80)));
 
 const HELP = `Turbopump alerts (${C.NETWORK_NAME}). I read the chain and tell you when something happens to a trading account:\n` +
   `• a fill (market, limit, stop, take-profit, copy)\n• its margin running thin (under ${THIN}x the liquidation level)\n• a liquidation\n\n` +
@@ -54,7 +61,7 @@ async function commands() {
           if (cmd === "/watch") {
             if (list.length >= 10) { await say(chat, "At most 10 wallets per chat."); continue; }
             if (!list.includes(k)) list.push(k);
-            await say(chat, `Watching ${k.slice(0, 4)}…${k.slice(-4)}. ${(await conn.getAccountInfo(C.routerPortfolio(w))) ? "" : "It has no trading account yet; alerts start with its first trade."}`);
+            await say(chat, `Watching ${k.slice(0, 4)}…${k.slice(-4)}. ${(await conn.getAccountInfo(L.traderPortfolio(dex, w))) ? "" : "It has no trading account yet; alerts start with its first trade."}`);
           } else {
             subs.chats[chat] = list.filter(x => x !== k);
             await say(chat, `Stopped watching ${k.slice(0, 4)}…${k.slice(-4)}.`);
@@ -74,52 +81,76 @@ async function commands() {
   }
 }
 
-// Per wallet: the trade count last seen, and when it was last warned about its margin.
-const seen = new Map<string, { trades: number; warnedAt: number; liquidatable: boolean }>();
-let symbols = new Map<number, string>(), symbolsAt = 0;
+// Per trading account: its position in each market when last read, whether it was under its
+// liquidation level, and when it was last warned. The first read only notes what is there.
+type Seen = { sizes: Map<string, bigint>; liquidatable: boolean };
+const seen = new Map<string, Seen>();
+const warnedAt = new Map<string, number>();
+const EVERY_MS = 10_000;
+/** A wallet's isolated accounts can be any of 255: they are looked for once a minute. */
+const ISO_SCAN_MS = 60_000;
+const isolated = new Map<string, { at: number; accts: L.LeanAcct[] }>();
+
+async function many(keys: PublicKey[]) {
+  const out = [];
+  for (let i = 0; i < keys.length; i += 100) out.push(...await conn.getMultipleAccountsInfo(keys.slice(i, i + 100)));
+  return out;
+}
+async function accountsOf(w: string): Promise<L.LeanAcct[]> {
+  const had = isolated.get(w), wallet = new PublicKey(w);
+  if (had && Date.now() - had.at < ISO_SCAN_MS) return [L.mainAcct(dex, wallet), ...had.accts];
+  // (Addresses are derived once: 255 of them take a moment.)
+  const all = isoAll.get(w) ?? Array.from({ length: 255 }, (_, i) => L.isoAcct(dex, wallet, i + 1));
+  isoAll.set(w, all);
+  const found = await many(all.map(a => a.portfolio));
+  const accts = all.filter((_, i) => found[i]);
+  isolated.set(w, { at: Date.now(), accts });
+  return [L.mainAcct(dex, wallet), ...accts];
+}
+const isoAll = new Map<string, L.LeanAcct[]>();
+
+const usd = (x: bigint) => (Number(x) / 1e6).toFixed(2);
+const qty = (x: bigint) => String(Number(x < 0n ? -x : x) / 1e6);
+const side = (x: bigint) => (x === 0n ? "flat" : `${x > 0n ? "long" : "short"} ${qty(x)}`);
 
 async function check() {
   const wallets = [...new Set(Object.values(subs.chats).flat())];
   if (!wallets.length) return;
-  if (Date.now() - symbolsAt > 600_000) {
-    symbols = new Map((await C.listVaults(conn)).filter(v => v.canonical).map(v => [v.assetIndex, v.feed?.symbol ?? `#${v.assetIndex}`]));
-    symbolsAt = Date.now();
-    await C.fetchTiers(conn).catch(() => {});
-  }
-  const keys = wallets.flatMap(w => [C.routerPortfolio(new PublicKey(w)), C.statsAddress(new PublicKey(w))]);
-  const [m, ...accs] = await conn.getMultipleAccountsInfo([C.MARKET, ...keys]);
-  if (!m) return;
-  const market = new Uint8Array(m.data);
-  for (const [i, w] of wallets.entries()) {
-    const pf = accs[2 * i], st = accs[2 * i + 1];
+  const accts = (await Promise.all(wallets.map(async w => (await accountsOf(w)).map(a => ({ w, a }))))).flat();
+  // (The markets are read with the first accounts, in one call.)
+  const read = await many([...MARKETS.map(m => m.key), ...accts.map(x => x.a.portfolio)]);
+  const markets = new Map<string, L.LeanMarket>();
+  MARKETS.forEach((m, i) => { if (read[i]) markets.set(m.key.toBase58(), L.decodeMarket(read[i]!.data)); });
+  if (markets.size < MARKETS.length) return;
+  for (const [i, { w, a }] of accts.entries()) {
+    const info = read[MARKETS.length + i], id = a.portfolio.toBase58();
     const chats = Object.entries(subs.chats).filter(([, l]) => l.includes(w)).map(([c]) => c);
-    const tell = (text: string) => Promise.all(chats.map(c => say(c, `${w.slice(0, 4)}…${w.slice(-4)}: ${text}\n${PAGE}/#/trader/${w}`)));
-    const prev = seen.get(w);
-    const now = { trades: 0, warnedAt: prev?.warnedAt ?? 0, liquidatable: false };
-    if (st) {
-      const s = S.decodeStats(new Uint8Array(st.data));
-      now.trades = s.trades;
-      if (prev && s.trades > prev.trades) {
-        const fresh = s.fills.slice(-Math.min(s.trades - prev.trades, 5));
-        for (const f of fresh) await tell(`filled ${f.size > 0 ? "buy" : "sell"} ${Math.abs(f.size)} ${symbols.get(f.asset) ?? ""} at $${f.price.toLocaleString(undefined, { maximumFractionDigits: 6 })}`);
-      }
+    const tell = (text: string) => Promise.all(chats.map(c => say(c, `${w.slice(0, 4)}…${w.slice(-4)}${a.sub ? " (isolated)" : ""}: ${text}\n${PAGE}/#/trader/${w}`)));
+    const prev = seen.get(id);
+    if (!info) { seen.set(id, { sizes: new Map(), liquidatable: false }); continue; }
+    const p = L.decodePortfolio(info.data);
+    const sizes = new Map(p.legs.map(l => [l.market.toBase58(), markets.has(l.market.toBase58()) ? L.legSize(l, markets.get(l.market.toBase58())!) : 0n]));
+    const eq = L.equity(p, markets), mm = L.maintenance(p, markets);
+    const now: Seen = { sizes, liquidatable: mm > 0n && eq < mm };
+    seen.set(id, now); // (before the messages: one that fails is not sent again every pass)
+    if (prev) for (const m of MARKETS) {
+      const key = m.key.toBase58(), before = prev.sizes.get(key) ?? 0n, after = sizes.get(key) ?? 0n, diff = after - before;
+      const mark = markets.get(key)!.mark;
+      // (A cent or less is the engine's rounding, not a trade.)
+      if ((diff < 0n ? -diff : diff) * mark / 1_000_000n <= 10_000n) continue;
+      await tell(`${prev.liquidatable ? "liquidation: " : ""}${diff > 0n ? "bought" : "sold"} ${qty(diff)} ${m.symbol} at about $${(Number(mark) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })}. Position now: ${side(after)}${after ? ` ${m.symbol}` : ""}`);
     }
-    if (pf) {
-      const h = C.accountHealth(market, new Uint8Array(pf.data));
-      now.liquidatable = h.liquidatable;
-      if (h.liquidatable && !prev?.liquidatable) await tell(`below the liquidation level: its positions are being closed (equity $${(Number(h.equity) / 1e6).toFixed(2)})`);
-      else if (h.notional > 0n && h.floor > 0n && Number(h.equity) < Number(h.floor) * THIN && Date.now() - now.warnedAt > 30 * 60_000) {
-        now.warnedAt = Date.now();
-        await tell(`margin thin: equity $${(Number(h.equity) / 1e6).toFixed(2)}, liquidated below $${(Number(h.floor) / 1e6).toFixed(2)}. Add collateral or reduce the position.`);
-      }
+    if (now.liquidatable && !prev?.liquidatable) await tell(`below the liquidation level: its positions are being closed (equity $${usd(eq)}, needed $${usd(mm)})`);
+    else if (!now.liquidatable && mm > 0n && Number(eq) < Number(mm) * THIN && Date.now() - (warnedAt.get(id) ?? 0) > 30 * 60_000) {
+      warnedAt.set(id, Date.now());
+      await tell(`margin thin: equity $${usd(eq)}, liquidated below $${usd(mm)}. Add collateral or reduce the position.`);
     }
-    seen.set(w, now);
   }
 }
 
 log("alerts bot on", C.NETWORK_NAME, "watching", Object.values(subs.chats).flat().length, "wallet(s)");
-commands();
+if (!DRY) commands();
 for (;;) {
   await check().catch(e => log("check", String(e?.message ?? e).slice(0, 120)));
-  await new Promise(r => setTimeout(r, 15_000));
+  await new Promise(r => setTimeout(r, EVERY_MS));
 }

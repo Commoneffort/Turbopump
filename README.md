@@ -11,7 +11,7 @@ Each market has a vault: a pool of depositors' money that takes the other side o
 | | X1 testnet | Solana devnet |
 |---|---|---|
 | Markets | BTC, ETH, SOL | BTC, ETH, SOL |
-| Queued trade | Price at least 3 slots after it lands; about 2 to 3 s from sent to filled | Price at least 4 s after it lands; slower over the public RPC |
+| Queued trade | Price at least 3 slots after it lands; about 1.5 s from sent to filled | Price at least 4 s after it lands; slower over the public RPC |
 | Instant trade (a maker's signed quote) | About 0.3 to 0.6 s from asking to filled | Not yet: no maker there |
 | One-click trading | Yes | Yes, through the queue |
 | Price | Median of 5 reporters, 3 must agree | Median of 2 reporters, 1 is enough |

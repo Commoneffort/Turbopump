@@ -184,9 +184,21 @@ public RPC (as "Run the keeper yourself" above) passed the market, record and or
   LEAN_POST_KEY=../keys/witness-keypair.json FEEDS=BTC,ETH,SOL SEED_USDC=300 npx tsx scripts/lean-setup.ts`.
 - Not yet on devnet: maker quotes (the maker is not set up there) and the hourly soak.
 
+## Speed and room (X1, since 2026-12-29)
+
+- The keeper's fast lane (`fastLane` in `scripts/lean-keeper.ts`) sends the median, the price and
+  the fill in one transaction as soon as a request's slot comes, without simulating or waiting for
+  a confirmation. Its log line: `done <id> size <n> in <slots> slots, <n> tries`. 3 or 4 slots is
+  the router's own minimum wait. Devnet still uses the older path (its waits are in seconds).
+- A full vault fills orders with nothing traded ("fill over the vault's limits"). A limit or grid
+  order that got nothing is tried again after 20 s. To add room:
+  `DEPOSIT=BTC:2000 npx tsx scripts/lean-deposit.ts`, then `CLAIM=BTC` after the epoch settles.
+- Telegram alerts (`scripts/alerts-bot.ts`, X1): fills are seen as position changes, every 10 s.
+  Test without messaging anyone: `DRY_WATCH=<wallet> npx tsx scripts/alerts-bot.ts`.
+
 ## Not yet on lean
 
-The Telegram alerts bot (`scripts/alerts-bot.ts` reads v16 accounts only), the vaults' loss cover,
+The vaults' loss cover,
 retiring an idle market, and the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
 testnet tops keys up for free). Forced close goes through `LeanLiquidate` instead of v16's
 `RequestClose`.

@@ -151,18 +151,19 @@ async function tickVault(k: L.LeanVaultKeys, slot: bigint) {
   // keeper does it in the advance's own transaction. The router takes a newer median while the
   // earliest target is still ahead of it, then only the first one at or after that target
   // (router `advance`); refused attempts fail in simulation and cost nothing.
+  // (In slot time the fast lane below does this; here only what nobody filled is expired.)
   if (book.entries.length) {
     const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
     // (Without slot time a target is a unix time: a price for it exists only once it has passed.)
     const due = C.SLOT_TIME || BigInt(Math.floor(Date.now() / 1000)) >= BigInt(earliest);
-    if (due && !L.markAtTarget(book, earliest) && BigInt(book.markPublish) < BigInt(earliest))
+    if (due && !C.SLOT_TIME && !L.markAtTarget(book, earliest) && BigInt(book.markPublish) < BigInt(earliest))
       await send(`advance ${k.feedHex.slice(0, 6)}`, [...(await median(k.feedHex)), L.advance(k)]);
     const reqs = await read(book.entries.map(e => e.request));
     for (let i = 0; i < book.entries.length; i++) {
       const e = book.entries[i], ra2 = reqs[i];
       if (!ra2) continue;
       const r = L.decodeRequest(ra2.data);
-      if (L.markAtTarget(book, e.target)) {
+      if (L.markAtTarget(book, e.target) && !C.SLOT_TIME) {
         if (r.kind === 1) {
           await send(`settle ${k.feedHex.slice(0, 6)} epoch ${v.epoch}`, [L.settle(payer.publicKey, r.wallet, k, mint, v.epoch)]);
         } else if (r.kind === 0 || r.kind === 2 || r.kind === 3) {
@@ -237,6 +238,10 @@ async function sendIfOk(label: string, ixs: TransactionInstruction[]) {
 /** An idle market's price is refreshed at this age (slots), well inside L.PRICE_MAX_AGE. */
 const KEEP_FRESH_SLOTS = BigInt(process.env.KEEP_FRESH_SLOTS ?? 600);
 let lastOrders = 0;
+/** When a limit or grid order was last queued, and what was left of it: one that came back with
+ *  nothing traded (the vault has no room, say) waits a little instead of paying for a try each scan. */
+const queuedAs = new Map<string, { size: bigint; at: number }>();
+const ORDER_RETRY_MS = 20_000;
 const ORDER_SCAN_MS = Number(process.env.ORDER_SCAN_MS ?? 2_000);
 async function scanOrders() {
   if (Date.now() - lastOrders < ORDER_SCAN_MS) return;
@@ -250,9 +255,11 @@ async function scanOrders() {
       if (o.queuedId !== 0n) continue;
       const acct = acctFor(o.wallet, k.vault, a.pubkey, "order", o.index);
       if (!acct) continue;
+      const oid = a.pubkey.toBase58(), last = queuedAs.get(oid);
+      if ((o.kind === L.ORDER_LIMIT || o.kind === L.ORDER_GRID) && last?.size === o.size && Date.now() - last.at < ORDER_RETRY_MS) continue;
       const [pa] = await read([acct.portfolio]);
       const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
-      await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)}${acct.sub ? ` (isolated ${acct.sub})` : ""} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others, acct)]);
+      if (await sendIfOk(`trigger order ${o.index} of ${o.wallet.toBase58().slice(0, 6)}${acct.sub ? ` (isolated ${acct.sub})` : ""} (kind ${o.kind})`, [L.triggerOrder(payer.publicKey, k, o.wallet, o.index, others, acct)])) queuedAs.set(oid, { size: o.size, at: Date.now() });
     }
   }
 }
@@ -372,6 +379,106 @@ async function clearDeadLegs() {
   }
 }
 
+// ---- the fast lane (slot time): the median, the mark and the fill in one transaction, sent so that
+// it lands in the slot a request's price is due. It watches the books at `processed` and never
+// waits for a confirmation: what the next read of the book shows decides what is sent next. A try
+// that lands too early, or after someone else's, fails as a whole and changes nothing.
+const WATCH_MS = Number(process.env.WATCH_MS ?? 250), BUSY_MS = Number(process.env.BUSY_MS ?? 130);
+/** What a transaction asks for (X1 charges for it): measured, a fill with the price takes 105k to 190k. */
+const FILL_CU = Number(process.env.FILL_CU ?? 260_000);
+const TX_MAX = 1232;
+let recentHash: { hash: string; at: number } | undefined;
+async function blockhash() {
+  if (!recentHash || Date.now() - recentHash.at > 5_000) recentHash = { hash: (await conn.getLatestBlockhash("confirmed")).blockhash, at: Date.now() };
+  return recentHash.hash;
+}
+let nonce = 0;
+/** Signs and sends without simulating or waiting. The compute limit differs a little every time, so
+ *  a repeat is a new transaction. False when it does not fit in one. */
+async function fire(ixs: TransactionInstruction[]): Promise<boolean> {
+  const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: FILL_CU + (nonce++ % 500) }), ...ixs);
+  tx.feePayer = payer.publicKey;
+  tx.recentBlockhash = await blockhash();
+  if (tx.compileMessage().serialize().length + 65 > TX_MAX) return false;
+  tx.sign(payer, ...signersFor(ixs));
+  await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries: 0 });
+  return true;
+}
+type Job = { fill?: TransactionInstruction; settle?: PublicKey; label: string; first: number; tries: number; sentAt: number; checked?: boolean };
+/** Requests seen waiting, by address and id. */
+const jobs = new Map<string, Job>();
+async function jobFor(k: L.LeanVaultKeys, e: L.BookEntry, slot: number): Promise<Job | undefined> {
+  const id = `${e.request.toBase58()}:${e.id}`;
+  const had = jobs.get(id);
+  // (Its accounts are read again after a few tries: the wallet may have opened a record meanwhile.)
+  if (had && had.tries % 6 !== 5) return had;
+  const ra = await conn.getAccountInfo(e.request, "processed");
+  if (!ra) return had;
+  const r = L.decodeRequest(ra.data);
+  const job: Job = { label: `${r.id} size ${r.size}`, first: had?.first ?? slot, tries: had?.tries ?? 0, sentAt: had?.sentAt ?? 0 };
+  if (r.kind === 1) Object.assign(job, { settle: r.wallet, label: "settlement" });
+  else {
+    const acct = acctFor(r.wallet, k.vault, e.request, "request");
+    if (!acct) return undefined;
+    const [pa, snap] = await conn.getMultipleAccountsInfo([acct.portfolio, L.snapAddress(dex, r.wallet)], "processed");
+    const others = pa ? L.decodePortfolio(pa.data).legs.map(l => l.market).filter(x => !x.equals(k.market)) : [];
+    const order = r.kind === 2 ? L.orderAddress(k.vault, acct.owner, r.orderIndex) : undefined;
+    job.fill = L.fill(payer.publicKey, k, r.wallet, others, order, snap && !acct.sub ? L.recordAccounts(dex, r.wallet) : [], acct);
+  }
+  jobs.set(id, job);
+  return job;
+}
+/** A settlement's instruction: it names the vault's epoch, read when it is due. */
+async function settleIx(k: L.LeanVaultKeys, wallet: PublicKey) {
+  const va = await conn.getAccountInfo(k.vault, "processed");
+  return va ? L.settle(payer.publicKey, wallet, k, mint, C.decodeVault(k.vault, va.data).epoch) : undefined;
+}
+async function serve(k: L.LeanVaultKeys, book: ReturnType<typeof L.decodeBook>, slot: number) {
+  const earliest = book.entries.reduce((a, e) => (e.target < a ? e.target : a), book.entries[0].target);
+  const ready = L.markAtTarget(book, earliest);
+  const list = book.entries.filter(e => (ready ? L.markAtTarget(book, e.target) : e.target === earliest)).slice(0, 6);
+  await Promise.all(list.map(async (e, i) => {
+    const job = await jobFor(k, e, slot);
+    // A read is a slot or so behind, and what is sent now lands one or two slots later. The price
+    // is taken by the first request's transaction; the others follow once the mark holds it.
+    if (!job || slot < Number(earliest) - 1 || (!ready && i > 0)) return;
+    if (slot - job.sentAt < (ready ? 2 : 1) || (job.tries > 12 && slot - job.sentAt < 10)) return;
+    job.sentAt = slot;
+    const n = job.tries++;
+    if (ready) {
+      const ix = job.settle ? await settleIx(k, job.settle) : job.fill;
+      if (ix) await fire([ix]);
+      return;
+    }
+    // Every fourth try takes the median as it stands: one somebody else set may be the price
+    // this request is due, and setting a newer one over it would lose it.
+    const price = [...(n % 4 === 3 ? [] : await median(k.feedHex)), L.advance(k)];
+    if (job.settle || !await fire([...price, job.fill!])) await fire(price);
+  }));
+}
+async function fastLane() {
+  const busy = new Set<number>();
+  for (;;) {
+    let waiting = false;
+    try {
+      const res = await conn.getMultipleAccountsInfoAndContext(keys.map(k => k.book), "processed");
+      const open = new Set<string>();
+      res.value.forEach((a, i) => {
+        if (!a) return;
+        const book = L.decodeBook(a.data);
+        book.entries.forEach(e => open.add(`${e.request.toBase58()}:${e.id}`));
+        if (!book.entries.length) return;
+        waiting = true;
+        if (busy.has(i)) return;
+        busy.add(i);
+        serve(keys[i], book, res.context.slot).catch(e => log("fast lane", String(e?.message ?? e).slice(0, 120))).finally(() => busy.delete(i));
+      });
+      for (const [id, j] of jobs) if (!open.has(id)) { if (j.tries) log(`done ${j.label} in ${res.context.slot - j.first} slots, ${j.tries} tries`); jobs.delete(id); }
+    } catch (e: any) { log("fast lane", String(e?.message ?? e).slice(0, 120)); }
+    await new Promise(r => setTimeout(r, waiting ? BUSY_MS : WATCH_MS));
+  }
+}
+
 // A rate-limited RPC can reject a request nobody awaits any more (a confirmation's subscription):
 // logged, not fatal.
 process.on("unhandledRejection", e => log("unhandled:", String((e as any)?.message ?? e).slice(0, 160)));
@@ -388,6 +495,7 @@ async function main() {
       if (Date.now() - (said.get(key) ?? 0) > 60_000) { said.set(key, Date.now()); log(`${label} error`, m); }
     }
   };
+  if (C.SLOT_TIME) void fastLane();
   for (;;) {
     let slot = 0n;
     await step("slot", async () => { slot = BigInt(await conn.getSlot("confirmed")); });
