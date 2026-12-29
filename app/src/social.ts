@@ -276,7 +276,6 @@ export async function loadBoard(conn: Connection): Promise<Board> {
     perMarket(m => (conn.getProgramAccounts(C.ROUTER, { filters: [{ dataSize: C.TRADER_LEN }, { memcmp: { offset: 8, bytes: m.toBase58() } }] }) as Promise<any[]>).catch(() => [])),
   ]);
   const statAccs = statAll.filter(a => ours(new PublicKey(a.account.data.subarray(40, 72))));
-  const lean = await loadLean(conn, statAccs.filter(a => isLeanDex(new PublicKey(a.account.data.subarray(40, 72)))).map(a => decodeStats(new Uint8Array(a.account.data)).wallet));
   const copyAccs = copyAll.filter(a => ours(new PublicKey(a.account.data.subarray(8, 40))));
   const marketData = new Map(C.MARKETS.flatMap((x, i) => (marketAccs[i] ? [[x.key.toBase58(), C.noteMarketData(new Uint8Array(marketAccs[i]!.data), x.key)] as const] : [])));
   const pictures = new Map<string, Uint8Array>();
@@ -285,9 +284,10 @@ export async function loadBoard(conn: Connection): Promise<Board> {
     // Only at its own wallet's address, whole, and beginning as a JPEG does.
     if (b && b.written === b.len && isJpeg(b.bytes) && a.pubkey.equals(badgeAddress(b.wallet))) pictures.set(b.wallet.toBase58(), b.bytes);
   }
-  // A wallet's market: where its record is (the busiest one, should it have two).
+  // A wallet's market: where its record is. The lean one first (the v16 markets are retired), then
+  // the busiest.
   const statsWithMarket = statAccs.map(a => ({ s: leanFills(decodeStats(new Uint8Array(a.account.data)), new PublicKey(a.account.data.subarray(40, 72))), market: new PublicKey(a.account.data.subarray(40, 72)) }))
-    .sort((a, b) => b.s.volume - a.s.volume);
+    .sort((a, b) => Number(isLeanDex(b.market)) - Number(isLeanDex(a.market)) || b.s.volume - a.s.volume);
   const homeOf = new Map<string, PublicKey>();
   for (const x of statsWithMarket) if (!homeOf.has(x.s.wallet.toBase58())) homeOf.set(x.s.wallet.toBase58(), x.market);
   const stats = statsWithMarket.filter(x => homeOf.get(x.s.wallet.toBase58())!.equals(x.market)).map(x => x.s);
@@ -295,6 +295,7 @@ export async function loadBoard(conn: Connection): Promise<Board> {
   const follows = followAccs.map(a => decodeFollow(new Uint8Array(a.account.data)));
   const copies = copyAccs.map(a => decodeCopy(a.pubkey, new Uint8Array(a.account.data)));
   const wallets = [...new Set([...stats.map(s => s.wallet.toBase58()), ...profiles.keys()])];
+  const lean = await loadLean(conn, wallets.map(w => new PublicKey(w)));
   const byAddress = new Map(portfolioAccs.map(a => [a.pubkey.toBase58(), new Uint8Array(a.account.data)] as const));
   // Every one of a wallet's accounts: its main one, and its isolated ones (from the trader accounts).
   const portfolios = new Map<string, Uint8Array[]>();
@@ -310,6 +311,12 @@ export async function loadBoard(conn: Connection): Promise<Board> {
   const count = (xs: { leader: PublicKey }[], w: string) => xs.filter(x => x.leader.toBase58() === w).length;
   const rows = wallets.map(w => ({ ...row(w, byWallet.get(w), profiles.get(w), portfolios.get(w), marketData.get(home(w).toBase58()), count(follows, w), count(copies, w), copies.find(c => c.follower.toBase58() === w)?.leader.toBase58(),
     isLeanDex(home(w)) ? lean.health.get(w) : undefined), market: home(w).toBase58(), lean: isLeanDex(home(w)) }));
+  // A wallet that trades on lean but whose record is still a v16 one: what it holds now is on lean,
+  // not what was left on the retired markets (they once showed a long-only trader as bearish).
+  for (const x of rows) {
+    const h = x.lean ? undefined : lean.health.get(x.wallet);
+    if (h) Object.assign(x, { positions: shownPositions(h), leverage: h.equity > 0n ? Number(h.notional) / Number(h.equity) : 0, liquidatable: h.liquidatable });
+  }
   rows.sort((a, b) => b.pnl - a.pnl);
   return { rows, follows, copies, profiles, pictures, at: Date.now() };
 }
@@ -335,7 +342,7 @@ function row(wallet: string, s: Stats | undefined, profile: Profile | undefined,
     wallet, profile, stats: s, equity, pnl, roi: base > 0 ? pnl / base : 0, daysUp, daysDown, days,
     profitFactor: lost > 0 ? won / lost : undefined,
     drawdownPct: s && base > 0 ? Math.max(s.maxDrawdown, s.peakPnl - pnl, 0) / base : 0,
-    positions: (h?.positions ?? []).map(p => ({ asset: p.asset, size: Number(p.size) / 1e6, notional: Number(p.notional) / C.USDC })),
+    positions: h ? shownPositions(h) : [],
     leverage: equity > 0 ? notional / equity : 0,
     followers, copiers, copying,
     liquidatable: !!h?.liquidatable,
@@ -425,6 +432,8 @@ export const leanName = (bull: number) => (bull >= 0.55 ? "Bullish" : bull <= 0.
 // ---------------------------------------------------------------- lean v2 accounts
 type Health = { equity: bigint; notional: bigint; positions: { asset: number; size: bigint; notional: bigint }[]; liquidatable: boolean };
 
+const shownPositions = (h: Health): TraderRow["positions"] => h.positions.map(p => ({ asset: p.asset, size: Number(p.size) / 1e6, notional: Number(p.notional) / C.USDC }));
+
 /** A lean record's fills carry the market's engine id: shown as LEAN_ASSET_BASE + id. */
 function leanFills(s: Stats, market: PublicKey): Stats {
   if (!isLeanDex(market)) return s;
@@ -437,7 +446,10 @@ async function loadLean(conn: Connection, wallets: PublicKey[]): Promise<{ healt
   const health = new Map<string, Health>();
   if (!LEAN || !LEAN_DEX) return { health };
   const mk = LEAN.vaults.map(v => new PublicKey(v.market));
-  const accs = await conn.getMultipleAccountsInfo([...mk, ...wallets.map(w => Lean.traderPortfolio(LEAN_DEX!, w))], "confirmed");
+  const keys = [...mk, ...wallets.map(w => Lean.traderPortfolio(LEAN_DEX!, w))];
+  // (An RPC reads 100 accounts a call at most.)
+  const parts = await Promise.all(Array.from({ length: Math.ceil(keys.length / 100) }, (_, i) => conn.getMultipleAccountsInfo(keys.slice(i * 100, i * 100 + 100), "confirmed")));
+  const accs = parts.flat();
   const markets = new Map<string, Lean.LeanMarket>();
   mk.forEach((k, i) => {
     const a = accs[i];
