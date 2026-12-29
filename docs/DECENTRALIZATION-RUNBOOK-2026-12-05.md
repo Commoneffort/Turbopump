@@ -1,6 +1,9 @@
 # Turbopump — Decentralization + Lean Migration Runbook
 
-**Status:** draft for review (engineering + counsel). Created 2026-12-05.
+**Status (2026-12-29):** Stage 0 passed; Stage 1 (trading on Lean) is live on both test networks, at engine
+commit `1ca436a9`, and the v16 markets are retired. The upgrade keys (Stage 2) and outside price reporters
+are still open. How it runs today: [LEAN-OPERATIONS.md](LEAN-OPERATIONS.md). The text below is the plan as
+written on 2026-12-05.
 **Network:** X1/devnet **testnet** — no user funds at stake. This is why the migration is cheap *now*.
 **Overriding rule:** do **not** burn or remove any upgrade key yet. Decentralize everything that is
 reversible; the irreversible freeze is the last step and is gated on counsel review.
@@ -186,7 +189,7 @@ Design points found for Stage 1:
    Carry, liens, fees to the vault, sessions, copy, risk dial stay router-side ledgers.
 6. `CreateMarket` caps `maxOi × price ≤ $100B` (a 10 M-unit cap failed at BTC's price; 1,000 BTC passed).
 
-### Stage 1 — Port the router's engine interface to lean v2 — IN PROGRESS (started 2026-12-05)
+### Stage 1 — Port the router's engine interface to lean v2 — DONE (started 2026-12-05, live since 2026-12-06)
 
 Both engines run side by side: v16 markets keep their handlers untouched while lean markets are
 built next to them; v16 markets are wound down only once lean markets carry the same features.

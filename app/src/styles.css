@@ -560,6 +560,13 @@ h3 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
 .doc-table th { color: var(--muted); font-weight: 400; }
 .doc-table td:first-child { white-space: nowrap; color: var(--text); }
 .doc .mono { font-size: 12px; word-break: break-all; }
+@media (max-width: 760px) {
+  .doc { min-width: 0; }
+  .doc :not(pre) > code { overflow-wrap: anywhere; }
+  .doc-table { display: block; overflow-x: auto; }
+  .doc-table td:first-child { white-space: normal; }
+  .doc .diagram { max-width: 100%; }
+}
 .steps-doc li { margin: 8px 0; }
 .faq dt { font-weight: 600; margin-top: 14px; color: var(--text); }
 .faq dd { margin: 4px 0 0; }

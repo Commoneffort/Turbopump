@@ -1,5 +1,7 @@
 # Draft PRs for aeyakovenko/percolator-prog #455 (AuthMark funding) — not submitted
 
+> **History.** No longer needed: the Lean engine has its own funding. It describes Percolator v16, retired on both test networks on 2026-12-28; trading now runs on the Lean v2 engine ([README](../../README.md)).
+
 Two changes, one per repository. Both are on our forks' branches and deployed nowhere yet.
 
 ## 1. percolator-prog: `PushAuthFunding` and `UpdateFundingCap` (branch `funding/authority-rate`)

@@ -1,5 +1,7 @@
 # Turbopump: submission
 
+> **History.** The hackathon write-up as submitted; its numbers and features are from that time. It describes Percolator v16, retired on both test networks on 2026-12-28; trading now runs on the Lean v2 engine ([README](../README.md)).
+
 **One-liner.** Keyless perpetual markets with liquidity built in, that nobody can front-run: anyone can open the market for a Pyth price feed on Anatoly Yakovenko's Percolator engine, a vault program owns it and makes markets on it from one shared pool, and every trade fills at the first Pyth price published four seconds after it was requested, a price nobody could know when they traded.
 
 **Links**

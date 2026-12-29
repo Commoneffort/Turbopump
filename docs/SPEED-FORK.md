@@ -1,5 +1,7 @@
 # Speed work: where we leave upstream, and how to go back
 
+> **History.** Kept as a record. It describes Percolator v16, retired on both test networks on 2026-12-28; trading now runs on the Lean v2 engine ([README](../README.md)).
+
 **Status: built on 2026-11-05 on branch `speed/2026-11` (all three repositories) and live on X1
 testnet since 2026-11-06, with the maker, five markets and one-click trading; see "Where it
 stands" at the end.**

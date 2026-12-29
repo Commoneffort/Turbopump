@@ -1,10 +1,14 @@
-# Lean v2 trading: how it works and how anyone can run it (2026-12-05)
+# Lean v2 trading: how it works and how anyone can run it
+
+Updated 2026-12-29.
 
 Stage 1 of the [decentralization runbook](DECENTRALIZATION-RUNBOOK-2026-12-05.md): trading moved from
-the Rust v16 engine to the lean v2 engine, with our router and vaults on top. Live on **X1 testnet**
-(the v16 markets were retired on 2026-12-28: `X1_V16=1` / `DEVNET_V16=1` start their services again).
+the Rust v16 engine to the lean v2 engine, with our router and vaults on top. Live on **X1 testnet and
+Solana devnet**, at engine commit `1ca436a9` since 2026-12-28 (the v16 markets were retired on 2026-12-28: `X1_V16=1` / `DEVNET_V16=1` start their services again).
 
-## Addresses (X1 testnet)
+## Addresses
+
+The programs have the same addresses on both networks; for devnet read `deploy/devnet.lean.json`.
 
 | What | Address |
 |---|---|
@@ -53,7 +57,12 @@ timelock; Stage 4, key removal, is not planned without counsel).
 | Quiet market | vault `LeanHeartbeat` (52) | anyone |
 | Thin vault liquidity | vault `LeanTopUp` (57): the vault's cash reserve into its liquidity | anyone |
 | Fees into the vault | vault `LeanHarvest` (55) | anyone |
-| Liquidation | vault `LeanLiquidate` (58): the vault takes the account over, caller gets the engine's fee | anyone |
+| Liquidation | vault `LeanLiquidate` (58): the vault takes over what makes the account whole again, caller gets the engine's fee | anyone |
+| Instant trade | router `LeanTakeQuote` (65) with a maker's signature | the trader (or a session key) |
+
+**Partial fills.** `LeanFill` cuts a trade to the room the vault has (its position limit: 2x its value on BTC
+and ETH, 1x elsewhere, 80% of that for ordinary trades; and its limit per fill). The rest is not traded.
+The page says only "confirmed".
 
 A fill or settlement whose price the lean market has not reached yet moves the market one step and
 **succeeds** (so the step is kept); it is then sent again in the next slot. It fails
@@ -105,17 +114,19 @@ with no server involved; the Rust builders are in `src/lean.rs` (engine) and the
   grows the vault's position. The *liquidation fee* is the engine's own `liq_fee_bps`.
 - **Price age**: the engine takes any price up to the market's `max_staleness` (216,000 slots, a
   day; after that anyone may wind the market down). The router asks for one at most 900 slots old
-  in every market held before money leaves an account (`LeanWithdraw`) or a position grows. The
-  page sends `LeanHeartbeat` along when it is needed.
+  in every market held before money leaves an account (`LeanWithdraw`) or a position grows, and
+  `LeanLiquidate` refuses an older one too. The page sends `LeanHeartbeat` along when it is needed.
 - **Liquidation**: `LeanLiquidate` takes over what makes the account's margin whole (engine op 15)
   and gives the caller the fee; where the vault was not the other side it takes the position on, up
   to its position limit. An account that cannot pay its loss: engine op 12, sent by the keeper.
 - **One-click trading**: `OpenSession` on the lean dex; the browser key signs `LeanRequest`s
-  (`L.requestAs`) within the session's limits and pays their deposits; `api/relay` tops up its
-  fees.
+  (`L.requestAs`) and quotes within the session's limits (from the page: 1 day, $5,000 a trade, 200
+  trades and $100,000 a day, quotes within 50 bps). It is sent 1 XNT, which covers the 0.1% queue
+  deposit (5 XNT per $1,000) up to about $190; past that the wallet signs. Turning it off returns all
+  but about 0.01 XNT. `api/relay` tops up its fees (X1). Orders, deposits, withdrawals and copying need the wallet.
 - **Isolated sub-accounts**: `LeanOpenAccount` with a sub number (1-255); each has its own
   portfolio and request address (`["isolated", dex, wallet, sub]`).
-- **Trading page**: the Lean tab (`#/lean`, X1 only, `app/src/LeanDesk.tsx`).
+- **Trading page**: the Trade tab on both networks (`app/src/LeanDesk.tsx`).
 
 Engine behaviour to know: whoever pays anything in a trade (a spread, a fee) must have every
 maintenance lock full and the money for it, while a trade at the mark that only reduces is always
@@ -132,14 +143,21 @@ trader in every fill, and the keeper settles losers where winners wait.
   `LeanQuoteTrade` (61, router-signed, each quote id once); router `LeanTakeQuote` (65): the
   maker's Ed25519 signature over the v16 quote message (asset = the market's engine id), 1% band
   around the lean mark, margin, isolated, close-only and session checks, the track record.
-  `/api/quote?lean=<market>` signs with our maker key; the Lean tab asks for a quote first and
-  queues when none is offered. Live drill (0.3-0.6 s from asking to confirmed):
+  `/api/quote?lean=<market>` signs with our maker key; the Trade tab asks for a quote first (good for
+  10 slots with a trading key, 40 with a wallet popup; beyond 6 slots the maker adds 0.5 bps a second)
+  and queues when none is offered or when the quote ran out (`0x5721`). Live drill (0.3-0.6 s from asking to confirmed):
   `scripts/lean-maker.ts drill BTC`. Our maker: `scripts/lean-maker.ts setup|status`.
+- **When a price source is down**: the quote service waits at most 300 ms (less than a slot) for the
+  first source, then prices from the reporters' median. Until 2026-12-28 it waited for the dead
+  source and quotes arrived nearly expired.
 - **Markets**: BTC, ETH, SOL (market ids 1-3; a fill is recorded under its market's id).
-- **Depositors**: the Lean tab's "Provide liquidity" panel (vault 17/18/20, as v16).
-- **Board, Portfolio, volume, fills log, watchdog**: lean accounts and records included
+- **Depositors**: the Trade tab's "Provide liquidity" panel (vault 17/18/20, as v16).
+- **Board, Portfolio, volume, fills log, watchdog**: lean accounts and records. Since 2026-12-29 the
+  leaderboard lists only wallets with a lean account or record; bullish or bearish comes from the
+  lean positions held now
   (`app/src/leanConfig.ts`, `api/_lean.ts`; fills in `deploy/logs/fills-<net>-lean.jsonl`).
-- **X1 home**: the Trade tab is the lean desk.
+- **Keeper confirmations**: `scripts/lean-keeper.ts` polls signature status instead of waiting on a
+  websocket, which could stall it for minutes (2026-12-28, X1).
 
 ## Stage 3 soak (since 2026-12-06)
 
@@ -154,7 +172,7 @@ public RPC (as "Run the keeper yourself" above) passed the market, record and or
   (solana-cli 3.0 cannot read sBPF v3). Devnet takes new uploads only as v3 (our v0 and v2 builds
   were refused), so the devnet vault and router are v3 builds (`deploy/upgrade-program.sh`, checked
   by `./test.sh` on v3 too) and the upgrade itself goes through `app/scripts/upgrade-raw.ts`.
-- `InitReporterSet` ran on devnet (the two team keys, quorum 1). A lean market's price is the
+- `InitReporterSet` ran on devnet (the two team keys, quorum 1; X1 has five seats, quorum 3). A lean market's price is the
   reporters' median on the Solana build as well; the devnet lean keeper posts the seat-1 key's
   price (`keys/witness-keypair.json`, `LEAN_POST_KEY`) with each median it takes.
 - Service: `devnet-lean-keeper` in `deploy/devnet-services.sh` (slower polls, public RPC). The v16
@@ -168,6 +186,7 @@ public RPC (as "Run the keeper yourself" above) passed the market, record and or
 
 ## Not yet on lean
 
-Also not yet: the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
+The Telegram alerts bot (`scripts/alerts-bot.ts` reads v16 accounts only), the vaults' loss cover,
+retiring an idle market, and the mainnet rule for sponsored gas (gas as a debt repaid at withdrawal;
 testnet tops keys up for free). Forced close goes through `LeanLiquidate` instead of v16's
 `RequestClose`.

@@ -317,8 +317,11 @@ export async function loadBoard(conn: Connection): Promise<Board> {
     const h = x.lean ? undefined : lean.health.get(x.wallet);
     if (h) Object.assign(x, { positions: shownPositions(h), leverage: h.equity > 0n ? Number(h.notional) / Number(h.equity) : 0, liquidatable: h.liquidatable });
   }
-  rows.sort((a, b) => b.pnl - a.pnl);
-  return { rows, follows, copies, profiles, pictures, at: Date.now() };
+  // Only wallets that trade on lean are shown: a record from the retired v16 markets alone says
+  // nothing about who trades now. (Names, follows and copies are kept for every wallet.)
+  const shown = LEAN ? rows.filter(x => x.lean || lean.health.has(x.wallet)) : rows;
+  shown.sort((a, b) => b.pnl - a.pnl);
+  return { rows: shown, follows, copies, profiles, pictures, at: Date.now() };
 }
 
 /** `portfolios`: every account of the wallet (main and isolated), counted as one. */

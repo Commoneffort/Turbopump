@@ -1,5 +1,7 @@
 # Proposal (not submitted): an idle asset catches up in one accrual call
 
+> **History.** No longer needed. It describes Percolator v16, retired on both test networks on 2026-12-28; trading now runs on the Lean v2 engine ([README](../../README.md)).
+
 Status, 2026-10-02: **held back.** The engine change is small and its own tests and proofs
 pass, but percolator-prog's suite pins the behaviour it changes in five tests, two of them
 around backing expiry. Nothing was pushed or posted upstream. The change lives on the local

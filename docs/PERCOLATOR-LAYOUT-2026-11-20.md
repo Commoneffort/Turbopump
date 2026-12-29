@@ -1,5 +1,7 @@
 # Percolator layout switch, 2026-11-20 (read this before touching Percolator again)
 
+> **History.** Applies only if a v16 market is ever started again. It describes Percolator v16, retired on both test networks on 2026-12-28; trading now runs on the Lean v2 engine ([README](../README.md)).
+
 On 2026-11-20 both test networks (X1 testnet, Solana devnet) moved to upstream's engine
 c030aa4. That engine stores 64 more bytes per asset slot in every market account
 (upstream #247 provider principal, #449 raw-basis sums). The live markets were moved in place

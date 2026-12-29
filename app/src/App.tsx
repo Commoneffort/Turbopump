@@ -17,6 +17,7 @@ import StrategiesPage from "./Strategies";
 import SpotDesk from "./Spot";
 import LeanDesk from "./LeanDesk";
 import { LEAN } from "./leanConfig";
+import { LEAN_PROGRAM } from "./lean";
 import { TraderPage, TradersPage } from "./Traders";
 import { TraderModalHost } from "./TraderIntel";
 import { Card, Faucet, Icon, Send, Stat, Toast, ago, explorer, fmt, px, short, units, usd, useCards } from "./shared";
@@ -276,7 +277,7 @@ export default function App() {
         <span className="sitefoot-r">
           Unaudited experimental software on {C.NETWORK_NAME} · vault program{" "}
           <a href={explorer("address", C.VAULT_PROGRAM.toString())} target="_blank" rel="noreferrer">{short(C.VAULT_PROGRAM)}</a> · Percolator{" "}
-          <a href={explorer("address", C.PERCOLATOR.toString())} target="_blank" rel="noreferrer">{short(C.PERCOLATOR)}</a> ·{" "}
+          <a href={explorer("address", (LEAN ? LEAN_PROGRAM : C.PERCOLATOR).toString())} target="_blank" rel="noreferrer">{short(LEAN ? LEAN_PROGRAM : C.PERCOLATOR)}</a> ·{" "}
           <a href="https://github.com/Commoneffort/Turbopump" target="_blank" rel="noreferrer">source</a>
         </span>
       </footer>

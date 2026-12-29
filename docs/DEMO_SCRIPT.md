@@ -1,5 +1,7 @@
 # Demo script (about 3 minutes)
 
+> **History.** The script of the hackathon video; the page looks different now. It describes Percolator v16, retired on both test networks on 2026-12-28; trading now runs on the Lean v2 engine ([README](../README.md)).
+
 Recorded against the live devnet app with a Devnet Burner wallet. The narration below is exactly what the generated video speaks (`demo/narration.json`, voiced by `demo/tts.py`); the screen actions are what `demo/record.py` records, and `demo/assemble.py` joins them into `docs/demo.mp4`.
 
 | # | Screen | Narration |

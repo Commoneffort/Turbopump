@@ -297,7 +297,7 @@ function ProfileEditor({ me, has, send, busy, done, reload }: { me: Me; has: boo
         <button className="btn ghost" onClick={done}>Cancel</button>
       </div>
       {why && name && <div className="why">{why}</div>}
-      <p className="fine">Your name and badge are stored by the router program under your wallet. A name belongs to one wallet at a time; changing it frees the old one. Taking a name costs {S.SMALL_FEE_TEXT}, paid to the platform, and so does changing it to another; a new badge or colour is free. About 0.002 test {C.COIN} of rent on top, returned if a name is released.</p>
+      <p className="fine">Your name and badge are stored by the router program under your wallet. A name belongs to one wallet at a time; changing it frees the old one. Taking a name costs {S.SMALL_FEE_TEXT}, burned, and so does changing it to another; a new badge or colour is free. About 0.002 test {C.COIN} of rent on top, returned if a name is released.</p>
       <PictureEditor me={me} has={has} send={send} busy={busy} reload={reload} />
     </div>
   );
@@ -376,7 +376,7 @@ function PictureEditor({ me, has, send, busy, reload }: { me: Me; has: boolean; 
       {resumeAt !== undefined && <div className="why">The second part did not go through. The fee is paid: finish saving and only that part is sent again.</div>}
       <p className="fine">
         Your picture replaces the shape on the leaderboard, on your record and next to your name. It is cut to a square and stored as a small {S.BADGE_PX}×{S.BADGE_PX} JPEG by the router program under your wallet, in {parts > 1 ? `${parts} signatures` : "two signatures at most"}.
-        {" "}{S.SOCIAL_FEE_TEXT} goes to the platform each time you save a picture; removing it returns the account's rent (about 0.016 {C.COIN}), not the fee. Pictures are public and cannot be edited by anyone but you.
+        {" "}{S.SOCIAL_FEE_TEXT} is burned each time you save a picture; removing it returns the account's rent (about 0.016 {C.COIN}), not the fee. Pictures are public and cannot be edited by anyone but you.
       </p>
     </div>
   );
@@ -485,7 +485,7 @@ export function TradersPage({ send, busy, tick, go }: { send: Send; busy?: strin
               <button className="btn tiny ghost" onClick={() => go(`/trader/${me.wallet}`)}>My record</button>
               {C.X1 && <a className="btn tiny ghost" href={`https://t.me/Turbopump_bot?start=${me.wallet}`} target="_blank" rel="noreferrer" title="Telegram messages on each fill, when your margin runs thin, and on a liquidation. The bot only reads the chain.">Alerts on Telegram</a>}
               {me.profile && <button className="btn tiny ghost" disabled={!!busy || Math.max(myUntil, nowSecs) + S.FEATURE_SECS > nowSecs + S.FEATURE_MAX_AHEAD_SECS}
-                title={`Shows you in the Featured row above the leaderboard for a day, marked as paid. ${S.SMALL_FEE_TEXT} a day, to the platform; paying again adds a day, up to 30 ahead.`}
+                title={`Shows you in the Featured row above the leaderboard for a day, marked as paid. ${S.SMALL_FEE_TEXT} a day, burned (nobody receives it); paying again adds a day, up to 30 ahead.`}
                 onClick={() => act.feature()}>{myUntil > nowSecs ? `Featured, ${left(myUntil)} left · add a day · ${S.SMALL_FEE_TEXT}` : `Get featured · ${S.SMALL_FEE_TEXT} a day`}</button>}
             </div>
             <div className="me-stats">
@@ -604,7 +604,7 @@ export function TradersPage({ send, busy, tick, go }: { send: Send; busy?: strin
         </>
       )}
       <p className="fine">
-        The Featured row is a paid place ({S.SMALL_FEE_TEXT} a day, to the platform): it changes where a trader is shown, never their figures or their rank.
+        The Featured row is a paid place ({S.SMALL_FEE_TEXT} a day, burned): it changes where a trader is shown, never their figures or their rank.
         Ranked over the period chosen above: 7 and 30 days add up the record's trading days in that time; "all time" is the whole record, including what open positions are worth now.
         Records start when an account's track record is opened (the first trade after this feature went live), not before. Profit is equity now minus equity then minus net deposits since; return is profit over the money that was at work.
         A trading day counts as profitable when the account was worth more at its last fill that day than at the last fill before it. Copiers · followers in the last column. Accounts tagged "test bot" are our own test traffic.
@@ -715,7 +715,7 @@ export function TraderPage({ wallet, send, busy, tick, go }: { wallet: string; s
                 )}
                 <p className="fine">
                   You sign once. From then on your account is kept at this trader's leverage on every market, times the setting above: when they open, add, cut or close, a trade for your account is queued and fills at the next oracle price, like any order.
-                  Starting to copy a trader costs {S.COPY_FEE_TEXT} once{S.LEADER_PAID ? ": half to this trader, half to the platform" : ", paid to the platform"}; changing the terms later costs nothing, and copying someone else, or the same trader again after stopping, is a new start.
+                  Starting to copy a trader costs {S.COPY_FEE_TEXT} once{S.LEADER_PAID ? ": half to this trader, half burned" : ", burned"}; changing the terms later costs nothing, and copying someone else, or the same trader again after stopping, is a new start.
                   While you copy, positions you open yourself are brought back in line. Stopping leaves your positions as they are. Nobody can withdraw from your account or choose the size of a copy trade: the router computes it from both accounts.
                   {copying && ` Brought in line ${copying.triggers} time${copying.triggers === 1 ? "" : "s"} so far.`}
                 </p>
