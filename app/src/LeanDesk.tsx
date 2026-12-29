@@ -471,7 +471,10 @@ function DeskTicket({ me, k, sym, snap, positions, record, send, busy }: { me?: 
     const pre = prep();
     const byKey = !!snap.key && !pre.length && !noted.length;
     const done = (sig: unknown) => { if (sig) setNote(""); return sig; };
-    const queue = async () => done(byKey
+    // (A queued trade puts down a deposit, 0.1% of its value in coin: when the trading key cannot
+    // cover it, the wallet signs that one trade.)
+    const queueCoins = Number(C.expiryDeposit(s, BigInt(Math.round(price * E6)))) + C.ROUTER_BOND_LAMPORTS + 0.03 * LAMPORTS_PER_SOL;
+    const queue = async () => done(byKey && snap.keyLamports >= queueCoins
       ? await send(label, [L.requestAs(snap.key!.publicKey, me, k, s, reduce, others, a.acct)], { key: snap.key })
       : await send(label, [...pre, L.request(me, k, s, reduce, others, a.acct), ...noted])) as string | undefined;
     // (An old price takes no quote; the queue brings a new one itself. A quote that runs out
@@ -1000,30 +1003,43 @@ function Record({ me, snap, legMarkets, send, busy }: P & { legMarkets: PublicKe
 /** One-click trading on the lean dex: a key kept in this browser (it cannot be exported) that the
  *  router lets queue trades for the wallet: at most $5,000 a trade, 200 trades a day, for a day.
  *  Closing is never limited; deposits, withdrawals and orders still need the wallet. The key pays
- *  each request's refundable deposit, so it holds a little XNT. */
+ *  each request's refundable deposit, so it holds a little XNT: KEY_COINS, less than the faucet
+ *  gives a new wallet (2), which has to keep some for its own fees. */
+const KEY_COINS = 1;
 function OneClick({ me, snap, send, busy }: P) {
   const XNT = LAMPORTS_PER_SOL;
   const on = async () => {
-    const key = await createTradingKey(C.NETWORK, DEX, me);
-    const top = Math.max(0, 2 * XNT - snap.keyLamports);
+    // (A key kept from before, its approval ended, is approved again: what it holds stays usable.)
+    const old = await loadTradingKey(C.NETWORK, DEX, me);
+    const key = old ?? await createTradingKey(C.NETWORK, DEX, me);
+    const top = Math.max(0, KEY_COINS * XNT - (old ? snap.keyLamports : 0));
     await send("Turn on one-click trading", [
       ...(top > 0 ? [SystemProgram.transfer({ fromPubkey: me, toPubkey: key.publicKey, lamports: top })] : []),
       C.openSession(me, key.publicKey, Math.floor(Date.now() / 1000) + 86_400 - 60, 5_000n * 1_000_000n, 200, DEX, 100_000n * 1_000_000n, 50),
     ]);
   };
   const off = async () => {
-    await send("Turn off one-click trading", [C.closeSession(me, me, DEX)]);
-    await forgetTradingKey(C.NETWORK, DEX, me);
+    // The key ends its own approval (no popup) and gives what it holds back to the wallet; it is
+    // forgotten only once that is confirmed, since nobody can move its coin afterwards.
+    const key = snap.key;
+    if (!key) return;
+    const sig = snap.keyLamports > 0.02 * XNT
+      ? await send("Turn off one-click trading", async conn => {
+          const back = await conn.getBalance(key.publicKey, "confirmed") - 0.01 * XNT;
+          return [C.closeSession(key.publicKey, me, DEX), ...(back > 0 ? [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: me, lamports: Math.floor(back) })] : [])];
+        }, { key })
+      : await send("Turn off one-click trading", [C.closeSession(me, me, DEX)]);
+    if (sig) await forgetTradingKey(C.NETWORK, DEX, me);
   };
   return snap.key ? (
     <p className="small lean-oneclick">
       One-click on until {new Date(snap.sessionExpires! * 1000).toLocaleTimeString()} · key holds {fmt(snap.keyLamports / XNT, 2)} {C.COIN}
-      {snap.keyLamports < 0.5 * XNT && <> <button className="btn quiet" disabled={!!busy} onClick={() => send("Top up trading key", [SystemProgram.transfer({ fromPubkey: me, toPubkey: snap.key!.publicKey, lamports: 2 * XNT - snap.keyLamports })])}>top up</button></>}
+      {snap.keyLamports < 0.5 * XNT && <> <button className="btn quiet" disabled={!!busy} onClick={() => send("Top up trading key", [SystemProgram.transfer({ fromPubkey: me, toPubkey: snap.key!.publicKey, lamports: KEY_COINS * XNT - snap.keyLamports })])}>top up</button></>}
       {" "}<button className="btn quiet" disabled={!!busy} onClick={off}>turn off</button>
     </p>
   ) : (
     <p className="small lean-oneclick muted">
-      <button className="btn quiet" disabled={!!busy} onClick={on}>Turn on one-click trading</button> trades without a wallet popup for a day ($5,000 a trade at most; sends 2 {C.COIN} to the key for request deposits).
+      <button className="btn quiet" disabled={!!busy} onClick={on}>Turn on one-click trading</button> trades without a wallet popup for a day ($5,000 a trade at most; sends {KEY_COINS} {C.COIN} to the key for fees and deposits; what is left comes back when you turn it off).
     </p>
   );
 }
