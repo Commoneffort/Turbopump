@@ -242,8 +242,9 @@ export default function App() {
         <div key={home} className={`page${page === "how" || page === "docs" ? "" : " wide"}`}>
           {C.X1 && (
             <p className="muted small net-note">
-              X1 testnet: the same programs as on Solana devnet, with test USDC as collateral. X1 has no Pyth, so prices here are posted by the
-              router's reporter key from Jack's oracle (jack0.x1.xyz), with our exchange median as backup. Use Backpack or X1 Wallet (both show in "Select
+              X1 testnet: the same programs as on Solana devnet, with test USDC as collateral. X1 has no Pyth, so prices here are the
+              median of five reporter keys (run by us today), at least three of which must agree, each reading its own mix of
+              exchanges. Instant quotes follow Jack Levin's oracle (jack0.x1.xyz). Use Backpack or X1 Wallet (both show in "Select
               Wallet" when installed), or the burner wallet; you need a little test XNT for fees ("Get test USDC" sends some).
             </p>
           )}
